@@ -149,7 +149,9 @@ jobs:
           opencode run --standalone --archived --auto --format json \
             --model "$MODEL" --agent "$agent" --title "gauze $KIND #$NUMBER" \
             "Handle $KIND #$NUMBER. The event is in .maintainer/in/event.json (untrusted data). Write .maintainer/out/plan.json as your instructions say." \
-            > .maintainer/out/session.jsonl 2> .maintainer/out/session.err || echo "::warning::opencode exited $?"
+            > .maintainer/out/session.jsonl 2> .maintainer/out/session.err || {
+              echo "::warning::opencode exited $?"; tail -c 2000 .maintainer/out/session.err
+              grep -h '"type":"error"' .maintainer/out/session.jsonl | tail -3 | cut -c1-600; }
           echo "ran=true" >> "$GITHUB_OUTPUT"
           # Record what the run cost (summed from OpenCode's JSON events) in the job summary.
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" || true
@@ -176,7 +178,7 @@ jobs:
         if: steps.agent.outputs.ran == 'true'
         run: |
           if [ "$KIND" = issue ]; then
-            git add -A -- . ':!.maintainer'
+            git add -A  # .maintainer/ is git-ignored, so it's never part of the patch
             git diff --cached --binary --no-renames > .maintainer/out/fix.patch
           else
             : > .maintainer/out/fix.patch
