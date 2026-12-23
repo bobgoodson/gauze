@@ -117,7 +117,17 @@ way to let *Bob* say `/oc fix this` on an issue later, as an extra, once the V2 
 - **Branch protection** (`scripts/protect-main.sh`): CI required, CODEOWNERS review required for
   everything but the low-risk paths, no force pushes. So even if every script here were wrong,
   GitHub itself won't merge a change to the core without Bob.
-- **Rate limits.** At most `MAINTAINER_DAILY_RUNS` (default 40) agent runs a day; one run per
+- **Spend cap (about $100 a month).** The model key has no spending limit of its own (the
+  console's only limit is a personal one that would cap all of Bob's work, so it stays unset).
+  The workflow enforces the budget instead: at most `MAINTAINER_DAILY_RUNS` (default 10) and
+  `MAINTAINER_MONTHLY_RUNS` (default 60) agent runs, each cut off after 12 minutes, and every
+  run writes its measured cost to the job summary. The monthly figure is set from the measured
+  cost per run so that the worst case stays under $100; check the summaries after the first
+  week and lower it if runs cost more than expected.
+- **Key expiry.** Reminder: the OpenCode key expires around **23 Mar 2027**. Before then, make a
+  new key and replace the `OPENCODE_API_KEY` secret (`gh secret set OPENCODE_API_KEY`), or the
+  bot stops answering.
+- **Rate limits.** At most `MAINTAINER_DAILY_RUNS` agent runs a day; one run per
   issue at a time; the agent re-runs on comments only when the author answers a `needs-repro`
   question; at most 3 bot comments per issue per day; accounts under 7 days old are left for a
   person; bots (including itself) never trigger it; 30-minute job timeout, 60 model steps.

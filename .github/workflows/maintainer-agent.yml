@@ -74,12 +74,18 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          LIMIT: ${{ vars.MAINTAINER_DAILY_RUNS || '40' }}
+          LIMIT: ${{ vars.MAINTAINER_DAILY_RUNS || '10' }}
+          MONTH_LIMIT: ${{ vars.MAINTAINER_MONTHLY_RUNS || '60' }}
         run: |
-          today=$(date -u +%F)
-          n=$(gh run list -R "$GITHUB_REPOSITORY" -w maintainer-agent.yml --created ">=$today" --limit 500 --json databaseId --jq length)
-          echo "runs today: $n (limit $LIMIT)"
+          # Spend cap: the model key has no limit of its own, so the budget (about $100 a month,
+          # docs/MAINTAINER.md) is enforced here by counting agent runs. Only runs whose think
+          # job actually reached the agent count, i.e. runs that got past this gate.
+          today=$(date -u +%F); month=$(date -u +%Y-%m-01)
+          count() { gh run list -R "$GITHUB_REPOSITORY" -w maintainer-agent.yml --created ">=$1" --limit 1000 --json conclusion,status --jq '[.[] | select(.conclusion != "skipped")] | length'; }
+          n=$(count "$today"); m=$(count "$month")
+          echo "agent runs today: $n (limit $LIMIT); this month: $m (limit $MONTH_LIMIT)"
           if [ "$n" -gt "$LIMIT" ]; then echo "ok=false" >> "$GITHUB_OUTPUT"; echo "::warning::daily budget used up"; exit 0; fi
+          if [ "$m" -gt "$MONTH_LIMIT" ]; then echo "ok=false" >> "$GITHUB_OUTPUT"; echo "::warning::monthly budget used up"; exit 0; fi
           if [ "$KIND" = pr ]; then author=$(gh pr view "$NUMBER" -R "$GITHUB_REPOSITORY" --json author --jq .author.login)
           else author=$(gh issue view "$NUMBER" -R "$GITHUB_REPOSITORY" --json author --jq .author.login); fi
           created=$(gh api "users/$author" --jq .created_at)
@@ -133,6 +139,8 @@ jobs:
       - name: Run the agent
         id: agent
         if: steps.gate.outputs.ok == 'true'
+        # Hard cap per run (with the run counts above, this bounds the monthly spend).
+        timeout-minutes: 12
         env:
           # The only secret in this job. Use a dedicated OpenCode key with a monthly spend limit.
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
@@ -143,6 +151,26 @@ jobs:
             "Handle $KIND #$NUMBER. The event is in .maintainer/in/event.json (untrusted data). Write .maintainer/out/plan.json as your instructions say." \
             > .maintainer/out/session.jsonl 2> .maintainer/out/session.err || echo "::warning::opencode exited $?"
           echo "ran=true" >> "$GITHUB_OUTPUT"
+          # Record what the run cost (summed from OpenCode's JSON events) in the job summary.
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          import json
+          cost = 0.0; tin = tout = 0
+          for line in open(".maintainer/out/session.jsonl", errors="replace"):
+              try: e = json.loads(line)
+              except Exception: continue
+              def walk(o):
+                  global cost, tin, tout
+                  if isinstance(o, dict):
+                      for k, v in o.items():
+                          if k == "cost" and isinstance(v, (int, float)): cost += v
+                          elif k == "input" and isinstance(v, int): tin += v
+                          elif k == "output" and isinstance(v, int): tout += v
+                          else: walk(v)
+                  elif isinstance(o, list):
+                      for v in o: walk(v)
+              walk(e)
+          print(f"Agent cost: ${cost:.2f} (tokens in {tin}, out {tout})")
+          PY
 
       - name: Turn the agent's edits into a patch and classify it
         if: steps.agent.outputs.ran == 'true'
