@@ -1,6 +1,6 @@
 #!/bin/sh
-# Renders site/og.png and site/apple-touch-icon.png from the files here, and screenshots the
-# landing page into docs/launch/, with a throwaway headless Chrome profile.
+# Copies the social preview and icons from docs/brand/ into site/, and screenshots the landing
+# page into docs/launch/, with a throwaway headless Chrome profile.
 set -eu
 cd "$(dirname "$0")/../.."
 CHROME=${CHROME:-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
@@ -11,8 +11,11 @@ shot() { # out width height scale url
         --force-device-scale-factor="$4" --window-size="$2,$3" --screenshot="$1" "$5" >/dev/null 2>&1
 }
 here=$(pwd)
-shot site/og.png 1200 630 1 "file://$here/scripts/site/og.html"
-shot site/apple-touch-icon.png 180 180 1 "file://$here/scripts/site/icon.html"
+cp docs/brand/png/og-1200x630.png site/og.png
+cp docs/brand/png/apple-touch-icon.png site/apple-touch-icon.png
+cp docs/brand/png/favicon.ico site/favicon.ico
+cp docs/brand/svg/favicon.svg site/favicon.svg
+cp docs/brand/svg/gauze-lockup-small.svg site/gauze.svg
 mkdir -p docs/launch
 python3 -m http.server 8731 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
 srv=$!

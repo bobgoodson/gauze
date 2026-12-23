@@ -1,7 +1,9 @@
 # Gauze dashboard (web/ui)
 
 The parents' web interface: one page (`index.html`), one stylesheet (`app.css`), one script
-(`app.js`), two small SVGs. Vanilla JS with hash routing, no framework, no build step, no
+(`app.js`), and the icons: `favicon.svg`, `apple-touch-icon.png`, `chev.svg` and
+`written-in-blood.svg` (the Blood credit in the nav footer). The mark and wordmark are drawn in
+`app.js` (`mark()`, `wordmark()`); the brand files are in `docs/brand/`. Vanilla JS with hash routing, no framework, no build step, no
 external requests (works under `default-src 'self'`: no inline scripts or `style=""`).
 It speaks the JSON contract in `web/API.md`.
 
@@ -16,7 +18,7 @@ Weekly report, Settings, sign-in.
 
 `embed.py` strips indentation and whole-line comments from `.js`/`.css`, gzips every file
 (keeps gzip when it saves 10% or more) and writes each one as a `[u8; N]` byte-literal constant
-behind `gauze.web.asset(path)`. About 172 KB of source becomes about 46 KB embedded.
+behind `gauze.web.asset(path)`. About 199 KB of source becomes about 55 KB embedded.
 
 ## Developing
 

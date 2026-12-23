@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><title>Gauze</title>
+<g transform="scale(8)"><rect x="6" y="6" width="13.0667" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="30.2667" y="6" width="18.1333" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="15.6" y="20.6667" width="18.1333" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="44.9333" y="20.6667" width="13.0667" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="6" y="35.3333" width="13.0667" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="30.2667" y="35.3333" width="18.1333" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="15.6" y="50" width="18.1333" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="44.9333" y="50" width="13.0667" height="8" rx="2" fill="#6cc4b4"/>
+<rect x="6" y="15.6" width="8" height="18.1333" rx="2" fill="#6cc4b4"/>
+<rect x="6" y="44.9333" width="8" height="13.0667" rx="2" fill="#6cc4b4"/>
+<rect x="20.6667" y="6" width="8" height="13.0667" rx="2" fill="#6cc4b4"/>
+<rect x="20.6667" y="30.2667" width="8" height="18.1333" rx="2" fill="#6cc4b4"/>
+<rect x="35.3333" y="15.6" width="8" height="18.1333" rx="2" fill="#6cc4b4"/>
+<rect x="35.3333" y="44.9333" width="8" height="13.0667" rx="2" fill="#6cc4b4"/>
+<rect x="50" y="6" width="8" height="13.0667" rx="2" fill="#6cc4b4"/>
+<rect x="50" y="30.2667" width="8" height="18.1333" rx="2" fill="#6cc4b4"/></g>
+</svg>

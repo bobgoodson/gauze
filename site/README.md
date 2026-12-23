@@ -10,12 +10,13 @@ step, no fonts, trackers or anything loaded from elsewhere. Not deployed yet.
 | `install.sh` | a copy of `packaging/install.sh`, so `curl -fsSL https://gauze.dev/install.sh \| sh` works (CI fails if they differ: after changing it, run `cp packaging/install.sh site/install.sh`) |
 | `_headers` | strict CSP and security headers; `install.sh` served as text/plain |
 | `img/` | dashboard screenshots (WebP, from the mock household) |
-| `og.png`, `apple-touch-icon.png` | social preview and icon, made by `scripts/site/render.sh` |
+| `og.png`, `apple-touch-icon.png`, `favicon.*`, `gauze.svg` | social preview, icons and logo, copied from `docs/brand/` by `scripts/site/render.sh` |
+| `written-in-blood.svg` | the “Written in Blood” badge (same file as the dashboard's) |
 
 ## Look at it locally
 
     python3 -m http.server 8000 --directory site     # http://localhost:8000/
-    sh scripts/site/render.sh     # redo og.png and the icon, and screenshot the page into docs/launch/
+    sh scripts/site/render.sh     # copy og.png and the icons from docs/brand/, screenshot the page into docs/launch/
 
 ## Deploy on Cloudflare Pages (when Bob says go)
 

@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Gauze: a calm DNS filter for the whole house</title>
 <meta name="description" content="Gauze protects every device in your home at once: ads, trackers, scams and the worst of the web, with simple controls for parents. One file to install. Free and open source.">
-<meta name="theme-color" content="#f6f3ed">
+<meta name="theme-color" content="#f7f5f0">
 <meta name="color-scheme" content="light">
 <meta name="referrer" content="no-referrer">
 <link rel="canonical" href="https://gauze.dev/">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta property="og:type" content="website">
@@ -19,7 +20,7 @@
 <meta property="og:image" content="https://gauze.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The Gauze dashboard: your house is protected">
+<meta property="og:image:alt" content="Gauze: a calm DNS filter for the whole house">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="/site.css">
 <script src="/site.js" defer></script>
@@ -30,8 +31,7 @@
 <header class="top">
   <div class="wrap top-row">
     <a class="brand" href="/" aria-label="Gauze home">
-      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#2a8a7e"/><g transform="rotate(-45 32 32)"><rect x="8" y="22" width="48" height="20" rx="10" fill="#fffefb"/><rect x="24" y="22" width="16" height="20" fill="#e9dcc6"/><g fill="#c9b796"><circle cx="28" cy="27" r="1.6"/><circle cx="36" cy="27" r="1.6"/><circle cx="32" cy="32" r="1.6"/><circle cx="28" cy="37" r="1.6"/><circle cx="36" cy="37" r="1.6"/></g></g></svg>
-      <b>Gauze</b>
+      <img class="logo" src="/gauze.svg" width="118" height="32" alt="Gauze">
     </a>
     <nav class="links" aria-label="Sections">
       <a href="#what">What it does</a>
@@ -56,6 +56,7 @@
         <a class="btn" href="https://github.com/bobgoodson/gauze">See the code</a>
       </div>
       <p class="note">Works like Pi-hole or AdGuard Home, made simpler for families. Runs on a Raspberry Pi, a Linux box or a Mac.</p>
+      <a class="blood" href="https://blood-lang.org" title="Gauze is written in Blood, a new language from Anomaly"><img src="/written-in-blood.svg" width="128" height="26" alt="Written in Blood"></a>
     </div>
     <div class="hero-shots">
       <figure class="frame desktop">
@@ -203,7 +204,7 @@
 
 <footer class="foot">
   <div class="wrap foot-row">
-    <span><a href="https://github.com/bobgoodson/gauze">GitHub</a> · MIT licence · Built with <a href="https://github.com/anomalyco/blood">Blood</a></span>
+    <span class="foot-left"><a class="blood" href="https://blood-lang.org" title="Gauze is written in Blood"><img src="/written-in-blood.svg" width="118" height="24" alt="Written in Blood"></a><span><a href="https://github.com/bobgoodson/gauze">GitHub</a> · MIT licence</span></span>
     <span class="faint">No cookies, no trackers, nothing loaded from anywhere else.</span>
   </div>
 </footer>

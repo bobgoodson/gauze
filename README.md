@@ -1,6 +1,6 @@
-# Gauze
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/png/readme-header-dark.png"><img alt="Gauze: keep it in the house. Stops the bleeding." src="docs/brand/png/readme-header-light.png" width="720"></picture></h1>
 
-*Keep it in the house. Stops the bleeding.*
+<p align="center"><a href="https://blood-lang.org"><img alt="Written in Blood" src="docs/brand/svg/written-in-blood-light.svg" height="24"></a></p>
 
 Gauze is one small program that protects every device in your home at once: it stops ads,
 trackers, scams and the worst of the web, and gives parents simple, strong controls (profiles,

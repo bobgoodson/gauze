@@ -135,20 +135,23 @@ function icon(name, cls) {
   return el;
 }
 
-/* The Gauze mark: a plaster on a teal tile. */
+/* The Gauze mark: a square of woven gauze, over and under (brand: docs/brand/). This is the
+   small-size cut, three strands each way on whole pixels at 32 px; it takes its colour from CSS.
+   The mark never shows blood; Blood is credited in the nav footer. */
+const WEAVE = [[0, 0, 10, 8], [22, 0, 10, 8], [10, 12, 12, 8], [0, 24, 10, 8], [22, 24, 10, 8], [0, 10, 8, 12], [12, 0, 8, 10], [12, 22, 8, 10], [24, 10, 8, 12]];
 function mark(cls) {
-  return s("svg", { viewBox: "0 0 64 64", class: cls || "mark", "aria-hidden": "true" },
-    s("rect", { width: 64, height: 64, rx: 17, fill: "#2a8a7e" }),
-    s("g", { transform: "rotate(-45 32 32)" },
-      s("rect", { x: 8, y: 22, width: 48, height: 20, rx: 10, fill: "#fffefb" }),
-      s("rect", { x: 24, y: 22, width: 16, height: 20, fill: "#eadfca" }),
-      s("g", { fill: "#c4b08b" },
-        s("circle", { cx: 28, cy: 27.5, r: 1.6 }), s("circle", { cx: 36, cy: 27.5, r: 1.6 }), s("circle", { cx: 32, cy: 32, r: 1.6 }),
-        s("circle", { cx: 28, cy: 36.5, r: 1.6 }), s("circle", { cx: 36, cy: 36.5, r: 1.6 }))));
+  return s("svg", { viewBox: "0 0 32 32", class: cls || "mark", fill: "currentColor", "aria-hidden": "true" },
+    ...WEAVE.map(([x, y, w, h]) => s("rect", { x, y, width: w, height: h, rx: 2.2 })));
+}
+
+/* The wordmark: "Gauze" in Inter, as outlines (no font download). */
+function wordmark() {
+  return s("svg", { viewBox: "0 -76 278 78", class: "word", "aria-hidden": "true" },
+    s("path", { fill: "currentColor", d: "M38 1 Q27 1 20-4 Q12-8 8-17 Q3-25 3-36 Q3-48 8-56 Q12-65 20-69 Q28-74 38-74 Q44-74 49-72 Q54-70 59-67 Q63-64 66-59 Q68-54 69-49H55 Q55-52 53-54 Q52-56 49-58 Q47-60 44-61 Q41-62 38-62 Q32-62 27-59 Q22-55 20-50 Q17-44 17-36 Q17-29 20-23 Q22-17 27-14 Q32-11 38-11 Q43-11 47-13 Q51-15 54-19 Q56-23 56-28 L60-28H40V-38H70V-29 Q70-20 66-13 Q61-7 54-3 Q47 1 38 1 ZM91 1 Q86 1 82-1 Q78-3 76-6 Q73-9 73-15 Q73-19 75-22 Q77-25 79-26 Q82-28 86-29 Q89-30 93-30 Q98-31 101-31 Q104-32 105-33 Q106-33 106-35V-36 Q106-38 105-39 Q104-41 102-42 Q100-43 97-43 Q94-43 92-42 Q90-41 89-39 Q88-38 87-35H75 Q75-41 78-44 Q81-48 86-50 Q91-53 98-53 Q103-53 107-51 Q111-50 114-48 Q116-46 118-42 Q119-39 119-35V0H106V-7H106 Q105-5 103-3 Q101-1 98 0 Q95 1 91 1 ZM94-9 Q98-9 101-10 Q104-11 105-14 Q106-16 106-19V-24 Q106-24 105-24 Q104-23 102-23 Q101-23 99-23 Q97-22 95-22 Q93-22 91-21 Q89-20 87-18 Q86-17 86-15 Q86-13 87-12 Q88-10 90-9 Q92-9 94-9 ZM145 1 Q139 1 135-1 Q131-4 129-8 Q126-13 126-19V-52H140V-22 Q140-16 142-13 Q145-10 150-10 Q153-10 155-12 Q158-13 159-16 Q160-18 160-23V-52H174V0H161V-13H163 Q161-6 156-3 Q152 1 145 1 ZM180 0V-9 L206-41V-41H180V-52H222V-42 L196-11V-11H222V0 ZM250 1 Q242 1 236-2 Q230-6 227-12 Q224-18 224-26 Q224-34 227-40 Q230-46 236-49 Q242-53 249-53 Q255-53 259-51 Q264-49 267-45 Q270-42 272-37 Q274-32 274-26V-22H229V-31H268 L262-29 Q262-33 260-36 Q259-39 256-41 Q253-42 249-42 Q246-42 243-41 Q240-39 238-36 Q237-33 237-29V-23 Q237-19 238-16 Q240-13 243-11 Q246-9 250-9 Q253-9 255-10 Q257-11 259-12 Q261-14 261-16H273 Q272-11 269-7 Q266-3 261-1 Q256 1 250 1 Z" }));
 }
 
 function brand(href) {
-  return h("a", { class: "brand", href: href || "#/home", "aria-label": "Gauze home" }, mark(), h("b", { text: "Gauze" }));
+  return h("a", { class: "brand", href: href || "#/home", "aria-label": "Gauze home" }, mark(), wordmark());
 }
 
 /* ---------------------------------------------------------------- Formatting */
@@ -248,7 +251,7 @@ const CAT_INFO = {
   bypass: ["Filter workarounds", "VPNs and proxies"],
 };
 const CAT_ORDER = ["adult", "gambling", "social", "gaming", "dating", "violence", "drugs", "piracy", "video", "ads", "trackers", "scam", "malware"];
-const CAT_COLORS = { ads: "#e3a857", trackers: "#8a6aa8", malware: "#cf5c47", scam: "#d9845e", adult: "#c75b88", gambling: "#5b8fb9", social: "#2a8a7e", gaming: "#6f9a4e", dating: "#e07f96", violence: "#9c5545", drugs: "#7c7fc4", piracy: "#6b7686", video: "#4aa3a3", bypass: "#b58b2d" };
+const CAT_COLORS = { ads: "#e3a857", trackers: "#8a6aa8", malware: "#cf5c47", scam: "#d9845e", adult: "#c75b88", gambling: "#5b8fb9", social: "#1f6f66", gaming: "#6f9a4e", dating: "#e07f96", violence: "#9c5545", drugs: "#7c7fc4", piracy: "#6b7686", video: "#4aa3a3", bypass: "#b58b2d" };
 function catName(id, fallback) { return (CAT_INFO[id] && CAT_INFO[id][0]) || fallback || id; }
 
 const KIND_ICON = { kids: "sparkle", teen: "user", adults: "family", devices: "tv", custom: "user" };
@@ -273,7 +276,7 @@ function avatar(profile, cls) {
   return h("span", { class: "avatar " + kind + (cls ? " " + cls : "") }, icon(KIND_ICON[kind] || "user"));
 }
 
-const SVC_COLORS = ["#2a8a7e", "#5b8fb9", "#8a6aa8", "#c75b88", "#d9845e", "#6f9a4e", "#4aa3a3", "#b58b2d", "#7c7fc4", "#cf5c47", "#3d6d93", "#94456f"];
+const SVC_COLORS = ["#1f6f66", "#5b8fb9", "#8a6aa8", "#c75b88", "#d9845e", "#6f9a4e", "#4aa3a3", "#b58b2d", "#7c7fc4", "#cf5c47", "#3d6d93", "#94456f"];
 function svcColor(id) { let x = 0; for (const c of id) x = (x * 31 + c.charCodeAt(0)) >>> 0; return SVC_COLORS[x % SVC_COLORS.length]; }
 
 /* ---------------------------------------------------------------- API */
@@ -413,7 +416,7 @@ function areaChart(buckets, opts) {
   const y = (v) => padT + ih - (v / max) * ih;
   const defs = s("defs", null,
     s("linearGradient", { id: "gTot", x1: 0, y1: 0, x2: 0, y2: 1 }, s("stop", { offset: "0", "stop-color": "#9fd3c7", "stop-opacity": "0.75" }), s("stop", { offset: "1", "stop-color": "#cfe9e2", "stop-opacity": "0.25" })),
-    s("linearGradient", { id: "gBlk", x1: 0, y1: 0, x2: 0, y2: 1 }, s("stop", { offset: "0", "stop-color": "#2a8a7e", "stop-opacity": "0.95" }), s("stop", { offset: "1", "stop-color": "#2a8a7e", "stop-opacity": "0.55" })));
+    s("linearGradient", { id: "gBlk", x1: 0, y1: 0, x2: 0, y2: 1 }, s("stop", { offset: "0", "stop-color": "#1f6f66", "stop-opacity": "0.95" }), s("stop", { offset: "1", "stop-color": "#1f6f66", "stop-opacity": "0.55" })));
   svg.appendChild(defs);
   for (let i = 0; i <= ticks; i++) {
     const v = stepV * i, yy = y(v);
@@ -493,8 +496,8 @@ function sparkline(values, opts) {
   const y = (val) => H - 2 - (val / max) * (H - 4);
   let d = "M" + x(0) + "," + y(v[0]);
   for (let i = 1; i < v.length; i++) d += " L" + x(i) + "," + y(v[i]);
-  svg.appendChild(s("path", { d: d + " L" + W + "," + H + " L0," + H + " Z", fill: opts.fill || "#e2f1ed" }));
-  svg.appendChild(s("path", { d: d, fill: "none", stroke: opts.stroke || "#2a8a7e", "stroke-width": "1.6", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
+  svg.appendChild(s("path", { d: d + " L" + W + "," + H + " L0," + H + " Z", fill: opts.fill || "#e4efeb" }));
+  svg.appendChild(s("path", { d: d, fill: "none", stroke: opts.stroke || "#1f6f66", "stroke-width": "1.6", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
   return svg;
 }
 
@@ -696,7 +699,9 @@ const app = {
     const st = app.status;
     f.className = "foot" + (st.protection === "paused" ? " paused" : st.protection === "off" ? " off" : "");
     clear(f);
-    append(f, [h("span", { class: "dot" }), st.protection === "paused" ? "Paused" : st.protection === "off" ? "Protection off" : "Protecting your house", h("div", { class: "tiny mt-s faint", text: "Gauze " + (st.version || "") })]);
+    append(f, [h("span", { class: "dot" }), st.protection === "paused" ? "Paused" : st.protection === "off" ? "Protection off" : "Protecting your house", h("div", { class: "tiny mt-s faint", text: "Gauze " + (st.version || "") }),
+      h("a", { class: "blood", href: "https://blood-lang.org", target: "_blank", rel: "noopener", title: "Gauze is written in Blood" },
+        h("img", { src: "written-in-blood.svg", alt: "Written in Blood", width: "108", height: "22" }))]);
   },
 
   shell(active) {
@@ -919,8 +924,8 @@ pages.home = async function (root, _args, token) {
     const today = st.today || {};
     const activeNow = (devs.devices || []).filter((d) => nowSecs() - (d.last_seen || 0) < 600).length;
     view.appendChild(h("div", { class: "grid g4" },
-      statCard("Questions answered", num(today.queries), "today, from every device", "#bfe0d8"),
-      statCard("Blocked", num(today.blocked), "adverts, trackers and worse", "#2a8a7e"),
+      statCard("Questions answered", num(today.queries), "today, from every device", "#c3dbd4"),
+      statCard("Blocked", num(today.blocked), "adverts, trackers and worse", "#1f6f66"),
       statCard("Share blocked", pct(today.blocked_share), "of everything asked today"),
       statCard("Devices online", num(activeNow), "of " + plural(st.devices || (devs.devices || []).length, "device") + " seen")));
 
@@ -1003,7 +1008,7 @@ pages.home = async function (root, _args, token) {
   }
 
   function statCard(label, value, hint, dot) {
-    return h("div", { class: "card stat" }, h("div", { class: "label" }, dot ? h("span", { class: "chip-dot " + (dot === "#2a8a7e" ? "cd-blocked" : "cd-total") }) : null, label), h("div", { class: "value", text: value }), h("div", { class: "hint", text: hint }));
+    return h("div", { class: "card stat" }, h("div", { class: "label" }, dot ? h("span", { class: "chip-dot " + (dot === "#1f6f66" ? "cd-blocked" : "cd-total") }) : null, label), h("div", { class: "value", text: value }), h("div", { class: "hint", text: hint }));
   }
 
   function pausesCard(profiles, redraw) {
@@ -1031,8 +1036,8 @@ function uptime(secs) {
 }
 
 function shieldArt(state) {
-  const color = state === "paused" ? "#c2841a" : state === "off" ? "#cf5c47" : "#2a8a7e";
-  const soft = state === "paused" ? "#f6dca3" : state === "off" ? "#f2c3b8" : "#bfe0d8";
+  const color = state === "paused" ? "#b9781a" : state === "off" ? "#cf5c47" : "#1f6f66";
+  const soft = state === "paused" ? "#f1d9a6" : state === "off" ? "#f2c3b8" : "#c3dbd4";
   const svg = s("svg", { class: "shield", viewBox: "0 0 96 96", "aria-hidden": "true" },
     s("circle", { class: "ring", cx: 48, cy: 48, r: 46, fill: soft, opacity: "0.6" }),
     s("circle", { cx: 48, cy: 48, r: 36, fill: "#fffefb" }),
@@ -2036,7 +2041,7 @@ pages.setup = function (stepName) {
       const v = pw.value; let sc = 0;
       if (v.length >= 8) sc++; if (v.length >= 12) sc++; if (/[A-Z]/.test(v) && /[a-z]/.test(v)) sc++; if (/[^A-Za-z]/.test(v)) sc++; if (v.length >= 18) sc++;
       bar.style.width = Math.min(100, (sc / 5) * 100) + "%";
-      bar.style.background = sc <= 1 ? "#cf5c47" : sc <= 2 ? "#c2841a" : "#2a8a7e";
+      bar.style.background = sc <= 1 ? "#cf5c47" : sc <= 2 ? "#b9781a" : "#1f6f66";
       codeField.hidden = !needCode();
       next.disabled = v.length < 8 || pw2.value !== v || (needCode() && code.value.length !== 6);
       msg.textContent = v.length && v.length < 8 ? "A little longer, please: at least 8 characters." : pw2.value && pw2.value !== v ? "The two passwords don't match yet." : "At least 8 characters. A short sentence is easy to remember and hard to guess.";
@@ -2120,8 +2125,8 @@ pages.setup = function (stepName) {
     const line = h("p", { class: "muted", text: "Waiting for your first device to ask Gauze something…" });
     const detail = h("p", { class: "small faint" });
     const radar = s("svg", { class: "radar", viewBox: "0 0 120 120", "aria-hidden": "true" },
-      s("circle", { cx: 60, cy: 60, r: 56, fill: "#e2f1ed" }), s("circle", { cx: 60, cy: 60, r: 38, fill: "none", stroke: "#bfe0d8" }), s("circle", { cx: 60, cy: 60, r: 20, fill: "none", stroke: "#bfe0d8" }),
-      s("path", { class: "sweep", d: "M60 60 L60 4 A56 56 0 0 1 108.5 32 Z", fill: "#2a8a7e", opacity: "0.25" }), s("circle", { cx: 60, cy: 60, r: 5, fill: "#2a8a7e" }));
+      s("circle", { cx: 60, cy: 60, r: 56, fill: "#e4efeb" }), s("circle", { cx: 60, cy: 60, r: 38, fill: "none", stroke: "#c3dbd4" }), s("circle", { cx: 60, cy: 60, r: 20, fill: "none", stroke: "#c3dbd4" }),
+      s("path", { class: "sweep", d: "M60 60 L60 4 A56 56 0 0 1 108.5 32 Z", fill: "#1f6f66", opacity: "0.25" }), s("circle", { cx: 60, cy: 60, r: 5, fill: "#1f6f66" }));
     const nextBtn = h("button", { class: "btn primary", onclick: () => go(4) }, "Next: who's who", icon("chev"));
     append(panel, [h("h1", { text: "Check it works" }), h("p", { class: "lead", text: "Open a website on a phone or tablet in the house. Gauze will spot it here." }),
       h("div", { class: "card" }, h("div", { class: "check-live" }, radar, big, line, detail)),
@@ -2179,7 +2184,7 @@ pages.setup = function (stepName) {
   }
 
   if (STEPS[step] === "done") {
-    const done = s("svg", { class: "done-mark", viewBox: "0 0 110 110", "aria-hidden": "true" }, s("circle", { cx: 55, cy: 55, r: 52, fill: "#e2f1ed" }), s("circle", { cx: 55, cy: 55, r: 38, fill: "#2a8a7e" }), s("path", { d: "M38 56l11 11 23-24", fill: "none", stroke: "#fff", "stroke-width": "6", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    const done = s("svg", { class: "done-mark", viewBox: "0 0 110 110", "aria-hidden": "true" }, s("circle", { cx: 55, cy: 55, r: 52, fill: "#e4efeb" }), s("circle", { cx: 55, cy: 55, r: 38, fill: "#1f6f66" }), s("path", { d: "M38 56l11 11 23-24", fill: "none", stroke: "#fff", "stroke-width": "6", "stroke-linecap": "round", "stroke-linejoin": "round" }));
     append(panel, [h("div", { class: "card", }, done, h("h1", { text: "Your house is protected" }),
       h("p", { class: "lead", text: "That's it. Gauze is looking after every device that asks it. You can come back any time at " + ((setup.detect && setup.detect.dashboard_url) || "http://gauze.home/") + "." }),
       h("div", { class: "row wrap", }, h("a", { class: "btn primary", href: "#/home" }, "Go to the dashboard", icon("chev")), h("a", { class: "btn", href: "#/family" }, icon("family"), "Fine-tune the rules")))]);

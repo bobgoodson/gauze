@@ -1,1 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#2a8a7e"/><g transform="rotate(-45 32 32)"><rect x="8" y="22" width="48" height="20" rx="10" fill="#fffefb"/><rect x="24" y="22" width="16" height="20" fill="#e9dcc6"/><g fill="#c9b796"><circle cx="28" cy="27" r="1.6"/><circle cx="36" cy="27" r="1.6"/><circle cx="32" cy="32" r="1.6"/><circle cx="28" cy="37" r="1.6"/><circle cx="36" cy="37" r="1.6"/></g></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><title>Gauze</title><style>.w{fill:#1f6f66}@media (prefers-color-scheme:dark){.w{fill:#6cc4b4}}</style><rect x="0" y="0" width="10" height="8" rx="2.2" class="w"/>
+<rect x="22" y="0" width="10" height="8" rx="2.2" class="w"/>
+<rect x="10" y="12" width="12" height="8" rx="2.2" class="w"/>
+<rect x="0" y="24" width="10" height="8" rx="2.2" class="w"/>
+<rect x="22" y="24" width="10" height="8" rx="2.2" class="w"/>
+<rect x="0" y="10" width="8" height="12" rx="2.2" class="w"/>
+<rect x="12" y="0" width="8" height="10" rx="2.2" class="w"/>
+<rect x="12" y="22" width="8" height="10" rx="2.2" class="w"/>
+<rect x="24" y="10" width="8" height="12" rx="2.2" class="w"/></svg>
