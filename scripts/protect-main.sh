@@ -27,7 +27,7 @@ checks=${REQUIRED_CHECKS:-}
 if [ -z "$checks" ]; then
     sha=$(gh api "repos/$repo/commits/main" --jq .sha)
     checks=$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" \
-        --jq '[.check_runs[].name | select(test("^(classify|think|apply|merge)$") | not)] | unique | join(",")')
+        --jq '[.check_runs[].name | select(test("^(classify|think|apply|merge)$") | not)] | unique | join("\n")')
 fi
 if [ -z "$checks" ]; then
     echo "protect-main: no CI checks found on main; set REQUIRED_CHECKS (e.g. REQUIRED_CHECKS=check,test)" >&2
@@ -36,7 +36,9 @@ fi
 
 body=$(CHECKS="$checks" python3 - <<'EOF'
 import json, os
-contexts = [c.strip() for c in os.environ["CHECKS"].split(",") if c.strip()]
+# One check per line; a comma list is accepted too when no name contains a comma.
+sep = "\n" if "\n" in os.environ["CHECKS"] else ","
+contexts = [c.strip() for c in os.environ["CHECKS"].split(sep) if c.strip()]
 print(json.dumps({
     "required_status_checks": {"strict": True, "contexts": contexts},
     "enforce_admins": False,
@@ -56,7 +58,7 @@ print(json.dumps({
 EOF
 )
 
-echo "Branch protection for $repo main (required checks: $checks):"
+echo "Branch protection for $repo main (required checks: $(printf '%s' "$checks" | tr '\n' ';')):"
 echo "$body"
 if [ "$apply" = --apply ]; then
     printf '%s' "$body" | gh api -X PUT "repos/$repo/branches/main/protection" --input - >/dev/null
