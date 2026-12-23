@@ -1,0 +1,292 @@
+namespace gauze.store
+
+priv fn ev(name: str, client: Vec<u8>) -> gauze.policy.QueryEvent {
+    gauze.policy.QueryEvent {
+        unix_ms: 1766448000000
+        client: client.clone()
+        name: name.clone()
+        qtype: 1
+        outcome: gauze.policy.Outcome.Blocked
+        reason: gauze.policy.Reason.Tag(16)
+        profile: 2
+        latency_us: 120
+        rcode: 3
+    }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+test "dir_for picks the system folder for root and the user folder otherwise" {
+    assert dir_for(true, true, "") == "/Library/Application Support/Gauze"
+    assert dir_for(false, true, "/root") == "/var/lib/gauze"
+    assert dir_for(true, false, "/Users/a") == "/Users/a/Library/Application Support/Gauze"
+    assert dir_for(false, false, "/home/a") == "/home/a/.local/share/gauze"
+}
+
+test "default_dir honours GAUZE_DATA, then root, then HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GAUZE_DATA", "/data/g")
+        assert default_dir() == "/data/g"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/kid")
+        std.sys.Env.Test.set("USER", "kid")
+        let d = default_dir()
+        assert d.starts_with("/home/kid/")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("USER", "root")
+        std.sys.Env.Test.set("HOME", "/var/root")
+        let d = default_dir()
+        assert d == "/Library/Application Support/Gauze" || d == "/var/lib/gauze"
+    }
+    provide { std.sys.Env.Test } {
+        // A daemon with no HOME at all is treated as a system service.
+        let d = default_dir()
+        assert d == "/Library/Application Support/Gauze" || d == "/var/lib/gauze"
+    }
+}
+
+test "missing settings give defaults and fresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let l = load_settings("/g")?
+        assert l.fresh
+        assert l.note == ""
+        assert l.settings == gauze.config.defaults()
+    }
+}
+
+test "settings round trip and keep a backup of the previous copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = gauze.config.defaults()
+        s.setup_done = true
+        s.password_hash = "hash-1"
+        save_settings("/g", s)?
+        let l = load_settings("/g")?
+        assert !l.fresh
+        assert l.settings.password_hash == "hash-1"
+        assert !std.sys.Fs.exists("/g/gauze.json.bak")?
+        s.password_hash = "hash-2"
+        save_settings("/g", s)?
+        assert load_settings("/g")?.settings.password_hash == "hash-2"
+        assert text_of("/g/gauze.json.bak").contains("hash-1")
+        assert !std.sys.Fs.exists("/g/gauze.json.tmp")?
+    }
+}
+
+test "a corrupt settings file is kept aside and the backup is used" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = gauze.config.defaults()
+        s.password_hash = "good"
+        save_settings("/g", s)?
+        save_settings("/g", s)?
+        std.sys.Fs.write("/g/gauze.json", std.bytes.of_str("{ not json"))?
+        let l = load_settings("/g")?
+        assert !l.fresh
+        assert l.settings.password_hash == "good"
+        assert l.note.contains("gauze.json.bak")
+        assert text_of("/g/gauze.json.corrupt-0") == "{ not json"
+        assert !std.sys.Fs.exists("/g/gauze.json")?
+    }
+}
+
+test "a corrupt settings file with no backup starts from defaults with a message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.Fs.write("/g/gauze.json", [0xff, 0xfe, 0x00])?
+        let l = load_settings("/g")?
+        assert l.fresh
+        assert l.settings == gauze.config.defaults()
+        assert l.note.contains("default settings")
+        assert std.sys.Fs.exists("/g/gauze.json.corrupt-0")?
+    }
+}
+
+test "a corrupt file never overwrites a good backup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = gauze.config.defaults()
+        s.password_hash = "good"
+        save_settings("/g", s)?
+        save_settings("/g", s)?
+        std.sys.Fs.write("/g/gauze.json", std.bytes.of_str("garbage"))?
+        save_settings("/g", s)?
+        assert text_of("/g/gauze.json.bak").contains("good")
+    }
+}
+
+test "settings are written with mode 0600 on a real disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("gauze-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(std.r#test.TempDir.path(tmp), "data")
+        let s = gauze.config.defaults()
+        save_settings(dir, s)?
+        save_settings(dir, s)?
+        let st = std.sys.Fs.stat(std.path.join(dir, "gauze.json"))?
+        assert (st.mode.to_u64() & 511) == 384
+        let dm = std.sys.Fs.stat(dir)?
+        assert (dm.mode.to_u64() & 511) == 448
+        save_list(std.path.join(dir, "fresh"), "x", [])?
+        assert (std.sys.Fs.stat(std.path.join(dir, "fresh"))?.mode.to_u64() & 511) == 448
+        let bk = std.sys.Fs.stat(std.path.join(dir, "gauze.json.bak"))?
+        assert (bk.mode.to_u64() & 511) == 384
+        assert load_settings(dir)?.settings == s
+    }
+}
+
+test "lists are cached by safe id only" {
+    provide { std.sys.MemFs } {
+        save_list("/g", "ads-1", std.bytes.of_str("0.0.0.0 ads.example\n"))?
+        assert load_list("/g", "ads-1") == std.bytes.of_str("0.0.0.0 ads.example\n")
+        assert load_list("/g", "missing").is_empty()
+        assert load_list("/g", "../gauze").is_empty()
+        let bad = try { save_list("/g", "../x", [])?; false } catch { StoreError { .. } => true }
+        assert bad
+        remove_list("/g", "ads-1")
+        assert load_list("/g", "ads-1").is_empty()
+    }
+}
+
+test "safe_name and is_date" {
+    assert safe_name("oisd_small-2")
+    assert !safe_name("")
+    assert !safe_name("A")
+    assert !safe_name("a/b")
+    assert !safe_name("a.b")
+    assert is_date("2026-12-23")
+    assert !is_date("2026-13-01")
+    assert !is_date("2026-02-30")
+    assert !is_date("2026/12/23")
+    assert !is_date("26-12-23")
+    assert !is_date("../../etc/x")
+}
+
+priv fn day(date: str, total: u64) -> Day {
+    Day {
+        date: date.clone()
+        total
+        blocked: total / 2
+        by_tag: [0, 3]
+        devices: [DeviceDay { id: "aa:bb:cc:dd:ee:ff", queries: total, blocked: 1, active: "01", bypass: 0 }]
+        bypass_attempts: 1
+        top_blocked: ["ads.example"]
+    }
+}
+
+test "days save and load oldest first, last n, skipping damaged files" {
+    provide { std.sys.MemFs } {
+        save_day("/g", day("2026-12-20", 20))?
+        save_day("/g", day("2026-12-22", 22))?
+        save_day("/g", day("2026-12-21", 21))?
+        std.sys.Fs.write("/g/days/2026-12-23.json", std.bytes.of_str("{bad"))?
+        std.sys.Fs.write("/g/days/notes.json", std.bytes.of_str("{}"))?
+        let all = load_days("/g", 7)
+        assert all.len() == 3
+        assert all[0].date == "2026-12-20"
+        assert all[2].total == 22
+        assert all[2].devices[0].id == "aa:bb:cc:dd:ee:ff"
+        let two = load_days("/g", 3)
+        assert two.len() == 2
+        assert two[0].date == "2026-12-21"
+        let bad = try { save_day("/g", day("../x", 1))?; false } catch { StoreError { .. } => true }
+        assert bad
+        assert load_days("/none", 7).is_empty()
+    }
+}
+
+test "log appends JSON lines and prunes old days" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/log")?
+        std.sys.Fs.write("/g/log/2026-12-01.jsonl", std.bytes.of_str("old\n"))?
+        std.sys.Fs.write("/g/log/2026-12-17.jsonl", std.bytes.of_str("kept\n"))?
+        std.sys.Fs.write("/g/log/2026-12-16.jsonl", std.bytes.of_str("gone\n"))?
+        append_log("/g", [ev("ads.example", [192, 168, 1, 20])], "2026-12-23", 7)?
+        append_log("/g", [ev("a\"b", [])], "2026-12-23", 7)?
+        let t = text_of("/g/log/2026-12-23.jsonl")
+        let lines = t.lines()
+        assert lines.len() == 2
+        assert lines[0] == "{\"t\":1766448000000,\"client\":\"192.168.1.20\",\"name\":\"ads.example\",\"qtype\":1,\"outcome\":\"blocked\",\"reason\":\"tag:16\",\"profile\":2,\"latency_us\":120,\"rcode\":3}"
+        assert lines[1].contains("\"name\":\"a\\\"b\"")
+        assert lines[1].contains("\"client\":\"\"")
+        let files = log_files("/g")
+        assert files.len() == 2
+        assert files[0] == "2026-12-17.jsonl"
+        clear_log("/g")
+        assert log_files("/g").is_empty()
+    }
+}
+
+test "every log line is valid JSON even for hostile names" {
+    provide { std.sys.MemFs } {
+        append_log("/g", [ev("\u{0}\n\u{7f}é\\", [1, 2, 3])], "2026-12-23", 7)?
+        let t = text_of("/g/log/2026-12-23.jsonl")
+        assert t.lines().len() == 1
+        let line = t.lines()[0]
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let n = c.field("name")?.as_str()?
+        assert n == "\u{0}\n\u{7f}é\\"
+    }
+}
+
+test "log rejects a bad date" {
+    provide { std.sys.MemFs } {
+        let bad = try { append_log("/g", [], "../../x", 7)?; false } catch { StoreError { .. } => true }
+        assert bad
+    }
+}
+
+test "cutoff_date counts today as day one" {
+    assert cutoff_date("2026-12-23", 7) == "2026-12-17"
+    assert cutoff_date("2026-12-23", 1) == "2026-12-23"
+    assert cutoff_date("2026-12-23", 0) == "2026-12-23"
+    assert cutoff_date("2026-03-01", 2) == "2026-02-28"
+    assert cutoff_date("junk", 7) == ""
+    assert cutoff_date("2026-12-23", std.u64.MAX) != ""
+}
+
+test "addr_text formats v4 and v6" {
+    assert addr_text([10, 0, 0, 1]) == "10.0.0.1"
+    assert addr_text([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) == "fe80:0:0:0:0:0:0:1"
+    assert addr_text([1, 2]) == ""
+}
+
+test "leases round trip; damaged file reads empty" {
+    provide { std.sys.MemFs } {
+        save_leases("/g", [Lease { mac: "aa:bb:cc:dd:ee:ff", ip: "192.168.1.50", hostname: "Kids-iPad", expires: 99 }])?
+        let l = load_leases("/g")
+        assert l.len() == 1
+        assert l[0].hostname == "Kids-iPad"
+        std.sys.Fs.write("/g/leases.json", std.bytes.of_str("[{"))?
+        assert load_leases("/g").is_empty()
+        assert load_leases("/nothing").is_empty()
+    }
+}
+
+test "a missing settings file with a backup loads the backup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = gauze.config.defaults()
+        s.password_hash = "kept"
+        save_settings("/g", s)?
+        save_settings("/g", s)?
+        std.sys.Fs.remove("/g/gauze.json")?
+        let l = load_settings("/g")?
+        assert !l.fresh
+        assert l.settings.password_hash == "kept"
+        assert l.note.contains("missing")
+    }
+}
+
+test "device assignments survive a corrupt settings file through the backup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = gauze.config.defaults()
+        s.devices = [gauze.config.Device { id: "a4:5e:60:00:00:01", name: "Emma's iPad", mac: "a4:5e:60:00:00:01", profile: "kids" }]
+        save_settings("/g", s)?
+        save_settings("/g", s)?
+        std.sys.Fs.write("/g/gauze.json", std.bytes.of_str("{\"version\": 1, \"devices\": [tru"))?
+        let l = load_settings("/g")?
+        assert l.settings.devices.len() == 1
+        assert l.settings.devices[0].profile == "kids"
+    }
+}

@@ -1,0 +1,101 @@
+/// `https_get`: a small HTTP/1.1 GET for block-list downloads, so the app never needs a full
+/// HTTP client. Host names are looked up through Gauze's own upstreams (never the system
+/// resolver), TLS 1.3 is verified against the trust store the app passes in.
+namespace gauze.core
+
+/// Why a download failed, in plain words.
+pub struct FetchError {
+    pub what: str
+}
+
+/// How many redirects `https_get` follows.
+pub const FETCH_REDIRECTS: u64 = 3
+
+/// The whole download (connect, head and body) must finish within this time.
+pub const FETCH_TIMEOUT_NS: u64 = 120_000_000_000
+
+priv fn fetch_err(what: str) -> FetchError { FetchError { what: what.clone() } }
+
+/// Downloads `url` (`https://`, or plain `http://`) and returns the body, at most `max_bytes`.
+/// Follows up to 3 redirects (never from https down to http), understands chunked and
+/// content-length bodies. `upstreams` resolve the host name (an IP literal needs none).
+pub fn https_get(url: str, trust: gauze.tls.TrustStore, max_bytes: u64, upstreams: [gauze.config.Upstream]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    let deadline = std.sys.Clock.now() + FETCH_TIMEOUT_NS
+    let cur: str = url.clone()
+    let was_tls = false
+    for hop in 0..(FETCH_REDIRECTS + 1) {
+        let u = try { parse_url(cur)? } catch { HttpBad { what } => fail fetch_err(what) }
+        if was_tls && !u.tls { fail fetch_err("refusing a redirect from https to http") }
+        was_tls = u.tls
+        let ip = resolve_host(u.host, trust, upstreams)?
+        let addr = std.sys.SocketAddr.from_ip(ip, u.port)
+        let link: Link = try {
+            if u.tls { tls_connect(addr, u.host, "http/1.1", trust, deadline)? } else { Link.Plain { fd: tcp_connect(addr, deadline)? } }
+        } catch {
+            UpError { what } => fail fetch_err(what),
+        }
+        let req = std.bytes.Bytes.with_capacity(256)
+        req.push_str("GET ${u.target} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: Gauze/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+        let rx = std.bytes.Bytes.new()
+        let body = std.bytes.Bytes.new()
+        let r: Result<(u16, str), UpError> = try {
+            link_write_all(mut link, req, deadline)?
+            let head = http_read_head(mut link, mut rx, deadline)?
+            if head.status == 200 {
+                let _ = http_read_body(mut link, mut rx, head, max_bytes, deadline, mut body)?
+            }
+            .Ok((head.status, head.location.clone()))
+        } catch {
+            e => .Err(e),
+        }
+        link_close(move link)
+        match r {
+            .Err(e) => fail fetch_err(e.what),
+            .Ok((status, location)) => {
+                if status == 200 { return std.bytes.Bytes.into_vec(move body) }
+                let redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+                if !redirect { fail fetch_err("HTTP status $status") }
+                if location.is_empty() { fail fetch_err("redirect without a location") }
+                if hop == FETCH_REDIRECTS { fail fetch_err("too many redirects") }
+                cur = join_location(u, location)
+            }
+        }
+    }
+    fail fetch_err("too many redirects")
+}
+
+/// An IP literal as is; otherwise the first A record (then AAAA) from `upstreams`.
+pub fn resolve_host(host: str, trust: gauze.tls.TrustStore, upstreams: [gauze.config.Upstream]) -> std.sys.IpAddr needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    let lit: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    if lit is .Some(ip) { return ip }
+    let w = Worker.with_upstreams(upstreams, trust, ServerConfig {})
+    let resp = std.bytes.Bytes.new()
+    let found: Result<std.sys.IpAddr, str> = try {
+        .Ok(lookup_addr(mut w, host, mut resp)?)
+    } catch {
+        UpError { what } => .Err(what),
+    }
+    w.close()
+    match found {
+        .Ok(ip) => ip,
+        .Err(what) => fail fetch_err("cannot look up $host: $what"),
+    }
+}
+
+priv fn lookup_addr(mut w: Worker, host: str, mut resp: std.bytes.Bytes) -> std.sys.IpAddr needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    let a = ask_detached(mut w, host, gauze.dns.TYPE_A, mut resp)?
+    for r in a.answers {
+        if r.rtype == gauze.dns.TYPE_A && r.rdata.len() == 4 {
+            return std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([r.rdata[0], r.rdata[1], r.rdata[2], r.rdata[3]]))
+        }
+    }
+    let b = ask_detached(mut w, host, gauze.dns.TYPE_AAAA, mut resp)?
+    for r in b.answers {
+        if r.rtype == gauze.dns.TYPE_AAAA && r.rdata.len() == 16 {
+            let o: [u8; 16] = [0; 16]
+            for i in 0..16 { o[i] = r.rdata[i] }
+            return std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(o))
+        }
+    }
+    fail UpError { what: "no address" }
+}

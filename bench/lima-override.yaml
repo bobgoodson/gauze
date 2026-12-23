@@ -1,0 +1,29 @@
+# Lima port-forwarding override for bench/vm.sh. Install as ~/.colima/_lima/_config/override.yaml
+# (bench/vm.sh checks it is there and identical before it runs anything).
+#
+# Why: colima's own rules forward every guest port listening on 0.0.0.0 to 0.0.0.0 on the Mac (all
+# interfaces, so the LAN), and every guest port on 127.0.0.1 to the Mac's 127.0.0.1, including the
+# VM's own resolver on 127.0.0.1:53. On 23 Dec 2026 that put limactl on the Mac's port 53 and on
+# dozens of high UDP ports on all interfaces. Override rules are checked before colima's, and the
+# first match wins: forward only the three benchmark ports, to the Mac's loopback, and ignore
+# everything else (the docker socket is a socket forward and is unaffected).
+portForwards:
+  - guestIP: 127.0.0.1
+    guestPortRange: [53601, 53603]
+    hostIP: 127.0.0.1
+    hostPortRange: [53601, 53603]
+    proto: any
+  - guestIP: 0.0.0.0
+    guestIPMustBeZero: false
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true
+  - guestIP: "::"
+    guestIPMustBeZero: false
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true
+  - guestIP: 127.0.0.1
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true

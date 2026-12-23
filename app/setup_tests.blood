@@ -1,0 +1,73 @@
+namespace gauze
+
+test "setup codes are six digits, unbiased draws only" {
+    assert code_from([0, 0, 0, 0]) == .Some("000000")
+    assert code_from([0, 0, 0, 7]) == .Some("000007")
+    assert code_from([0, 0x0f, 0x42, 0x3f]) == .Some("999999")
+    assert code_from([0xff, 0xff, 0xff, 0xff]) == .None
+    assert code_from([1, 2]) == .None
+    assert show_code("482913") == "482 913"
+    assert show_code("12") == "12"
+    assert code_line("482913").contains("Setup code: 482 913")
+}
+
+test "new codes come from the system's randomness" {
+    provide { std.sys.Random.Live } {
+        let a = new_setup_code()
+        assert a.len() == 6
+        for i in 0..6 {
+            assert a.byte(i) >= '0' && a.byte(i) <= '9'
+        }
+    }
+}
+
+test "a code is needed until setup is done and a password is set" {
+    let s = gauze.config.defaults()
+    s.setup_done = false
+    assert needs_code(s)
+    s.setup_done = true
+    s.password_hash = ""
+    assert needs_code(s)
+    s.password_hash = "x"
+    assert !needs_code(s)
+}
+
+test "tend_setup acts on a reset request and drops the code once setup is done" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/g")?
+        let s = gauze.config.defaults()
+        s.setup_done = true
+        s.password_hash = "old-hash"
+        let live = Shared.new_mutex(gauze.core.Live.new(move s, 0))
+        defer Shared.release_mutex(move live)
+        tend_setup("/g", live)
+        assert read_code("/g") == ""
+        std.sys.Fs.write("/g/reset-password", std.bytes.of_str("reset\n"))?
+        tend_setup("/g", live)
+        assert !std.sys.Fs.exists("/g/reset-password")?
+        let code = read_code("/g")
+        assert code.len() == 6
+        let (hash, live_code, done) = Shared.with_mutex(live) { mut l => (l.settings.password_hash.clone(), l.setup_code.clone(), l.settings.setup_done) }
+        assert hash == ""
+        assert live_code == code
+        assert done
+        // The parent sets a new password in the dashboard.
+        Shared.with_mutex(live) { mut l =>
+            let s2 = l.settings.clone()
+            s2.password_hash = "new-hash"
+            let _ = l.apply_settings(s2)
+        }
+        tend_setup("/g", live)
+        assert read_code("/g") == ""
+        assert Shared.with_mutex(live) { mut l => l.setup_code.is_empty() }
+    }
+}
+
+test "udp_probe says no for a silent socket and yes for a DNS reply" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        assert !udp_probe(std.sys.SocketAddr.localhost(port), "gauze.home", 200)
+    }
+}

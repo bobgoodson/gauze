@@ -1,0 +1,9 @@
+Package {
+    name: "gauze_policy"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_filter", caps: [] }
+    ]
+}

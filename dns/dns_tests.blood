@@ -1,0 +1,859 @@
+namespace gauze.dns
+
+// Packets captured on 23 Dec 2026 with `dig @127.0.0.1 -p 53531 ...` against a tiny Python
+// relay to 1.1.1.1 (queries exactly as dig 9.10 sends them, answers as Cloudflare returned).
+priv const Q_WWW_A: str = "51950120000100000000000103777777076578616d706c6503636f6d00000100010000291000000000000000"
+priv const R_WWW_A: str = "519581a0000100020000000103777777076578616d706c6503636f6d0000010001c00c00010001000000180004ac4293f3c00c000100010000001800046814179a00002904d0000000000000"
+priv const Q_CASE_AAAA: str = "7d310120000100000000000103577757074578416d506c4503436f4d00001c00010000291000000000000000"
+priv const R_CASE_AAAA: str = "7d3181a0000100020000000103577757074578416d506c4503436f4d00001c0001c00c001c00010000008b0010260647000010000000000000ac4293f3c00c001c00010000008b00102606470000100000000000006814179a00002904d0000000000000"
+priv const Q_GITHUB: str = "199501200001000000000001037777770667697468756203636f6d00000100010000291000000000000000"
+priv const R_GITHUB: str = "199581800001000200000001037777770667697468756203636f6d0000010001c00c0005000100000de70002c010c01000010001000000130004141a9cd700002904d0000000000000"
+priv const Q_NX: str = "ab4801200001000000000001166e6f6e6578697374656e742d6761757a652d74657374076578616d706c6503636f6d00000100010000291000000000000000"
+priv const R_NX: str = "ab4881a00001000000010001166e6f6e6578697374656e742d6761757a652d74657374076578616d706c6503636f6d0000010001c0230006000100000708003207656c6c696f7474026e730a636c6f7564666c617265c02b03646e73c04b905f1895000027100000096000093a800000070800002904d0000000000000"
+priv const Q_MX_NOEDNS: str = "67ec01200001000000000000076578616d706c6503636f6d00000f0001"
+priv const R_MX_NOEDNS: str = "67ec81a00001000100000000076578616d706c6503636f6d00000f0001c00c000f0001000000310003000000"
+priv const Q_TXT_DO: str = "45e001200001000000000001076578616d706c6503636f6d00001000010000291000000080000000"
+priv const R_TXT_DO: str = "45e081a00001000300000001076578616d706c6503636f6d0000100001c00c001000010000012c000c0b763d73706631202d616c6cc00c001000010000012c0021205f6b326e31793476773371746234736b6478396537647874393771726d6d7139c00c002e00010000012c005f00100d020000012c6b2d23d16b2a64b186c9076578616d706c6503636f6d000eac6bb96d97cb5073a2c46c7dfa1624725fe68d86dd2794d4ee945c05fa112b9d55cb448c18d4a67d7c58b090a208730c30fec3ba90ae58e6123f59e66c530a00002904d0000080000000"
+priv const Q_ROOT_TLD: str = "14020120000100000000000105485454505300000100010000291000000000000000"
+priv const R_ROOT_NX: str = "140281a30001000000010001054854545053000001000100000600010001514d004001610c726f6f742d73657276657273036e657400056e73746c640c766572697369676e2d67727303636f6d0078c42c3d000007080000038400093a800001518000002904d0000000000000"
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn qkind(m: [u8]) -> Option<BadKind> {
+    let r = try parse_query(m)
+    if r is .Err(e) { .Some(e.kind) } else { .None }
+}
+
+priv fn akind(m: [u8]) -> Option<BadKind> {
+    let r = try parse_answer(m)
+    if r is .Err(e) { .Some(e.kind) } else { .None }
+}
+
+/// A query header (ID 0x1234, RD) with the given counts, then `body`.
+priv fn query_with(qd: u16, an: u16, ns: u16, ar: u16, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0x1234)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(qd)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+/// A response header (ID 0x1234, QR RD RA) with the given counts, then `body`.
+priv fn answer_with(qd: u16, an: u16, ns: u16, ar: u16, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0x1234)
+    b.push_u16_be(0x8180)
+    b.push_u16_be(qd)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn simple_query(name: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    write_query(0x4242, name, qtype, mut b) catch { Bad { .. } => b.clear() }
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------------------------
+// parse_query
+// ---------------------------------------------------------------------------------------------
+
+test "parse_query reads dig's A query with EDNS" {
+    let m = hex(Q_WWW_A)
+    let q = parse_query(m)?
+    assert q.id == 0x5195
+    assert q.opcode == 0
+    assert q.rd && q.ad && !q.cd
+    assert q.question.name == "www.example.com"
+    assert q.question.qtype == TYPE_A
+    assert q.question.qclass == CLASS_IN
+    assert q.edns == .Some(Edns { payload: 4096, do_bit: false, version: 0 })
+    assert q.raw_len == m.len()
+    assert q.qend == 12 + 17 + 4
+    assert q.udp_limit() == 1232
+    assert !q.bad_edns_version()
+}
+
+test "parse_query lower-cases a 0x20 name and remembers the case" {
+    let q = parse_query(hex(Q_CASE_AAAA))?
+    assert q.question.name == "www.example.com"
+    assert q.question.qtype == TYPE_AAAA
+    // "W w W" -> bytes 1 and 3 (after the length byte at 0) are upper case.
+    assert q.case_bits[0] & 1 == 0
+    assert q.case_bits[0] & 2 == 2
+    assert q.case_bits[0] & 4 == 0
+    assert q.case_bits[0] & 8 == 8
+}
+
+test "parse_query without EDNS and with DO" {
+    let q = parse_query(hex(Q_MX_NOEDNS))?
+    assert q.edns is .None
+    assert q.udp_limit() == 512
+    assert q.question.qtype == TYPE_MX
+    let d = parse_query(hex(Q_TXT_DO))?
+    assert d.edns == .Some(Edns { payload: 4096, do_bit: true, version: 0 })
+}
+
+test "parse_query reads the root name and a single label" {
+    let root = query_with(1, 0, 0, 0, b"\x00\x00\x02\x00\x01")
+    let q = parse_query(root)?
+    assert q.question.name == ""
+    assert q.question.qtype == TYPE_NS
+    let tld = parse_query(hex(Q_ROOT_TLD))?
+    assert tld.question.name == "https"
+}
+
+test "parse_query escapes bytes outside [a-z0-9-_]" {
+    let body: Vec<u8> = b"\x05a.b c\x03x_Y\x02\x00\xff\x00\x00\x01\x00\x01"
+    let q = parse_query(query_with(1, 0, 0, 0, body))?
+    assert q.question.name == "a\\046b\\032c.x_y.\\000\\255"
+    // And the escaped form encodes back to the same wire bytes (lower-cased).
+    let w = std.bytes.Bytes.new()
+    push_name(q.question.name, mut w)?
+    assert w.view_of() == b"\x05a.b c\x03x_y\x02\x00\xff\x00"[..]
+}
+
+test "parse_query rejects short and truncated messages" {
+    assert qkind([]) == .Some(.Short)
+    assert qkind(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00"[..]) == .Some(.Short)
+    // Name runs off the end.
+    assert qkind(query_with(1, 0, 0, 0, b"\x03ww")) == .Some(.Short)
+    // Name without its root byte.
+    assert qkind(query_with(1, 0, 0, 0, b"\x03www")) == .Some(.Short)
+    // Missing qtype/qclass.
+    assert qkind(query_with(1, 0, 0, 0, b"\x03www\x00\x00\x01\x00")) == .Some(.Short)
+    // Announced OPT record missing.
+    assert qkind(query_with(1, 0, 0, 1, b"\x03www\x00\x00\x01\x00\x01")) == .Some(.Short)
+    // OPT rdlen past the end.
+    assert qkind(query_with(1, 0, 0, 1, b"\x03www\x00\x00\x01\x00\x01\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x05\x00")) == .Some(.Short)
+}
+
+test "parse_query rejects responses, other opcodes and question counts" {
+    let r = hex(R_WWW_A)
+    assert qkind(r) == .Some(.NotQuery)
+    let notify = query_with(1, 0, 0, 0, b"\x00\x00\x06\x00\x01")
+    notify[2] = 0x20
+    assert qkind(notify) == .Some(.Opcode)
+    assert qkind(query_with(0, 0, 0, 0, [])) == .Some(.NoQuestion)
+    assert qkind(query_with(2, 0, 0, 0, b"\x00\x00\x01\x00\x01\x00\x00\x01\x00\x01")) == .Some(.ManyQuestions)
+}
+
+test "parse_query rejects trailing bytes" {
+    assert qkind(query_with(1, 0, 0, 0, b"\x01a\x00\x00\x01\x00\x01\x00")) == .Some(.Trailing)
+    let m = hex(Q_WWW_A)
+    m.push(0)
+    assert qkind(m) == .Some(.Trailing)
+}
+
+test "parse_query rejects reserved label types and long labels" {
+    // 0x40 (extended label) and 0x80 (reserved): a 64-byte label is 0x40.
+    assert qkind(query_with(1, 0, 0, 0, b"\x40abc\x00\x00\x01\x00\x01")) == .Some(.BadName)
+    assert qkind(query_with(1, 0, 0, 0, b"\x80abc\x00\x00\x01\x00\x01")) == .Some(.BadName)
+}
+
+priv fn label_run(count: u64, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..count {
+        b.push(size.to_u8())
+        for _ in 0..size { b.push('a') }
+    }
+    b
+}
+
+test "names up to 255 wire bytes are read, longer ones refused" {
+    // 3 x 63-byte labels (192) + 1 x 61 (62) + root = 255.
+    let body = label_run(3, 63)
+    body.push(61)
+    for _ in 0..61u64 { body.push('b') }
+    body.push(0)
+    body.push(0)
+    body.push(1)
+    body.push(0)
+    body.push(1)
+    let q = parse_query(query_with(1, 0, 0, 0, body))?
+    assert q.question.name.len() == 63 * 3 + 61 + 3
+    let w = std.bytes.Bytes.new()
+    push_name(q.question.name, mut w)?
+    assert w.len() == 255
+    // One byte more: 256.
+    let body2 = label_run(3, 63)
+    body2.push(62)
+    for _ in 0..62u64 { body2.push('b') }
+    body2.push(0)
+    body2.push(0)
+    body2.push(1)
+    body2.push(0)
+    body2.push(1)
+    assert qkind(query_with(1, 0, 0, 0, body2)) == .Some(.BadName)
+}
+
+test "a 63-byte label is fine and the 0x20 bits reach past byte 64" {
+    let body: Vec<u8> = label_run(1, 63)
+    body.push(66)
+    for _ in 0..66u64 {}
+    let b2: Vec<u8> = label_run(1, 63)
+    b2.push(3)
+    b2.push('A')
+    b2.push('b')
+    b2.push('C')
+    b2.push(0)
+    b2.push(0)
+    b2.push(1)
+    b2.push(0)
+    b2.push(1)
+    let raw = query_with(1, 0, 0, 0, b2)
+    let q = parse_query(raw)?
+    // Bytes 65 and 67 of the name are upper case: word 1, bits 1 and 3.
+    assert q.case_bits[1] == 0b1010
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .Refused, 60, mut out)
+    assert out.view_of()[12..12 + 69] == raw[12..12 + 69]
+}
+
+test "compression pointers in a query's question are refused" {
+    // Pointer to itself (offset 12).
+    assert qkind(query_with(1, 0, 0, 0, b"\xc0\x0c\x00\x01\x00\x01")) == .Some(.PointerLoop)
+    // Pointer into the header.
+    assert qkind(query_with(1, 0, 0, 0, b"\xc0\x02\x00\x01\x00\x01")) == .Some(.PointerLoop)
+    // Forward pointer.
+    assert qkind(query_with(1, 0, 0, 0, b"\xc0\x12\x00\x01\x00\x01\x01a\x00")) == .Some(.PointerLoop)
+    // Pointer cut in half.
+    assert qkind(query_with(1, 0, 0, 0, b"\xc0")) == .Some(.Short)
+}
+
+test "pointers in later records of a query must point backwards" {
+    // Question a., then an answer record whose owner points back at the question: fine.
+    let ok = query_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert qkind(ok) is .None
+    // Owner pointing at itself (offset 19).
+    let self_ptr = query_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x13\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert qkind(self_ptr) == .Some(.PointerLoop)
+}
+
+test "OPT must be one, in additional, with a root owner and whole options" {
+    let opt: [u8] = b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00"[..]
+    let q1: Vec<u8> = b"\x01a\x00\x00\x01\x00\x01"
+    // Two OPT records.
+    let two: Vec<u8> = q1.clone()
+    for c in opt { two.push(c) }
+    for c in opt { two.push(c) }
+    assert qkind(query_with(1, 0, 0, 2, two)) == .Some(.BadRecord)
+    // OPT in the answer section.
+    let in_an: Vec<u8> = q1.clone()
+    for c in opt { in_an.push(c) }
+    assert qkind(query_with(1, 1, 0, 0, in_an)) == .Some(.BadRecord)
+    // OPT with a non-root owner.
+    let owner: Vec<u8> = q1.clone()
+    for c in b"\x01a\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00"[..] { owner.push(c) }
+    assert qkind(query_with(1, 0, 0, 1, owner)) == .Some(.BadRecord)
+    // An option that overruns the RDATA.
+    let over: Vec<u8> = q1.clone()
+    for c in b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x05\x00\x0a\x00\x08\x01"[..] { over.push(c) }
+    assert qkind(query_with(1, 0, 0, 1, over)) == .Some(.BadRecord)
+    // A well-formed cookie option is fine.
+    let cookie: Vec<u8> = q1.clone()
+    for c in b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x0c\x00\x0a\x00\x08\x01\x02\x03\x04\x05\x06\x07\x08"[..] { cookie.push(c) }
+    let q = parse_query(query_with(1, 0, 0, 1, cookie))?
+    assert q.edns == .Some(Edns { payload: 1232, do_bit: false, version: 0 })
+}
+
+test "EDNS version and payload edge cases" {
+    let v1 = query_with(1, 0, 0, 1, b"\x01a\x00\x00\x01\x00\x01\x00\x00\x29\x04\xd0\x00\x01\x00\x00\x00\x00")
+    let q = parse_query(v1)?
+    assert q.bad_edns_version()
+    let out = std.bytes.Bytes.new()
+    write_rcode(q, RCODE_BADVERS, mut out)
+    let a = parse_answer(out)?
+    assert a.rcode == RCODE_BADVERS
+    assert rcode_of(out) == 0
+    // Tiny payloads count as 512, huge ones as our 1232.
+    let small = parse_query(query_with(1, 0, 0, 1, b"\x01a\x00\x00\x01\x00\x01\x00\x00\x29\x00\x10\x00\x00\x00\x00\x00\x00"))?
+    assert small.udp_limit() == 512
+    let big = parse_query(query_with(1, 0, 0, 1, b"\x01a\x00\x00\x01\x00\x01\x00\x00\x29\xff\xff\x00\x00\x00\x00\x00\x00"))?
+    assert big.udp_limit() == 1232
+}
+
+// ---------------------------------------------------------------------------------------------
+// parse_answer
+// ---------------------------------------------------------------------------------------------
+
+test "parse_answer reads two A records" {
+    let a = parse_answer(hex(R_WWW_A))?
+    assert a.id == 0x5195
+    assert a.rcode == 0
+    assert !a.truncated
+    assert a.question.name == "www.example.com"
+    assert a.answers.len() == 2
+    assert a.answers[0].name == "www.example.com"
+    assert a.answers[0].rtype == TYPE_A
+    assert a.answers[0].ttl == 24
+    assert a.answers[0].rdata == [172u8, 66, 147, 243]
+    assert a.answers[1].rdata == [104u8, 20, 23, 154]
+    assert a.min_ttl == 24
+    assert a.has_opt
+}
+
+test "parse_answer keeps the question's case out of names" {
+    let a = parse_answer(hex(R_CASE_AAAA))?
+    assert a.question.name == "www.example.com"
+    assert a.answers[0].name == "www.example.com"
+    assert a.answers[0].rdata.len() == 16
+    assert a.min_ttl == 139
+}
+
+test "parse_answer expands a compressed CNAME chain" {
+    let a = parse_answer(hex(R_GITHUB))?
+    assert a.answers.len() == 2
+    assert a.answers[0].rtype == TYPE_CNAME
+    assert a.answers[0].target == "github.com"
+    assert a.answers[0].rdata == [6u8, 'g', 'i', 't', 'h', 'u', 'b', 3, 'c', 'o', 'm', 0]
+    assert a.answers[1].name == "github.com"
+    assert a.answers[1].ttl == 19
+    assert a.min_ttl == 19
+}
+
+test "NXDOMAIN uses the SOA for negative caching" {
+    // Cloudflare answers this one NOERROR/NODATA (example.com has no such name but a wildcard
+    // policy); it is negative either way.
+    let a = parse_answer(hex(R_NX))?
+    assert a.rcode == RCODE_NOERROR
+    assert a.answers.len() == 0
+    assert a.authority == 1
+    assert a.min_ttl == 1800
+    // The root's SOA: TTL 86349, MINIMUM 86400 -> 86349.
+    let r = parse_answer(hex(R_ROOT_NX))?
+    assert r.min_ttl == 86349
+}
+
+test "negative answers without an SOA are not cached" {
+    let m = answer_with(1, 0, 0, 0, b"\x01a\x00\x00\x01\x00\x01")
+    let a = parse_answer(m)?
+    assert a.min_ttl == 0
+}
+
+test "SOA MINIMUM below the SOA TTL wins" {
+    let b: Vec<u8> = b"\x01a\x00\x00\x01\x00\x01\xc0\x0c\x00\x06\x00\x01\x00\x00\x0e\x10\x00\x1a\x01m\x00\x01r\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x05"
+    let m = answer_with(1, 0, 1, 0, b)
+    m[3] = 0x83
+    let a = parse_answer(m)?
+    assert a.rcode == RCODE_NXDOMAIN
+    assert a.min_ttl == 5
+}
+
+test "parse_answer reads MX without EDNS and DNSSEC records with DO" {
+    let a = parse_answer(hex(R_MX_NOEDNS))?
+    assert a.answers.len() == 1
+    assert a.answers[0].rtype == TYPE_MX
+    assert a.answers[0].target == ""
+    assert a.answers[0].rdata == [0u8, 0, 0]
+    assert !a.has_opt
+    let t = parse_answer(hex(R_TXT_DO))?
+    assert t.answers.len() == 3
+    assert t.answers[2].rtype == 46
+    assert t.min_ttl == 300
+}
+
+test "parse_answer refuses queries, garbage and bad RDATA" {
+    assert akind(hex(Q_WWW_A)) == .Some(.NotResponse)
+    assert akind([]) == .Some(.Short)
+    assert akind(answer_with(0, 0, 0, 0, [])) == .Some(.NoQuestion)
+    // A record with 5 bytes of RDATA.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x05\x01\x02\x03\x04\x05")) == .Some(.BadRecord)
+    // CNAME whose name ends before the RDATA does.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x05\x00\x01\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01b\x00\x00")) == .Some(.BadRecord)
+    // CNAME whose name runs past the RDATA into the next bytes.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x05\x00\x01\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\x01b\x00")) == .Some(.Short)
+    // Trailing bytes.
+    let m = hex(R_WWW_A)
+    m.push(0)
+    assert akind(m) == .Some(.Trailing)
+}
+
+test "parse_answer refuses compression loops" {
+    // Answer owner points at itself.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x13\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")) == .Some(.PointerLoop)
+    // Two pointers pointing at each other: 19 -> 21 (forward) and 21 -> 19.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x15\xc0\x13\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")) == .Some(.PointerLoop)
+    // A CNAME target pointing back into its own RDATA start (pointer at 31 -> 31).
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x05\x00\x01\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x1f")) == .Some(.PointerLoop)
+    // Pointer into the header.
+    assert akind(answer_with(1, 1, 0, 0, b"\x01a\x00\x00\x01\x00\x01\xc0\x04\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")) == .Some(.PointerLoop)
+}
+
+test "a legal chain of pointers is followed" {
+    // q: b.a. (12); record 1 owner c + ptr->14 ("a."): "c.a"; record 2 owner ptr->rec1 owner.
+    let body: Vec<u8> = b"\x01b\x01a\x00\x00\x01\x00\x01\x01c\xc0\x0e\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x01d\xc0\x15\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04"
+    let a = parse_answer(answer_with(1, 2, 0, 0, body))?
+    assert a.answers[0].name == "c.a"
+    assert a.answers[1].name == "d.c.a"
+}
+
+test "question_matches checks name, type and class" {
+    let q = parse_query(hex(Q_CASE_AAAA))?
+    assert question_matches(hex(R_CASE_AAAA), q)
+    assert !question_matches(hex(R_WWW_A), q)
+    assert !question_matches(hex(Q_CASE_AAAA), q)
+    assert !question_matches([], q)
+    let qa = parse_query(hex(Q_WWW_A))?
+    assert question_matches(hex(R_WWW_A), qa)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writers
+// ---------------------------------------------------------------------------------------------
+
+test "write_blocked NXDOMAIN carries the synthetic SOA and echoes EDNS" {
+    let q = parse_query(hex(Q_WWW_A))?
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .NxDomain, 120, mut out)
+    let a = parse_answer(out)?
+    assert a.id == q.id
+    assert a.rcode == RCODE_NXDOMAIN
+    assert a.question.name == "www.example.com"
+    assert a.authority == 1
+    assert a.min_ttl == 120
+    assert a.has_opt
+    let f = flags_of(out)
+    assert f & FLAG_QR != 0 && f & FLAG_RD != 0 && f & FLAG_RA != 0 && f & FLAG_AD == 0
+    // Question bytes are the query's.
+    assert out.view_of()[12..q.qend] == hex(Q_WWW_A)[12..q.qend]
+    // The SOA reads as gauze.home / hostmaster.gauze.home.
+    let soa_at = q.qend + 12
+    assert name_at(out, soa_at)? == "gauze.home"
+    assert name_at(out, soa_at + 12)? == "hostmaster.gauze.home"
+}
+
+test "write_blocked NullIp answers 0.0.0.0, :: or NODATA" {
+    let qa = parse_query(simple_query("ads.example", TYPE_A))?
+    let out = std.bytes.Bytes.new()
+    write_blocked(qa, .NullIp, 10, mut out)
+    let a = parse_answer(out)?
+    assert a.rcode == 0
+    assert a.answers.len() == 1
+    assert a.answers[0].rdata == [0u8, 0, 0, 0]
+    assert a.answers[0].name == "ads.example"
+    let q6 = parse_query(simple_query("ads.example", TYPE_AAAA))?
+    write_blocked(q6, .NullIp, 10, mut out)
+    let a6 = parse_answer(out)?
+    assert a6.answers[0].rdata.len() == 16
+    let qm = parse_query(simple_query("ads.example", TYPE_MX))?
+    write_blocked(qm, .NullIp, 10, mut out)
+    let am = parse_answer(out)?
+    assert am.rcode == 0 && am.answers.len() == 0 && am.authority == 1 && am.min_ttl == 10
+}
+
+test "write_blocked Refused and write_rcode keep the question" {
+    let q = parse_query(hex(Q_MX_NOEDNS))?
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .Refused, 10, mut out)
+    let a = parse_answer(out)?
+    assert a.rcode == RCODE_REFUSED && !a.has_opt && a.question.qtype == TYPE_MX
+    write_rcode(q, RCODE_SERVFAIL, mut out)
+    assert parse_answer(out)?.rcode == RCODE_SERVFAIL
+    assert out.len() == q.qend
+    // An extended code without OPT can't be sent: SERVFAIL.
+    write_rcode(q, RCODE_BADVERS, mut out)
+    assert rcode_of(out) == RCODE_SERVFAIL
+}
+
+test "answers repeat the client's 0x20 case" {
+    let raw = hex(Q_CASE_AAAA)
+    let q = parse_query(raw)?
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .NxDomain, 60, mut out)
+    assert out.view_of()[12..q.qend] == raw[12..q.qend]
+}
+
+test "a hand-built query with an unencodable name gets SERVFAIL" {
+    let q = Query { id: 7, opcode: 0, rd: true, cd: false, ad: false, question: Question { name: "a..b", qtype: 1, qclass: 1 }, edns: .None }
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .NxDomain, 60, mut out)
+    assert out.len() == 12
+    assert rcode_of(out) == RCODE_SERVFAIL
+    assert id_of(out) == 7
+}
+
+test "write_formerr_raw answers from the header, never to responses" {
+    let out = std.bytes.Bytes.new()
+    write_formerr_raw(b"\xab\xcd\x01\x00\x00\x05"[..], mut out)
+    assert out.is_empty()
+    write_formerr_raw(hex(R_WWW_A), mut out)
+    assert out.is_empty()
+    let junk = query_with(1, 0, 0, 0, b"\xc0\x0c")
+    write_formerr_raw(junk, mut out)
+    assert out.len() == 12
+    assert id_of(out) == 0x1234
+    assert rcode_of(out) == RCODE_FORMERR
+    assert flags_of(out) & FLAG_RD != 0
+    assert flags_of(out) & FLAG_QR != 0
+    let notify = query_with(1, 0, 0, 0, b"\x00\x00\x06\x00\x01")
+    notify[2] = 0x20
+    write_rcode_raw(notify, RCODE_NOTIMP, mut out)
+    assert rcode_of(out) == RCODE_NOTIMP
+    assert (flags_of(out) >> 11) & 0xF == 4
+}
+
+test "write_addrs answers the matching family only" {
+    let q = parse_query(simple_query("gauze.home", TYPE_A))?
+    let out = std.bytes.Bytes.new()
+    write_addrs(q, [[192u8, 168, 1, 2], [0u8; 16].to_vec(), [10u8, 0, 0, 1]], 30, mut out)
+    let a = parse_answer(out)?
+    assert a.answers.len() == 2
+    assert a.answers[0].rdata == [192u8, 168, 1, 2]
+    assert a.answers[1].rdata == [10u8, 0, 0, 1]
+    assert flags_of(out) & FLAG_AA != 0
+    let q6 = parse_query(simple_query("gauze.home", TYPE_AAAA))?
+    write_addrs(q6, [[192u8, 168, 1, 2]], 30, mut out)
+    let a6 = parse_answer(out)?
+    assert a6.rcode == 0 && a6.answers.len() == 0
+}
+
+test "write_cname compresses the chain" {
+    let q = parse_query(simple_query("www.google.com", TYPE_A))?
+    let recs: Vec<Record> = [Record { name: "forcesafesearch.google.com", rtype: TYPE_A, class: CLASS_IN, ttl: 77, rdata: [216u8, 239, 38, 120], target: "" }]
+    let out = std.bytes.Bytes.new()
+    write_cname(q, "forcesafesearch.google.com", recs, 300, mut out)
+    let a = parse_answer(out)?
+    assert a.answers.len() == 2
+    assert a.answers[0].rtype == TYPE_CNAME
+    assert a.answers[0].target == "forcesafesearch.google.com"
+    assert a.answers[0].ttl == 300
+    assert a.answers[1].name == "forcesafesearch.google.com"
+    assert a.answers[1].rdata == [216u8, 239, 38, 120]
+    assert a.answers[1].ttl == 77
+    assert a.min_ttl == 77
+    // The second owner is a 2-byte pointer: header + question + CNAME RR (12 + 28) + A RR (2 + 14).
+    assert out.len() == q.qend + 12 + 28 + 2 + 14 + 11
+}
+
+test "write_cname follows a CNAME inside the records" {
+    let q = parse_query(simple_query("www.youtube.com", TYPE_A))?
+    let cn = std.bytes.Bytes.new()
+    push_name("restrict.l.youtube.com", mut cn)?
+    let recs: Vec<Record> = [
+        Record { name: "restrict.youtube.com", rtype: TYPE_CNAME, class: CLASS_IN, ttl: 50, rdata: cn.into_vec(), target: "restrict.l.youtube.com" },
+        Record { name: "restrict.l.youtube.com", rtype: TYPE_A, class: CLASS_IN, ttl: 40, rdata: [1u8, 2, 3, 4], target: "" },
+    ]
+    let out = std.bytes.Bytes.new()
+    write_cname(q, "restrict.youtube.com", recs, 300, mut out)
+    let a = parse_answer(out)?
+    assert a.answers.len() == 3
+    assert a.answers[1].target == "restrict.l.youtube.com"
+    assert a.answers[2].name == "restrict.l.youtube.com"
+}
+
+test "version.bind and ANY answers" {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(9)
+    b.push_u16_be(0)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    push_name("VERSION.bind", mut b)?
+    b.push_u16_be(TYPE_TXT)
+    b.push_u16_be(CLASS_CH)
+    let q = parse_query(b)?
+    assert q.is_version_query()
+    let out = std.bytes.Bytes.new()
+    write_version(q, "gauze 0.1", mut out)
+    let a = parse_answer(out)?
+    assert a.answers[0].class == CLASS_CH
+    assert a.answers[0].rdata == [9u8, 'g', 'a', 'u', 'z', 'e', ' ', '0', '.', '1']
+    let qa = parse_query(simple_query("example.com", TYPE_ANY))?
+    assert !qa.is_version_query()
+    write_any(qa, 3600, mut out)
+    let aa = parse_answer(out)?
+    assert aa.answers[0].rtype == TYPE_HINFO
+    assert aa.answers[0].rdata == [7u8, 'R', 'F', 'C', '8', '4', '8', '2', 0]
+}
+
+test "write_query round-trips through parse_query" {
+    let out = std.bytes.Bytes.new()
+    write_query(0xbeef, "Forcesafesearch.Google.com.", TYPE_AAAA, mut out)?
+    let q = parse_query(out)?
+    assert q.id == 0xbeef
+    assert q.rd
+    assert q.question.name == "forcesafesearch.google.com"
+    assert q.question.qtype == TYPE_AAAA
+    assert q.edns == .Some(Edns { payload: 1232, do_bit: false, version: 0 })
+    let bad = try write_query(1, "a..b", TYPE_A, mut out)
+    assert bad is .Err(_)
+}
+
+test "push_name refuses bad presentation names and leaves out unchanged" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(7)
+    let long_label: str = ""
+    for _ in 0..64u64 { long_label.push("a") }
+    for n in ["a..b", ".a", "a\\", "a\\25", "a\\256", "a\\2x5", long_label] {
+        let r = try push_name(n, mut out)
+        assert r is .Err(Bad { kind: .BadName })
+        assert out.len() == 1
+    }
+    push_name(".", mut out)?
+    assert out.len() == 2
+    push_name("a\\.b.c", mut out)?
+    assert out.view_of()[2..] == b"\x03a.b\x01c\x00"[..]
+}
+
+test "set_id, id_of and framing" {
+    let m = std.bytes.Bytes.from_vec(hex(Q_WWW_A))
+    set_id(mut m, 0x0102)
+    assert id_of(m) == 0x0102
+    let e = std.bytes.Bytes.new()
+    set_id(mut e, 5)
+    assert e.is_empty()
+    assert id_of([]) == 0
+    let f = std.bytes.Bytes.new()
+    push_framed(m, mut f)
+    assert frame_len(f) == .Some(m.len())
+    assert frame_ready(f)
+    assert !frame_ready(f.view_of()[0..f.len() - 1])
+    assert frame_len(b"\x01"[..]) is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// reuse and fit
+// ---------------------------------------------------------------------------------------------
+
+test "reuse patches ID, question case and TTLs, and replaces OPT" {
+    let cached = hex(R_WWW_A)
+    let raw = hex(Q_CASE_AAAA)
+    // Make a query for www.example.com A in mixed case.
+    let qraw = hex(Q_WWW_A)
+    qraw[13] = 'W'
+    qraw[17] = 'E'
+    qraw[0] = 0xaa
+    qraw[1] = 0xbb
+    let q = parse_query(qraw)?
+    let out = std.bytes.Bytes.new()
+    reuse(cached, q, qraw, 10, q.udp_limit(), mut out)?
+    assert id_of(out) == 0xaabb
+    assert out.view_of()[12..q.qend] == qraw[12..q.qend]
+    let a = parse_answer(out)?
+    assert a.answers.len() == 2
+    assert a.answers[0].ttl == 14
+    assert a.min_ttl == 14
+    assert a.has_opt
+    // Elapsed past the TTL floors at 0.
+    reuse(cached, q, qraw, 1000, q.udp_limit(), mut out)?
+    assert parse_answer(out)?.min_ttl == 0
+    // A question that differs is refused.
+    let r = try reuse(cached, parse_query(raw)?, raw, 0, 512, mut out)
+    assert r is .Err(_)
+}
+
+test "reuse drops the OPT for a query without EDNS and clears AD" {
+    let cached = hex(R_MX_NOEDNS)
+    let qraw = hex(Q_MX_NOEDNS)
+    let q = parse_query(qraw)?
+    let out = std.bytes.Bytes.new()
+    reuse(hex(R_TXT_DO), parse_query(hex(Q_TXT_DO))?, hex(Q_TXT_DO), 0, 4096, mut out)?
+    assert flags_of(out) & FLAG_AD != 0
+    // Same TXT answer for a client without DO/AD: AD cleared, OPT gone.
+    let plain = hex(Q_TXT_DO)
+    plain[3] = 0x00
+    plain.truncate(plain.len() - 11)
+    plain[11] = 0
+    let qp = parse_query(plain)?
+    reuse(hex(R_TXT_DO), qp, plain, 0, 4096, mut out)?
+    assert flags_of(out) & FLAG_AD == 0
+    let a = parse_answer(out)?
+    assert !a.has_opt && a.answers.len() == 3
+    reuse(cached, q, qraw, 0, 512, mut out)?
+    assert parse_answer(out)?.answers.len() == 1
+}
+
+test "reuse truncates with TC and consistent counts" {
+    let cached = hex(R_TXT_DO)
+    let qraw = hex(Q_TXT_DO)
+    let q = parse_query(qraw)?
+    let out = std.bytes.Bytes.new()
+    reuse(cached, q, qraw, 0, 100, mut out)?
+    assert out.len() <= 100
+    assert is_truncated(out)
+    let a = parse_answer(out)?
+    assert a.answers.len() == 0
+    assert a.has_opt
+    assert out.len() == q.qend + 11
+}
+
+test "fit drops additional records first without TC" {
+    // Answer a. A + additional b. A + OPT.
+    let body: Vec<u8> = b"\x01a\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x01b\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x05\x06\x07\x08\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00"
+    let m = std.bytes.Bytes.from_vec(answer_with(1, 1, 0, 2, body))
+    let full = m.len()
+    fit(mut m, full)?
+    assert m.len() == full
+    fit(mut m, full - 1)?
+    assert !is_truncated(m)
+    let a = parse_answer(m)?
+    assert a.answers.len() == 1 && a.has_opt
+    assert m.len() == full - 17
+    fit(mut m, 30)?
+    assert is_truncated(m)
+    let t = parse_answer(m)?
+    assert t.answers.len() == 0 && t.has_opt
+    fit(mut m, 5)?
+    assert m.len() == 12
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fuzzing: random and mutated packets must never trap, and whatever parses must round-trip.
+// Run long with `blood test dns/ -k fuzz --seeds 0:100000` or `--fuzz 60s`.
+// ---------------------------------------------------------------------------------------------
+
+priv fn corpus(i: u64) -> Vec<u8> {
+    let all = [Q_WWW_A, R_WWW_A, Q_CASE_AAAA, R_CASE_AAAA, Q_GITHUB, R_GITHUB, Q_NX, R_NX, Q_MX_NOEDNS, R_MX_NOEDNS, Q_TXT_DO, R_TXT_DO, Q_ROOT_TLD, R_ROOT_NX]
+    hex(all[i % all.len()])
+}
+
+priv fn interesting(k: u64) -> u8 {
+    let vals: [u8; 12] = [0, 1, 0x0c, 0x3f, 0x40, 0x80, 0xc0, 0xc0, 0xff, 0x29, 0x05, 63]
+    vals[k % 12]
+}
+
+/// A packet drawn from the tape: a captured packet mutated a few times, or random bytes.
+priv fn draw_packet(mut t: std.Tape) -> Vec<u8> {
+    let m: Vec<u8> = []
+    if t.pick(8) == 0 {
+        let n = t.uint_span(0, 80)
+        for _ in 0..n { m.push(t.pick(256).to_u8()) }
+        return m
+    }
+    m = corpus(t.pick(14))
+    let edits = t.uint_span(1, 6)
+    for _ in 0..edits {
+        let len = m.len()
+        let op = t.pick(6)
+        if op == 0 && len > 0 {
+            let at = t.pick(len)
+            m[at] = t.pick(256).to_u8()
+        } else if op == 1 && len > 0 {
+            let at = t.pick(len)
+            m[at] = interesting(t.pick(12))
+        } else if op == 2 && len > 0 {
+            m.truncate(t.pick(len))
+        } else if op == 3 && len > 0 {
+            let at = t.pick(len)
+            m[at] = m[at] ^ (1u8 << t.pick(8).to_u8())
+        } else if op == 4 && len >= 12 {
+            // Bump a section count.
+            let at = 4 + 2 * t.pick(4)
+            m[at + 1] = t.pick(4).to_u8()
+        } else {
+            m.push(interesting(t.pick(12)))
+        }
+    }
+    m
+}
+
+/// Everything a hostile packet can reach. Returns false on a broken invariant.
+priv fn check_packet(m: [u8]) -> bool {
+    let out = std.bytes.Bytes.new()
+    write_formerr_raw(m, mut out)
+    if !out.is_empty() && out.len() != 12 { return false }
+    let qr = try parse_query(m)
+    if qr is .Ok(q) {
+        if q.qend > m.len() || q.raw_len != m.len() { return false }
+        // Re-encoding the name gives the same wire bytes, letter case aside.
+        let w = std.bytes.Bytes.new()
+        let pushed = try push_name(q.question.name, mut w)
+        if pushed.is_err() { return false }
+        if w.len() + 12 + 4 != q.qend { return false }
+        for i in 0..w.len() {
+            if w.byte(i) != lower(m[12 + i]) { return false }
+        }
+        for style in [BlockStyle.NxDomain, BlockStyle.NullIp, BlockStyle.Refused] {
+            write_blocked(q, style, 60, mut out)
+            let a = try parse_answer(out)
+            let .Ok(ans) = a else { return false }
+            if ans.question.name != q.question.name || ans.id != q.id { return false }
+            if out.view_of()[12..q.qend] != m[12..q.qend] { return false }
+        }
+        write_rcode(q, RCODE_BADVERS, mut out)
+        if (try parse_answer(out)).is_err() { return false }
+        // A cached answer for this very question reuses cleanly.
+        write_blocked(q, .NullIp, 60, mut out)
+        let cached = out.view_of().to_vec()
+        let r = std.bytes.Bytes.new()
+        let ru = try reuse(cached, q, m, 5, q.udp_limit(), mut r)
+        if ru.is_err() { return false }
+        if r.len() > q.udp_limit() { return false }
+    }
+    let ar = try parse_answer(m)
+    if ar is .Ok(a) {
+        let qb = std.bytes.Bytes.new()
+        let wq = try write_query(0x77, a.question.name, a.question.qtype, mut qb)
+        if wq.is_err() { return false }
+        let q2 = try parse_query(qb)
+        let .Ok(q) = q2 else { return false }
+        if a.question.qclass == CLASS_IN {
+            for limit in [512u64, 100, 40, 1232] {
+                let ru = try reuse(m, q, qb, 3, limit, mut out)
+                if ru.is_err() { return false }
+                if out.len() > limit && out.len() > q.qend + 11 { return false }
+                let back = try parse_answer(out)
+                if back.is_err() && out.len() > 12 { return false }
+            }
+        }
+        if !question_matches(m, q) && a.question.qclass == CLASS_IN { return false }
+    }
+    // Whatever it is, these must not trap.
+    let any_q = Query { id: 1, opcode: 0, rd: true, cd: false, ad: false, question: Question { name: "www.example.com", qtype: TYPE_A, qclass: CLASS_IN }, edns: .Some(Edns { payload: 1232, do_bit: true }) }
+    let _r1 = try reuse(m, any_q, m, 1, 512, mut out)
+    let _r2 = question_matches(m, any_q)
+    let f = std.bytes.Bytes.from_vec(m.to_vec())
+    let _r3 = try fit(mut f, 64)
+    let _r4 = try name_at(m, 12)
+    true
+}
+
+test "fuzz: mutated and random packets never trap and round-trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64u64 {
+        let m = draw_packet(mut t)
+        assert check_packet(m)
+    }
+}
+
+test "fuzz: random wire names round-trip through text" (seed: u64, mut t: std.Tape) {
+    for _ in 0..6u64 {
+        let body: Vec<u8> = []
+        let labels = t.uint_span(0, 6)
+        for _ in 0..labels {
+            let l = t.uint_span(1, 63)
+            body.push(l.to_u8())
+            for _ in 0..l {
+                // Mostly name-like bytes, sometimes anything.
+                let c: u8 = if t.pick(4) == 0 { t.pick(256).to_u8() } else { interesting(0) + 'a' + t.pick(26).to_u8() }
+                body.push(c)
+            }
+        }
+        body.push(0)
+        body.push(0)
+        body.push(1)
+        body.push(0)
+        body.push(1)
+        let m = query_with(1, 0, 0, 0, body)
+        let ok = body.len() - 4 <= 255
+        let r = try parse_query(m)
+        assert r.is_ok() == ok
+        assert check_packet(m)
+    }
+}
+
+test "the captured corpus passes the fuzz invariants unmutated" {
+    for i in 0..14u64 {
+        assert check_packet(corpus(i))
+    }
+}

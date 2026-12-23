@@ -1,0 +1,19 @@
+Package {
+    name: "gauze_core"
+    version: "0.1.0"
+    // The privacy promise: the part that sees every name your family looks up may use the
+    // network, the clock, randomness and threads. It has no filesystem, process or
+    // environment access, and the compiler refuses to build it if any code here (or anything
+    // it calls) asks for them.
+    caps: [.Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "gauze_dns", caps: [] }
+        Dep { name: "gauze_filter", caps: [] }
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_policy", caps: [] }
+        Dep { name: "gauze_tls", caps: [] }
+        Dep { name: "gauze_tls_io", caps: [.Net] }
+        // `getpeername` only (see peer/package.blood): which device a DNS-over-TCP query is from.
+        Dep { name: "gauze_peer", caps: [], allow_ffi: true }
+    ]
+}

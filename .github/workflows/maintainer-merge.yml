@@ -1,0 +1,88 @@
+# Bob Bot (maintainer): merges LOW-RISK pull requests once CI is green. No AI: the decision is
+# scripts/maintainer/risk.py's fixed path allowlist, re-run here on the exact commit that passed CI.
+#
+# OFF until launch day, and then off again until Bob chooses: needs BOTH repository variables
+# MAINTAINER_ENABLED and MAINTAINER_AUTOMERGE set to "true". MAINTAINER_AUTOMERGE_AUTHORS is
+# "bot" (default: only Bob Bot's own fix PRs) or "all" (contributors' PRs too).
+#
+# workflow_run runs with the base branch's code and secrets. The pull request's commit is
+# fetched as data (git diff, and web/ui files read by the BASE branch's embed.py); none of its
+# code is run.
+name: maintainer-merge
+
+on:
+  workflow_run:
+    # Must match the `name:` of the workflow(s) that test pull requests. Each completion
+    # re-checks; merging still waits until every check on the commit has passed.
+    workflows: ["ci", "release-binaries"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: maintainer-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      vars.MAINTAINER_ENABLED == 'true' && vars.MAINTAINER_AUTOMERGE == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_target')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: maintainer
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bot token (Bob Bot GitHub App, bob-bot-gauze)
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MAINTAINER_APP_ID }}
+          private-key: ${{ secrets.MAINTAINER_APP_PRIVATE_KEY }}
+
+      - name: Check the exact commit and merge it if (and only if) it is low risk
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          AUTHORS: ${{ vars.MAINTAINER_AUTOMERGE_AUTHORS || 'bot' }}
+        run: |
+          set -eu
+          R="$GITHUB_REPOSITORY"
+          bot="${{ steps.app.outputs.app-slug }}[bot]"
+          pr=$(gh pr list -R "$R" --state open --limit 100 --json number,headRefOid,baseRefName,isDraft,author,labels \
+               --jq "[.[] | select(.headRefOid == \"$SHA\" and .baseRefName == \"main\" and (.isDraft | not))][0]")
+          [ -n "$pr" ] && [ "$pr" != null ] || { echo "no open PR to main at $SHA"; exit 0; }
+          N=$(printf '%s' "$pr" | jq -r .number)
+          author=$(printf '%s' "$pr" | jq -r .author.login)
+          if printf '%s' "$pr" | jq -e '.labels | map(.name) | index("needs-bob")' >/dev/null; then
+            echo "#$N is labelled needs-bob: left for Bob"; exit 0; fi
+          case "$author" in "$bot"|"app/${{ steps.app.outputs.app-slug }}") ;; *)
+            [ "$AUTHORS" = all ] || { echo "#$N is from $author; auto-merge is for the bot's own PRs only"; exit 0; } ;; esac
+
+          git fetch --no-tags origin "+refs/pull/$N/head:refs/maintainer/pr"
+          [ "$(git rev-parse refs/maintainer/pr)" = "$SHA" ] || { echo "PR head moved on; a later run decides"; exit 0; }
+          base=$(git merge-base origin/main "$SHA")
+          python3 scripts/maintainer/risk.py --git "$base" "$SHA" | tee /tmp/risk.json
+          [ "$(jq -r .risk /tmp/risk.json)" = low ] || { echo "#$N is not low risk"; exit 0; }
+
+          if jq -e '.checks | index("embed")' /tmp/risk.json >/dev/null; then
+            git worktree add --detach /tmp/head "$SHA"
+            cp web/ui/embed.py /tmp/head/web/ui/embed.py   # the base branch's script, the PR's files
+            python3 /tmp/head/web/ui/embed.py --check || { echo "web/assets.blood doesn't match web/ui"; exit 0; }
+          fi
+
+          # Every check on this exact commit must have finished and passed.
+          bad=$(gh api "repos/$R/commits/$SHA/check-runs?per_page=100" --paginate \
+                --jq '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) | .name')
+          [ -z "$bad" ] || { echo "checks not all green yet: $bad"; exit 0; }
+
+          gh pr merge "$N" -R "$R" --squash --match-head-commit "$SHA"
+          echo "merged #$N ($SHA), low risk: $(jq -c .files /tmp/risk.json)" | tee -a "$GITHUB_STEP_SUMMARY"

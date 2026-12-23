@@ -1,0 +1,25 @@
+/// The address on the other end of a connected socket. The only C this project calls outside
+/// the standard library: `getpeername(2)`, declared alone so the manifest grants exactly it.
+namespace gauze.peer
+
+/// `getpeername` and nothing more (thread-safe, so a server task may call it).
+@target(os: "linux", os: "macos")
+pub shareable extern service PeerSys {
+    fn getpeername(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// The peer of connected raw socket `fd`, or `.None` when it can't be told. The program root
+/// provides `PeerSys` (`provide { gauze.peer.PeerSys }` in `main`).
+pub fn peer_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { PeerSys } {
+    if fd < 0 || !(std.os.target() is .Linux | .MacOs) {
+        return .None
+    }
+    let sin = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        let _ = PeerSys.getpeername(fd, mut sin, mut len)?
+        .Some(std.os.sockaddr_decode(sin, len.len)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}

@@ -1,0 +1,497 @@
+/// Takeover mode (Gauze as the network's DHCP server), supervised: picks the network from the
+/// `interface` setting, checks no other DHCP server answers (every 30 s while one does, every
+/// 10 min while serving), keeps `leases.json` saved, follows the reservations in settings,
+/// and tells parents on the dashboard (`Live.warnings`) when it can't hand out addresses.
+///
+/// It runs whenever takeover is switched on, and stops when it is switched off, without a
+/// restart. Tests only drive the pure parts; the socket parts are exercised on SimNet in
+/// `gauze_dhcp`.
+namespace gauze
+
+/// Every takeover message on the dashboard starts with this (so they can be replaced).
+pub const TAKEOVER_PREFIX: str = "Takeover mode: "
+/// How long to listen for other DHCP servers (ms).
+pub const ROGUE_LISTEN_MS: u64 = 3000
+/// While another DHCP server answers: check again this often (s).
+pub const ROGUE_RETRY_SECS: u64 = 30
+/// While serving alone: check this often (s).
+pub const ROGUE_RECHECK_SECS: u64 = 600
+/// How often the supervisor looks at its state (s): saves, settings changes.
+pub const TAKEOVER_TICK_SECS: u64 = 2
+/// How often the neighbour (ARP) table is read for addresses in use (s).
+pub const TAKEOVER_ARP_SECS: u64 = 60
+
+/// One IPv4 address of an interface, with its prefix length.
+@derive(std.Eq, std.Show)
+pub struct IfAddr4 {
+    pub iface: str
+    pub ip: u32
+    pub prefix: u64
+    /// A point-to-point link (VPN tunnel).
+    pub p2p: bool = false
+}
+
+/// The network takeover mode serves.
+@derive(std.Eq, std.Show)
+pub struct TakeoverNet {
+    pub iface: str
+    pub ip: u32
+    pub mask: u32
+}
+
+priv fn ip4_text(a: u32) -> str {
+    std.sys.Ipv4Addr.from_bits(a).text()
+}
+
+priv fn ip4_of(s: str) -> Option<u32> {
+    let r: Option<u32> = try { .Some(std.sys.Ipv4Addr.parse(s)?.bits()) } catch { std.Malformed { .. } => .None }
+    r
+}
+
+priv fn prefix_mask(p: u64) -> u32 {
+    if p == 0 { return 0 }
+    if p >= 32 { return 0xffffffff }
+    let host: u64 = (1u64 << (32 - p)) - 1
+    (0xffffffffu64 - host).to_u32()
+}
+
+priv fn mask_prefix(m: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..32 {
+        if ((m.to_u64() >> (31 - i)) & 1) == 1 { n += 1 } else { break }
+    }
+    n
+}
+
+priv fn hex_mask(t: str) -> Option<u64> {
+    let s: str = if t.starts_with("0x") || t.starts_with("0X") { let x: str = t[2..]; x.clone() } else { return .None }
+    if s.is_empty() || s.len() > 8 { return .None }
+    let n: u64 = 0
+    for c in s.chars() {
+        let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() } else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() } else { return .None }
+        n = n * 16 + v
+    }
+    .Some(n)
+}
+
+/// Parses IPv4 addresses with prefix lengths: macOS `ifconfig` (`inet 192.168.1.5 netmask
+/// 0xffffff00 ...` under `en0: flags=...`) or Linux `ip -o -4 addr show`
+/// (`2: eth0    inet 192.168.1.5/24 brd ...`). Lines it can't read are skipped.
+pub fn parse_v4_nets(text: str) -> Vec<IfAddr4> {
+    let out: Vec<IfAddr4> = []
+    let iface = ""
+    for line in text.split("\n") {
+        if line.contains(": flags=") {
+            if (try line.find(":")) is .Ok(p) {
+                let n: str = line[0..p]
+                iface = n.clone()
+            }
+            continue
+        }
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        let at = loop (i: u64 = 0) {
+            if i >= words.len() { break Option<u64>.None }
+            if words[i] == "inet" { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(i) = at else { continue }
+        if i + 1 >= words.len() { continue }
+        let name = if i >= 2 && words[0].ends_with(":") { words[1].clone() } else { iface.clone() }
+        let t = words[i + 1].clone()
+        let (bare, slash): (str, u64) = if (try t.find("/")) is .Ok(p) {
+            let tail: str = t[p + 1..].clone()
+            let h: str = t[0..p].clone()
+            (h, std.num.parse_u64(tail) ?? 99)
+        } else {
+            (t, 99)
+        }
+        let .Some(ip) = ip4_of(bare) else { continue }
+        let prefix: u64 = if slash <= 32 { slash } else {
+            let m = loop (j: u64 = i + 2) {
+                if j + 1 >= words.len() { break Option<u64>.None }
+                if words[j] == "netmask" {
+                    let w: str = words[j + 1].clone()
+                    let bits: u64 = match hex_mask(w) { .Some(v) => v, .None => (ip4_of(w) ?? 0).to_u64() }
+                    break if bits == 0 { Option<u64>.None } else { .Some(mask_prefix(bits.to_u32())) }
+                }
+                continue(j + 1)
+            }
+            m ?? 32
+        }
+        out.push(IfAddr4 { iface: name, ip, prefix, p2p: words.contains("-->") })
+    }
+    out
+}
+
+/// 10/8, 172.16/12 or 192.168/16: an address a home network uses.
+pub fn is_private_v4(a: u32) -> bool {
+    (a >> 24) == 10 || (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8
+}
+
+/// Interfaces that can carry a home network: not loopback, link-local, tunnels or virtual.
+priv fn home_candidate(a: IfAddr4) -> bool {
+    !a.p2p && !foreign_iface(a.iface) && (a.ip >> 24) != 127 && a.ip != 0 && (a.ip >> 16) != 0xa9fe
+}
+
+priv fn describe(all: Vec<IfAddr4>) -> str {
+    let parts: Vec<str> = []
+    for a in all {
+        if home_candidate(a) { parts.push("${a.iface} ${ip4_text(a.ip)}") }
+    }
+    if parts.is_empty() { "none" } else { std.text.join(parts, ", ") }
+}
+
+/// Picks the network takeover mode serves. `want` is the `interface` setting; empty means
+/// "the only one there is". Refuses (with a message for parents) when the interface is
+/// missing, its address isn't a private home address, or the computer is also connected to
+/// another network: replies go out as broadcasts, and with two networks Gauze can't be sure
+/// they'd reach the right one.
+pub fn pick_takeover(all: Vec<IfAddr4>, want: str) -> Result<TakeoverNet, str> {
+    let names: Vec<str> = []
+    for a in all {
+        if home_candidate(a) && !names.contains(a.iface) { names.push(a.iface.clone()) }
+    }
+    let chosen: str = if want.is_empty() {
+        if names.is_empty() { return .Err("${TAKEOVER_PREFIX}this computer has no network address yet, so Gauze can't hand out addresses.") }
+        if names.len() > 1 {
+            return .Err("${TAKEOVER_PREFIX}this computer is connected to more than one network (${describe(all)}). Disconnect all but one; Gauze won't hand out addresses when it can't be sure which network they'd go to.")
+        }
+        names[0].clone()
+    } else {
+        want.clone()
+    }
+    let found: Option<u64> = .None
+    let any: bool = false
+    for i in 0..all.len() {
+        if all[i].iface != chosen { continue }
+        any = true
+        if found.is_none() && is_private_v4(all[i].ip) && all[i].prefix >= 8 && all[i].prefix <= 30 { found = .Some(i) }
+    }
+    if !any {
+        return .Err("${TAKEOVER_PREFIX}the network connection \"$chosen\" isn't on this computer or has no IPv4 address (found: ${describe(all)}).")
+    }
+    let .Some(k) = found else {
+        let shown: Vec<str> = []
+        for a in all { if a.iface == chosen { shown.push(ip4_text(a.ip)) } }
+        return .Err("${TAKEOVER_PREFIX}$chosen's address (${std.text.join(shown, ", ")}) isn't a private home address, so Gauze won't hand out addresses there.")
+    }
+    for a in all {
+        if a.iface != chosen && home_candidate(a) {
+            return .Err("${TAKEOVER_PREFIX}this computer is also connected to another network (${a.iface} ${ip4_text(a.ip)}). Disconnect it; Gauze won't hand out addresses when it can't be sure which network they'd go to.")
+        }
+    }
+    let a: view IfAddr4 = all[k]
+    .Ok(TakeoverNet { iface: chosen, ip: a.ip, mask: prefix_mask(a.prefix) })
+}
+
+/// The DHCP settings as served on `n`: its netmask, and a check that the range, router and
+/// reservations sit on that network.
+pub fn takeover_cfg(cfg: gauze.config.Dhcp, n: TakeoverNet) -> Result<gauze.config.Dhcp, str> {
+    let net: u32 = n.ip & n.mask
+    let where = "${n.iface}'s network (${ip4_text(net)}/${mask_prefix(n.mask)})"
+    let start = ip4_of(cfg.range_start) ?? 0
+    let end = ip4_of(cfg.range_end) ?? 0
+    if start == 0 || end == 0 || (start & n.mask) != net || (end & n.mask) != net {
+        return .Err("${TAKEOVER_PREFIX}the address range ${cfg.range_start} - ${cfg.range_end} isn't on $where. Change it in Settings.")
+    }
+    if n.ip >= start && n.ip <= end {
+        return .Err("${TAKEOVER_PREFIX}this computer's own address ${ip4_text(n.ip)} is inside the range it would hand out. Change the range in Settings.")
+    }
+    let router = ip4_of(cfg.router) ?? 0
+    if router == 0 || (router & n.mask) != net {
+        return .Err("${TAKEOVER_PREFIX}the router address \"${cfg.router}\" isn't on $where. Without the right router, devices would have no internet.")
+    }
+    if router == n.ip {
+        return .Err("${TAKEOVER_PREFIX}the router address is this computer's own address. Use your router's address (often ending in .1 or .254).")
+    }
+    .Ok(gauze.config.Dhcp { netmask: ip4_text(n.mask), ..cfg.clone() })
+}
+
+/// The DHCP servers in `found` other than this computer.
+pub fn other_servers(found: Vec<std.sys.Ipv4Addr>, me: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in found {
+        if f.bits() != me { out.push(f.text()) }
+    }
+    out
+}
+
+/// The dashboard message for another DHCP server answering.
+pub fn rogue_message(others: Vec<str>, serving: bool) -> str {
+    let who = std.text.join(others, ", ")
+    if serving {
+        "${TAKEOVER_PREFIX}another DHCP server started answering ($who), probably your router's. Gauze has stopped handing out new addresses (devices it already serves keep theirs) until it's gone. Turn your router's DHCP off; Gauze checks again every 30 seconds."
+    } else {
+        "${TAKEOVER_PREFIX}another DHCP server is answering ($who), probably your router's. Gauze won't hand out addresses until it's off. Turn your router's DHCP off; Gauze checks again every 30 seconds."
+    }
+}
+
+/// Replaces the takeover message on the dashboard (`msg` empty clears it).
+pub fn set_takeover_warning(live: view Shared<Mutex<gauze.core.Live>>, msg: str) {
+    Shared.with_mutex(live) { mut l =>
+        let had: bool = l.warnings.any({ w => w == msg })
+        if !had || msg.is_empty() {
+            l.warnings.retain { w => !w.starts_with(TAKEOVER_PREFIX) }
+            if !msg.is_empty() { l.warnings.push(msg.clone()) }
+        }
+    }
+}
+
+/// Saved leases as the DHCP server keeps them.
+pub fn leases_in(saved: Vec<gauze.store.Lease>) -> Vec<gauze.dhcp.Lease> {
+    let out: Vec<gauze.dhcp.Lease> = []
+    for l in saved {
+        out.push(gauze.dhcp.Lease { mac: l.mac.clone(), ip: l.ip.clone(), hostname: l.hostname.clone(), expires: l.expires, static_lease: l.static_lease })
+    }
+    out
+}
+
+/// The DHCP server's leases as saved (offers not yet taken are left out).
+pub fn leases_out(leases: Vec<gauze.dhcp.Lease>) -> Vec<gauze.store.Lease> {
+    let out: Vec<gauze.store.Lease> = []
+    for l in leases {
+        if l.offered { continue }
+        out.push(gauze.store.Lease { mac: l.mac.clone(), ip: l.ip.clone(), hostname: l.hostname.clone(), expires: l.expires, static_lease: l.static_lease })
+    }
+    out
+}
+
+/// The parts of the DHCP settings that need the server restarted when they change (everything
+/// but the reservations, which are applied live).
+pub fn needs_restart(a: gauze.config.Dhcp, b: gauze.config.Dhcp) -> bool {
+    gauze.config.Dhcp { statics: [], ..a.clone() } != gauze.config.Dhcp { statics: [], ..b.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The supervisor (host effects)
+
+/// `SO_BROADCAST`: 6 on Linux, 0x20 on macOS.
+priv const SO_BROADCAST: i32 = match std.os.target() { .Linux => 6, .MacOs => 32, .Windows => 32, .Wasm => 0 }
+
+/// Turns on `SO_BROADCAST` for the DHCP sockets (std.sys.Net has no op for it yet).
+pub layer gauze.dhcp.Broadcast.Libc: gauze.dhcp.Broadcast needs { std.os.Libc } {
+    fn enable(fd: std.os.Fd) fails { std.sys.IoError } {
+        try {
+            std.os.set_option(fd, std.os.SOL_SOCKET, SO_BROADCAST, 1)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "SO_BROADCAST"),
+        }
+    }
+}
+
+/// This computer's IPv4 addresses with prefix lengths.
+pub fn read_v4_nets() -> Vec<IfAddr4> needs { std.sys.Process } {
+    if std.os.target() is .Linux { return parse_v4_nets(run_text("ip", ["-o", "-4", "addr", "show"])) }
+    parse_v4_nets(run_text("ifconfig", []))
+}
+
+priv fn dhcp_snapshot(live: view Shared<Mutex<gauze.core.Live>>) -> (bool, gauze.config.Dhcp, u64) {
+    Shared.with_mutex(live) { mut l => (l.settings.dhcp.enabled, l.settings.dhcp.clone(), l.settings_rev) }
+}
+
+/// Runs for as long as Gauze does: idle while takeover is off; otherwise one serving session
+/// at a time, restarted when its settings change. Never fails: problems go to the log and the
+/// dashboard.
+pub fn keep_takeover(dir: str, live: view Shared<Mutex<gauze.core.Live>>) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let last_note = ""
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        if rounds == std.u64.MAX { break }
+        let (on, _, rev) = dhcp_snapshot(live)
+        if !on {
+            set_takeover_warning(live, "")
+            last_note = ""
+            std.sys.Clock.sleep(std.time.seconds(TAKEOVER_TICK_SECS.to_i64()))
+            continue
+        }
+        let why = takeover_session(dir, live)
+        if why.is_empty() { continue }
+        set_takeover_warning(live, why)
+        if why != last_note { note(why) }
+        last_note = why.clone()
+        // Try again in 30 s, or as soon as the settings change.
+        wait_change(live, rev, ROGUE_RETRY_SECS)
+    }
+}
+
+/// Sleeps up to `secs`, returning early when the settings revision moves past `rev`.
+priv fn wait_change(live: view Shared<Mutex<gauze.core.Live>>, rev: u64, secs: u64) needs { std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < secs {
+        std.sys.Clock.sleep(std.time.seconds(TAKEOVER_TICK_SECS.to_i64()))
+        waited += TAKEOVER_TICK_SECS
+        let (_, _, now_rev) = dhcp_snapshot(live)
+        if now_rev != rev { return }
+    }
+}
+
+/// Asks the network for DHCP servers other than `me`. An error (port 68 busy, no permission)
+/// counts as "can't tell", which refuses: never serve beside a server we couldn't rule out.
+priv fn look_for_others(me: u32) -> Result<Vec<str>, str> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let r: Result<Vec<str>, str> = try {
+        provide { gauze.dhcp.Broadcast.Libc } {
+            .Ok(other_servers(gauze.dhcp.find_servers(ROGUE_LISTEN_MS)?, me))
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${TAKEOVER_PREFIX}Gauze couldn't check for other DHCP servers (${kind.message()}), so it isn't handing out addresses. It tries again every 30 seconds."),
+    }
+    r
+}
+
+/// One serving session. Returns "" when takeover was switched off or its settings changed (the
+/// caller starts again at once), or why it couldn't serve.
+priv fn takeover_session(dir: str, live: view Shared<Mutex<gauze.core.Live>>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let (_, cfg0, rev0) = dhcp_snapshot(live)
+    let picked = pick_takeover(read_v4_nets(), cfg0.interface)
+    let n: TakeoverNet = match move picked { .Ok(x) => x, .Err(why) => return why }
+    let cfg: gauze.config.Dhcp = match move takeover_cfg(cfg0, n) { .Ok(c) => c, .Err(why) => return why }
+    // Refuse while another DHCP server answers; look again every 30 s.
+    let told = ""
+    loop {
+        match move look_for_others(n.ip) {
+            .Err(why) => return why,
+            .Ok(others) => {
+                if others.is_empty() { break }
+                let msg = rogue_message(others, false)
+                set_takeover_warning(live, msg)
+                if msg != told { note(msg) }
+                told = msg.clone()
+                let (on, c, _) = dhcp_snapshot(live)
+                if !on || needs_restart(c, cfg0) { return "" }
+                let waited: u64 = 0
+                while waited < ROGUE_RETRY_SECS {
+                    std.sys.Clock.sleep(std.time.seconds(TAKEOVER_TICK_SECS.to_i64()))
+                    waited += TAKEOVER_TICK_SECS
+                    let (on2, c2, _) = dhcp_snapshot(live)
+                    if !on2 || needs_restart(c2, cfg0) { return "" }
+                }
+            },
+        }
+    }
+    set_takeover_warning(live, "")
+    let me = std.sys.Ipv4Addr.from_bits(n.ip)
+    let st0 = gauze.dhcp.State.new(cfg, leases_in(gauze.store.load_leases(dir)))
+    st0.sync_statics(cfg0.statics.view_of())
+    let state = Shared.new_mutex(move st0)
+    defer Shared.release_mutex(move state)
+    note("DHCP takeover: handing out ${cfg.range_start} - ${cfg.range_end} on ${n.iface} as ${me.text()} (router ${cfg.router}, DNS ${me.text()})")
+    let failed = ""
+    scope {
+        let srv = fork { serve_until_stopped(cfg, me, state) }
+        failed = mind_session(dir, live, state, cfg0, rev0, n)
+        Shared.with_mutex(state) { mut s => s.stop = true }
+        match std.tasks.Task.join(move srv) {
+            .Ok(why) => if failed.is_empty() { failed = why },
+            .Err(_) => if failed.is_empty() { failed = "${TAKEOVER_PREFIX}the DHCP server stopped unexpectedly." },
+        }
+    }
+    save_leases_now(dir, state)
+    failed
+}
+
+/// The server thread: serves until `State.stop`; returns why it stopped early ("" when asked).
+priv fn serve_until_stopped(cfg: gauze.config.Dhcp, me: std.sys.Ipv4Addr, state: view Shared<Mutex<gauze.dhcp.State>>) -> str needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let why: str = try {
+        provide { gauze.dhcp.Broadcast.Libc } { gauze.dhcp.serve(cfg, me, state)? }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "${TAKEOVER_PREFIX}the DHCP server couldn't run (${kind.message()}). Is Gauze running as a system service (it needs port 67)?",
+    }
+    Shared.with_mutex(state) { mut s => s.stop = true }
+    why
+}
+
+/// Writes `leases.json` (atomically, owner-only) from the server's state.
+priv fn save_leases_now(dir: str, state: view Shared<Mutex<gauze.dhcp.State>>) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let (rows, rev) = Shared.with_mutex(state) { mut s => (leases_out(s.leases), s.rev) }
+    let r = try gauze.store.save_leases(dir, rows)
+    if r is .Err(e) { note("could not save the DHCP leases: ${e.what}") }
+    rev
+}
+
+/// The supervisor's loop while the server runs: saves leases soon after every change, applies
+/// reservation changes, feeds addresses seen on the network to the server, re-checks for other
+/// DHCP servers, and returns when takeover is switched off, its settings change or the server
+/// stops. Returns why it stopped when that's a problem.
+priv fn mind_session(dir: str, live: view Shared<Mutex<gauze.core.Live>>, state: view Shared<Mutex<gauze.dhcp.State>>, cfg0: gauze.config.Dhcp, rev0: u64, n: TakeoverNet) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let saved_rev: u64 = Shared.with_mutex(state) { mut s => s.rev }
+    let seen_rev: u64 = rev0
+    let statics = cfg0.statics.clone()
+    let held: bool = false
+    let now0 = unix_now()
+    let next_check: u64 = now0 + ROGUE_RECHECK_SECS
+    let next_arp: u64 = now0
+    loop {
+        std.sys.Clock.sleep(std.time.seconds(TAKEOVER_TICK_SECS.to_i64()))
+        let now = unix_now()
+        let (stopped, rev) = Shared.with_mutex(state) { mut s => (s.stop, s.rev) }
+        if rev != saved_rev { saved_rev = save_leases_now(dir, state) }
+        if stopped { return "" }
+        let (on, c, lrev) = dhcp_snapshot(live)
+        if lrev != seen_rev {
+            seen_rev = lrev
+            if !on {
+                note("DHCP takeover switched off: Gauze has stopped handing out addresses")
+                return ""
+            }
+            if needs_restart(c, cfg0) {
+                note("DHCP takeover settings changed: restarting the DHCP server")
+                return ""
+            }
+            if c.statics != statics {
+                statics = c.statics.clone()
+                Shared.with_mutex(state) { mut s => s.sync_statics(statics.view_of()) }
+            }
+        }
+        if now >= next_arp {
+            next_arp = now + TAKEOVER_ARP_SECS
+            note_neighbours(state, n, cfg0.lease_secs.to_u64(), now)
+        }
+        if now >= next_check {
+            match move look_for_others(n.ip) {
+                .Err(why) => {
+                    // Can't tell: keep serving the house as before, but say so.
+                    set_takeover_warning(live, why)
+                    next_check = now + ROGUE_RETRY_SECS
+                },
+                .Ok(others) => {
+                    let now_held = !others.is_empty()
+                    if now_held != held {
+                        held = now_held
+                        Shared.with_mutex(state) { mut s => s.hold_new = held }
+                        if held {
+                            let msg = rogue_message(others, true)
+                            note(msg)
+                            set_takeover_warning(live, msg)
+                        } else {
+                            note("DHCP takeover: the other DHCP server has gone; handing out addresses again")
+                            set_takeover_warning(live, "")
+                        }
+                    } else if !held {
+                        set_takeover_warning(live, "")
+                    }
+                    next_check = now + if held { ROGUE_RETRY_SECS } else { ROGUE_RECHECK_SECS }
+                },
+            }
+        }
+    }
+    ""
+}
+
+/// Tells the server which addresses devices on the served network are using right now (from
+/// the neighbour table), so it doesn't offer them to anyone else.
+priv fn note_neighbours(state: view Shared<Mutex<gauze.dhcp.State>>, n: TakeoverNet, lease: u64, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    let neigh = read_neighbours()
+    let keep: u64 = std.num.max<u64>(lease, 600)
+    Shared.with_mutex(state) { mut s =>
+        for x in neigh {
+            let .Some(a) = ip4_of(x.ip) else { continue }
+            if (a & n.mask) != (n.ip & n.mask) || a == n.ip { continue }
+            let _ = s.note_seen(x.mac, x.ip, now + keep, now)
+        }
+    }
+}

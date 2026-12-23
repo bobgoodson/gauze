@@ -1,0 +1,813 @@
+namespace gauze.dhcp
+
+// ---------------------------------------------------------------------------------------------
+// Helpers: a home network 192.168.1.0/24, Gauze on .2, the router on .254, pool .100-.102.
+
+priv const NOW: u64 = 1_800_000_000
+
+priv fn ip(s: str) -> u32 {
+    parse_ip(s) ?? 0
+}
+
+priv fn addr(s: str) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_bits(ip(s))
+}
+
+priv fn cfg() -> gauze.config.Dhcp {
+    gauze.config.Dhcp { enabled: true, range_start: "192.168.1.100", range_end: "192.168.1.102", netmask: "255.255.255.0", router: "192.168.1.254", lease_secs: 3600, domain: "home" }
+}
+
+priv fn server() -> std.sys.Ipv4Addr { addr("192.168.1.2") }
+
+priv fn mac(n: u8) -> Vec<u8> { [0x3cu8, 0x22, 0xfb, 0x10, 0x20, n] }
+
+priv fn mac_str(n: u8) -> str { mac_text(mac(n).view_of()) }
+
+/// A client packet. `opts` are raw option bytes placed after option 53.
+priv struct Pkt {
+    kind: u8
+    hw: Vec<u8>
+    xid: u32 = 0x1234abcd
+    ciaddr: u32 = 0
+    giaddr: u32 = 0
+    flags: u16 = 0
+    opts: Vec<u8> = []
+}
+
+priv fn bytes_of(p: Pkt) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([1u8, 1, 6, 0])
+    b.push_u32_be(p.xid)
+    b.push_u16_be(3)
+    b.push_u16_be(p.flags)
+    b.push_u32_be(p.ciaddr)
+    b.push_u32_be(0)
+    b.push_u32_be(0)
+    b.push_u32_be(p.giaddr)
+    b.push_bytes(p.hw.view_of())
+    for _ in 0u64..10 { b.push_byte(0) }
+    for _ in 0u64..192 { b.push_byte(0) }
+    b.push_u32_be(0x63825363)
+    b.push_bytes([53u8, 1, p.kind])
+    b.push_bytes(p.opts.view_of())
+    b.push_byte(255)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn opt_ip(code: u8, s: str) -> Vec<u8> {
+    let a: [u8; 4] = addr(s).octets()
+    [code, 4, a[0], a[1], a[2], a[3]]
+}
+
+priv fn cat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+/// The value of option `code` in a reply, `.None` when absent.
+priv fn opt(p: [u8], code: u8) -> Option<Vec<u8>> {
+    if p.len() < 240 { return .None }
+    let i: u64 = 240
+    while i < p.len() {
+        let c: u8 = p[i]
+        if c == 0 { i += 1; continue }
+        if c == 255 || i + 1 >= p.len() { return .None }
+        let n: u64 = p[i + 1].to_u64()
+        if i + 2 + n > p.len() { return .None }
+        if c == code { return .Some(std.slice.to_vec(p[i + 2..i + 2 + n])) }
+        i += 2 + n
+    }
+    .None
+}
+
+priv fn opt_u32(p: [u8], code: u8) -> u32 {
+    match opt(p, code) {
+        .Some(v) => if v.len() == 4 { std.bytes.load_u32_be(v.view_of(), 0) } else { 0 },
+        .None => 0,
+    }
+}
+
+priv fn msg_type(p: [u8]) -> u8 {
+    match opt(p, 53) { .Some(v) => if v.len() == 1 { v[0] } else { 0 }, .None => 0 }
+}
+
+priv fn yiaddr(p: [u8]) -> u32 { std.bytes.load_u32_be(p, 16) }
+
+priv fn run(mut st: State, p: Pkt, now: u64) -> Reply {
+    let bytes: Vec<u8> = bytes_of(p)
+    handle(mut st, cfg(), server(), server(), bytes.view_of(), now)
+}
+
+priv fn fresh() -> State { State.new(cfg(), []) }
+
+/// DISCOVER then REQUEST (selecting) for device `n`; returns the bound address.
+priv fn dora(mut st: State, n: u8, now: u64) -> u32 {
+    let off: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(n) }, now)
+    if off.kind != OFFER { return 0 }
+    let a: u32 = yiaddr(off.bytes.view_of())
+    let req_opts: Vec<u8> = cat(opt_ip(50, ip_text(a)), opt_ip(54, "192.168.1.2"))
+    let ack: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(n), opts: req_opts }, now)
+    if ack.kind != ACK { return 0 }
+    yiaddr(ack.bytes.view_of())
+}
+
+priv fn lease_of(st: State, n: u8) -> Option<Lease> {
+    let m: str = mac_str(n)
+    for l in st.leases { if l.mac == m { return .Some(l.clone()) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// DORA
+
+test "discover gets a golden offer" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1) }, NOW)
+    assert r.kind == OFFER
+    let p: [u8] = r.bytes.view_of()
+    assert p.len() == 300
+    // Header: BOOTREPLY, Ethernet, xid echoed, no ciaddr, yiaddr = first pool address.
+    assert p[0] == 2 && p[1] == 1 && p[2] == 6 && p[3] == 0
+    assert std.bytes.load_u32_be(p, 4) == 0x1234abcd
+    assert std.bytes.load_u32_be(p, 12) == 0
+    assert yiaddr(p) == ip("192.168.1.100")
+    assert std.bytes.load_u32_be(p, 20) == 0
+    assert p[28..34].eq(mac(1).view_of())
+    assert std.bytes.load_u32_be(p, 236) == 0x63825363
+    let want: Vec<u8> = [
+        53u8, 1, 2,
+        54, 4, 192, 168, 1, 2,
+        51, 4, 0, 0, 0x0e, 0x10,
+        58, 4, 0, 0, 0x07, 0x08,
+        59, 4, 0, 0, 0x0c, 0x4e,
+        1, 4, 255, 255, 255, 0,
+        3, 4, 192, 168, 1, 254,
+        6, 4, 192, 168, 1, 2,
+        255,
+    ]
+    assert p[240..240 + want.len()].eq(want.view_of())
+    for i in 240 + want.len()..300 { assert p[i] == 0 }
+    // No broadcast flag and no address yet: unicast to the hardware address.
+    assert r.dest == Dest.Hardware { ip: addr("192.168.1.100"), mac: mac_str(1) }
+    let l = lease_of(st, 1) ?? Lease { mac: "", ip: "" }
+    assert l.offered && l.ip == "192.168.1.100" && l.expires == NOW + OFFER_HOLD_SECS
+}
+
+test "full DORA binds the lease" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    assert a == ip("192.168.1.100")
+    let l = lease_of(st, 1) ?? Lease { mac: "", ip: "" }
+    assert !l.offered && l.expires == NOW + 3600 && l.ip == "192.168.1.100"
+    assert st.leases.len() == 1
+}
+
+test "broadcast flag means a broadcast reply" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1), flags: 0x8000 }, NOW)
+    assert r.dest == Dest.Broadcast
+    assert std.bytes.load_u16_be(r.bytes.view_of(), 10) == 0x8000
+    let to = r.dest.socket_addr(std.sys.Ipv4Addr.from_bits(0xffffffff), 68)
+    assert to == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xffffffff), 68))
+}
+
+test "ACK in selecting state echoes no ciaddr and carries the lease options" {
+    let st = fresh()
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(1) }, NOW)
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: cat(opt_ip(50, "192.168.1.100"), opt_ip(54, "192.168.1.2")) }, NOW + 1)
+    assert r.kind == ACK
+    let p: [u8] = r.bytes.view_of()
+    assert msg_type(p) == ACK
+    assert opt_u32(p, 51) == 3600 && opt_u32(p, 58) == 1800 && opt_u32(p, 59) == 3150
+    assert opt_u32(p, 6) == ip("192.168.1.2")
+    assert std.bytes.load_u32_be(p, 12) == 0
+}
+
+test "renewing extends the lease and replies unicast" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), ciaddr: a }, NOW + 1800)
+    assert r.kind == ACK
+    assert r.dest == Dest.Unicast(std.sys.Ipv4Addr.from_bits(a))
+    assert std.bytes.load_u32_be(r.bytes.view_of(), 12) == a
+    assert yiaddr(r.bytes.view_of()) == a
+    let l = lease_of(st, 1) ?? Lease { mac: "", ip: "" }
+    assert l.expires == NOW + 1800 + 3600
+}
+
+test "rebinding (broadcast, no server id) is acknowledged" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), ciaddr: a, flags: 0x8000 }, NOW + 3200)
+    assert r.kind == ACK
+    // ciaddr set wins over the broadcast flag (RFC 2131 §4.1).
+    assert r.dest == Dest.Unicast(std.sys.Ipv4Addr.from_bits(a))
+}
+
+test "a router lease in our pool is adopted on rebind (takeover)" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(7), ciaddr: ip("192.168.1.101") }, NOW)
+    assert r.kind == ACK
+    assert (lease_of(st, 7) ?? Lease { mac: "", ip: "" }).ip == "192.168.1.101"
+}
+
+test "a router lease outside our pool is NAKed so the device starts over" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(7), ciaddr: ip("192.168.1.70") }, NOW)
+    assert r.kind == NAK
+    assert r.dest == Dest.Broadcast
+}
+
+// ---------------------------------------------------------------------------------------------
+// NAK and other servers
+
+test "init-reboot on the wrong subnet gets a NAK" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "10.0.0.5") }, NOW)
+    assert r.kind == NAK
+    let p: [u8] = r.bytes.view_of()
+    assert msg_type(p) == NAK
+    assert yiaddr(p) == 0
+    assert opt(p, 51) is .None
+    assert opt_u32(p, 54) == ip("192.168.1.2")
+    assert r.dest == Dest.Broadcast
+}
+
+test "init-reboot for its own address is acknowledged" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, ip_text(a)) }, NOW + 10)
+    assert r.kind == ACK
+}
+
+test "choosing another server's offer is silent and frees ours" {
+    let st = fresh()
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(1) }, NOW)
+    assert st.leases.len() == 1
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: cat(opt_ip(50, "192.168.1.100"), opt_ip(54, "192.168.1.254")) }, NOW)
+    assert r.kind == 0 && r.bytes.is_empty() && r.dest == Dest.Nowhere
+    assert st.leases.len() == 0
+}
+
+test "renewing an address another device holds gets a NAK" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(2), ciaddr: a }, NOW)
+    assert r.kind == NAK
+    assert (lease_of(st, 1) ?? Lease { mac: "", ip: "" }).ip == ip_text(a)
+}
+
+test "REQUEST for the server or router address is NAKed" {
+    let st = fresh()
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "192.168.1.2") }, NOW).kind == NAK
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "192.168.1.254") }, NOW).kind == NAK
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "192.168.1.255") }, NOW).kind == NAK
+}
+
+test "REQUEST with no address at all is ignored" {
+    let st = fresh()
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1) }, NOW).dest == Dest.Nowhere
+}
+
+// ---------------------------------------------------------------------------------------------
+// DECLINE, RELEASE, INFORM
+
+test "decline holds the address back for a while" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: DECLINE, hw: mac(1), opts: cat(opt_ip(50, ip_text(a)), opt_ip(54, "192.168.1.2")) }, NOW + 5)
+    assert r.dest == Dest.Nowhere
+    assert lease_of(st, 1) is .None
+    assert st.holds.len() == 1
+    // Nobody gets it while held, not even the device that declined it.
+    let b: u32 = dora(mut st, 1, NOW + 6)
+    assert b != a && b != 0
+    let c: u32 = dora(mut st, 2, NOW + 7)
+    assert c != a && c != 0
+    // After the hold, it's back in the pool.
+    let d: u32 = dora(mut st, 3, NOW + 6 + DECLINE_HOLD_SECS)
+    assert d == a
+}
+
+test "a device can't decline someone else's address" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let _ = run(mut st, Pkt { kind: DECLINE, hw: mac(2), opts: opt_ip(50, ip_text(a)) }, NOW)
+    assert st.holds.len() == 0
+    assert lease_of(st, 1) is .Some(_)
+}
+
+test "release ends the lease but keeps the address sticky" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let r: Reply = run(mut st, Pkt { kind: RELEASE, hw: mac(1), ciaddr: a, opts: opt_ip(54, "192.168.1.2") }, NOW + 100)
+    assert r.dest == Dest.Nowhere
+    let l = lease_of(st, 1) ?? Lease { mac: "", ip: "" }
+    assert l.expires == NOW + 100
+    // Another device gets a never-used address first.
+    let b: u32 = dora(mut st, 2, NOW + 200)
+    assert b != a
+    // And the first device gets its old address back.
+    assert dora(mut st, 1, NOW + 300) == a
+}
+
+test "release from another device is ignored" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    let _ = run(mut st, Pkt { kind: RELEASE, hw: mac(2), ciaddr: a }, NOW + 100)
+    assert (lease_of(st, 1) ?? Lease { mac: "", ip: "" }).expires == NOW + 3600
+}
+
+test "inform gets configuration without a lease" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: INFORM, hw: mac(9), ciaddr: ip("192.168.1.50"), opts: [55u8, 2, 6, 15] }, NOW)
+    assert r.kind == ACK
+    let p: [u8] = r.bytes.view_of()
+    assert yiaddr(p) == 0
+    assert std.bytes.load_u32_be(p, 12) == ip("192.168.1.50")
+    assert opt(p, 51) is .None && opt(p, 58) is .None && opt(p, 59) is .None
+    assert opt_u32(p, 6) == ip("192.168.1.2")
+    assert opt(p, 15) == .Some(std.bytes.of_str("home"))
+    assert r.dest == Dest.Unicast(addr("192.168.1.50"))
+    assert st.leases.len() == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Allocation
+
+test "pool exhaustion means no offer, then the oldest expired lease is reclaimed" {
+    let st = fresh()
+    assert dora(mut st, 1, NOW) == ip("192.168.1.100")
+    assert dora(mut st, 2, NOW + 10) == ip("192.168.1.101")
+    assert dora(mut st, 3, NOW + 20) == ip("192.168.1.102")
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(4) }, NOW + 30)
+    assert r.dest == Dest.Nowhere && r.bytes.is_empty()
+    // Device 1's lease runs out first, so device 4 gets its address.
+    assert dora(mut st, 4, NOW + 3605) == ip("192.168.1.100")
+    assert lease_of(st, 1) is .None
+}
+
+test "outstanding offers count as taken until they lapse" {
+    let st = fresh()
+    for n in 1u8..4 {
+        assert run(mut st, Pkt { kind: DISCOVER, hw: mac(n) }, NOW).kind == OFFER
+    }
+    assert run(mut st, Pkt { kind: DISCOVER, hw: mac(4) }, NOW + 1).kind == 0
+    assert run(mut st, Pkt { kind: DISCOVER, hw: mac(4) }, NOW + OFFER_HOLD_SECS + 1).kind == OFFER
+}
+
+test "the same device gets the same address (sticky)" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 5, NOW)
+    let _ = dora(mut st, 6, NOW)
+    // Long after its lease ran out, it still comes back to the same address.
+    assert dora(mut st, 5, NOW + 50000) == a
+    // A repeated DISCOVER from a bound device doesn't shorten its lease.
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(6) }, NOW + 60000)
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(5) }, NOW + 50001)
+    assert yiaddr(r.bytes.view_of()) == a
+    assert (lease_of(st, 5) ?? Lease { mac: "", ip: "" }).expires == NOW + 50000 + 3600
+}
+
+test "the requested address is honoured when free" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1), opts: opt_ip(50, "192.168.1.102") }, NOW)
+    assert yiaddr(r.bytes.view_of()) == ip("192.168.1.102")
+    let r2: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(2), opts: opt_ip(50, "192.168.1.102") }, NOW)
+    assert yiaddr(r2.bytes.view_of()) == ip("192.168.1.100")
+    let r3: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(3), opts: opt_ip(50, "192.168.1.2") }, NOW)
+    assert yiaddr(r3.bytes.view_of()) == ip("192.168.1.101")
+}
+
+test "the server and router addresses are never handed out" {
+    let c: gauze.config.Dhcp = gauze.config.Dhcp { range_start: "192.168.1.1", range_end: "192.168.1.3", router: "192.168.1.1", ..cfg() }
+    let st = State.new(c, [])
+    let seen: Vec<u32> = []
+    for n in 1u8..4 {
+        let b: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(n) })
+        let r: Reply = handle(mut st, c, server(), server(), b.view_of(), NOW)
+        if r.kind == OFFER { seen.push(yiaddr(r.bytes.view_of())) }
+    }
+    assert seen == [ip("192.168.1.3")]
+}
+
+test "a reservation always wins, even outside the pool" {
+    let st = fresh()
+    assert st.set_static(mac_str(8), "192.168.1.50", "printer")
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(8) }, NOW)
+    assert yiaddr(r.bytes.view_of()) == ip("192.168.1.50")
+    assert dora(mut st, 8, NOW) == ip("192.168.1.50")
+    let l = lease_of(st, 8) ?? Lease { mac: "", ip: "" }
+    assert l.static_lease && l.hostname == "printer"
+    // Nobody else may have it.
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(9), opts: opt_ip(50, "192.168.1.50") }, NOW).kind == NAK
+    // And the reserved device can't wander off to another address.
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(8), opts: opt_ip(50, "192.168.1.100") }, NOW).kind == NAK
+    // Release doesn't end a reservation.
+    let _ = run(mut st, Pkt { kind: RELEASE, hw: mac(8), ciaddr: ip("192.168.1.50") }, NOW + 5)
+    assert (lease_of(st, 8) ?? Lease { mac: "", ip: "" }).static_lease
+}
+
+test "a reservation inside the pool is skipped for others" {
+    let st = fresh()
+    assert st.set_static(mac_str(8), "192.168.1.100", "")
+    assert dora(mut st, 1, NOW) == ip("192.168.1.101")
+    assert !st.set_static("nonsense", "192.168.1.100", "")
+    assert !st.set_static(mac_str(8), "not an ip", "")
+}
+
+test "addresses seen on the network aren't offered to others" {
+    let st = fresh()
+    // A phone still on the router's old lease for .100.
+    assert st.note_seen(mac_str(20), "192.168.1.100", NOW + 600, NOW)
+    assert dora(mut st, 1, NOW) == ip("192.168.1.101")
+    // When the phone rebinds, it keeps its address.
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(20), ciaddr: ip("192.168.1.100") }, NOW + 10).kind == ACK
+    // Seeing someone else at a leased address changes nothing.
+    assert !st.note_seen(mac_str(21), "192.168.1.101", NOW + 600, NOW)
+    // A device with a live lease isn't moved by a stale sighting.
+    assert !st.note_seen(mac_str(1), "192.168.1.102", NOW + 600, NOW)
+    assert !st.note_seen("bad", "192.168.1.102", NOW + 600, NOW)
+    assert !st.note_seen(mac_str(22), "192.168.1.102", NOW, NOW)
+    // Extending a known sighting.
+    assert st.note_seen(mac_str(20), "192.168.1.100", NOW + 99999, NOW + 20)
+    assert (lease_of(st, 20) ?? Lease { mac: "", ip: "" }).expires == NOW + 99999
+}
+
+test "hostnames are recorded and cleaned" {
+    let st = fresh()
+    let name: Vec<u8> = cat([12u8, 9], std.bytes.of_str("Sams-iPad"))
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(1), opts: name }, NOW)
+    assert (lease_of(st, 1) ?? Lease { mac: "", ip: "" }).hostname == "Sams-iPad"
+    let hostile: Vec<u8> = cat([12u8, 21], std.bytes.of_str("<script>x</script>\"';"))
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(2), opts: hostile }, NOW)
+    assert (lease_of(st, 2) ?? Lease { mac: "", ip: "" }).hostname == "scriptxscript"
+    // The name survives a REQUEST that doesn't repeat it.
+    let _ = run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "192.168.1.100") }, NOW)
+    assert (lease_of(st, 1) ?? Lease { mac: "", ip: "" }).hostname == "Sams-iPad"
+}
+
+test "parameter list adds domain and broadcast only when asked" {
+    let st = fresh()
+    let plain: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1) }, NOW)
+    assert opt(plain.bytes.view_of(), 15) is .None
+    assert opt(plain.bytes.view_of(), 28) is .None
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(2), opts: [55u8, 6, 1, 3, 6, 15, 28, 119] }, NOW)
+    let p: [u8] = r.bytes.view_of()
+    assert opt(p, 15) == .Some(std.bytes.of_str("home"))
+    assert opt_u32(p, 28) == ip("192.168.1.255")
+    assert opt(p, 119) is .None
+}
+
+test "relayed requests go back to the relay; foreign relays are ignored" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1), giaddr: ip("192.168.1.250") }, NOW)
+    assert r.dest == Dest.Relay(addr("192.168.1.250"))
+    assert r.dest.socket_addr(std.sys.Ipv4Addr.from_bits(0xffffffff), 68) == .Some(std.sys.SocketAddr.v4(addr("192.168.1.250"), 67))
+    let r2: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(2), giaddr: ip("10.1.1.1") }, NOW)
+    assert r2.dest == Dest.Nowhere
+}
+
+test "bad settings answer nobody" {
+    let st = fresh()
+    let bad: Vec<gauze.config.Dhcp> = [
+        gauze.config.Dhcp { netmask: "255.0.255.0", ..cfg() },
+        gauze.config.Dhcp { netmask: "nope", ..cfg() },
+        gauze.config.Dhcp { range_start: "10.0.0.1", ..cfg() },
+        gauze.config.Dhcp { range_start: "192.168.1.200", range_end: "192.168.1.100", ..cfg() },
+        gauze.config.Dhcp { router: "10.0.0.1", ..cfg() },
+        gauze.config.Dhcp { netmask: "255.255.255.255", ..cfg() },
+        gauze.config.Dhcp { netmask: "0.0.0.0", ..cfg() },
+        gauze.config.Dhcp { netmask: "255.255.255.254", ..cfg() },
+        gauze.config.Dhcp { netmask: "128.0.0.0", ..cfg() },
+        gauze.config.Dhcp { range_start: "192.168.1.0", range_end: "192.168.1.0", ..cfg() },
+    ]
+    let b: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1) })
+    for c in bad {
+        assert handle(mut st, c, server(), server(), b.view_of(), NOW).dest == Dest.Nowhere
+    }
+    // Server address equal to the subnet's network address.
+    assert handle(mut st, cfg(), addr("192.168.1.0"), server(), b.view_of(), NOW).dest == Dest.Nowhere
+}
+
+test "an empty range defaults to .100-.199" {
+    let c: gauze.config.Dhcp = gauze.config.Dhcp { range_start: "", range_end: "", ..cfg() }
+    let st = State.new(c, [])
+    let b: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1) })
+    let r: Reply = handle(mut st, c, server(), std.sys.Ipv4Addr.UNSPECIFIED, b.view_of(), NOW)
+    assert yiaddr(r.bytes.view_of()) == ip("192.168.1.100")
+    // DNS 0.0.0.0 means this machine.
+    assert opt_u32(r.bytes.view_of(), 6) == ip("192.168.1.2")
+}
+
+test "lease time is clamped" {
+    let c: gauze.config.Dhcp = gauze.config.Dhcp { lease_secs: 5, ..cfg() }
+    let st = State.new(c, [])
+    let b: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1) })
+    let r: Reply = handle(mut st, c, server(), server(), b.view_of(), NOW)
+    assert opt_u32(r.bytes.view_of(), 51) == 60
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hostile input
+
+test "options overload: message type in the file field" {
+    let st = fresh()
+    let b: Vec<u8> = bytes_of(Pkt { kind: 99, hw: mac(1), opts: [52u8, 1, 1] })
+    // Put option 53 = DISCOVER in the file field (offset 108) and drop the bad one.
+    let b2: Vec<u8> = []
+    for i in 0..b.len() {
+        let x: u8 = if i == 108 { 53 } else if i == 109 { 1 } else if i == 110 { 1 } else if i == 111 { 255 } else if i == 242 { 0 } else { b[i] }
+        b2.push(x)
+    }
+    // Message type 0 in the main field is invalid; overload supplies a valid one.
+    let r: Reply = handle(mut st, cfg(), server(), server(), b2.view_of(), NOW)
+    assert r.kind == OFFER
+}
+
+test "pads between options are skipped and a missing end is tolerated" {
+    let st = fresh()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let base: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1) })
+    b.push_bytes(base.view_of()[0..240])
+    b.push_bytes([0u8, 0, 0, 53, 1, 1, 0, 0, 12, 3, 'a', 'b', 'c'])
+    let r: Reply = handle(mut st, cfg(), server(), server(), b.view_of(), NOW)
+    assert r.kind == OFFER
+    assert (lease_of(st, 1) ?? Lease { mac: "", ip: "" }).hostname == "abc"
+}
+
+test "malformed packets get no reply" {
+    let st = fresh()
+    let good: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1) })
+    // Every truncation.
+    for n in 0..good.len() - 1 {
+        let r: Reply = handle(mut st, cfg(), server(), server(), good.view_of()[0..n], NOW)
+        if n < 243 { assert r.dest == Dest.Nowhere }
+    }
+    let cases: Vec<(u64, u8)> = [(0u64, 2u8), (1, 6), (2, 16), (3, 17), (236, 0), (28, 0xff), (240, 0), (241, 2), (242, 9)]
+    for (at, v) in cases {
+        let b: Vec<u8> = good.clone()
+        b[at] = v
+        let r: Reply = handle(mut st, cfg(), server(), server(), b.view_of(), NOW)
+        assert r.dest == Dest.Nowhere
+    }
+    // An option whose length runs past the end.
+    let over: Vec<u8> = std.slice.to_vec(good.view_of()[0..240])
+    for x in [53u8, 1, 1, 12, 200, 'x'] { over.push(x) }
+    assert handle(mut st, cfg(), server(), server(), over.view_of(), NOW).dest == Dest.Nowhere
+    // An all-zero hardware address.
+    let z: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: [0u8, 0, 0, 0, 0, 0] })
+    assert handle(mut st, cfg(), server(), server(), z.view_of(), NOW).dest == Dest.Nowhere
+    assert st.leases.len() == 0
+}
+
+@overflow(wrap)
+priv fn next_rand(x: u64) -> u64 {
+    let y: u64 = x ^ (x << 13)
+    let z: u64 = y ^ (y >> 7)
+    z ^ (z << 17)
+}
+
+test "random and mutated packets never trap" (seed: u64) {
+    let st = fresh()
+    let good: Vec<u8> = bytes_of(Pkt { kind: REQUEST, hw: mac(1), opts: cat(cat(opt_ip(50, "192.168.1.100"), [55u8, 3, 1, 15, 28, 52, 1, 3, 12, 2, 'h', 'i']), opt_ip(54, "192.168.1.2")) })
+    let x: u64 = next_rand(seed + 0x9e3779b97f4a7c15)
+    for _ in 0u64..400 {
+        x = next_rand(x)
+        let b: Vec<u8> = []
+        if x % 3 == 0 {
+            // Pure noise, sometimes with a valid header so options get parsed.
+            let n: u64 = (x >> 8) % 700
+            for i in 0..n {
+                x = next_rand(x)
+                b.push((x & 255).to_u8())
+            }
+            if b.len() >= 240 && (x & 1) == 1 {
+                for i in 0u64..240 { b[i] = good[i] }
+            }
+        } else {
+            b = good.clone()
+            let flips: u64 = 1 + (x >> 4) % 8
+            for _ in 0..flips {
+                x = next_rand(x)
+                let at: u64 = 236 + (x >> 16) % (b.len() - 236)
+                b[at] = ((x >> 40) & 255).to_u8()
+            }
+            if (x & 4) == 4 { b.truncate(240 + (x >> 24) % (b.len() - 240)) }
+        }
+        let r: Reply = handle(mut st, cfg(), server(), server(), b.view_of(), NOW + (x % 10000))
+        assert r.bytes.is_empty() || r.bytes.len() >= 300
+    }
+    assert st.leases.len() <= 3
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leases file
+
+test "leases round trip through JSON" {
+    let st = fresh()
+    let _ = dora(mut st, 1, NOW)
+    let _ = st.set_static(mac_str(8), "192.168.1.50", "printer")
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: mac(2) }, NOW)
+    let text: str = leases_to_json(st.leases.view_of())
+    let back: Vec<Lease> = leases_from_json(text)?
+    // The pending offer isn't saved.
+    assert back.len() == 2
+    assert back[0] == st.leases[0]
+    let st2 = State.new(cfg(), move back)
+    assert st2.leases.len() == 2
+    assert dora(mut st2, 1, NOW + 10) == ip("192.168.1.100")
+}
+
+test "a damaged leases file never confuses the server" {
+    assert (try leases_from_json("{not json")).is_err()
+    let text: str = "{\"version\":1,\"leases\":[{\"mac\":\"zz\",\"ip\":\"192.168.1.100\"},{\"mac\":\"3C:22:FB:10:20:01\",\"ip\":\"192.168.1.101\",\"hostname\":\"a<b\"},{\"mac\":\"3c:22:fb:10:20:02\",\"ip\":\"999.1.1.1\"},{\"mac\":\"3c:22:fb:10:20:01\",\"ip\":\"192.168.1.102\"}]}"
+    let ls: Vec<Lease> = leases_from_json(text)?
+    let st = State.new(cfg(), move ls)
+    assert st.leases.len() == 1
+    assert st.leases[0].mac == mac_str(1) && st.leases[0].ip == "192.168.1.101" && st.leases[0].hostname == "ab"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sockets (simulated network only: never the real LAN)
+
+priv fn sim_cfg() -> gauze.config.Dhcp {
+    gauze.config.Dhcp { enabled: true, range_start: "127.0.0.100", range_end: "127.0.0.110", netmask: "255.255.255.0", router: "127.0.0.254", lease_secs: 600 }
+}
+
+test "serve answers a DORA exchange on a simulated network" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let lo: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50067))?
+        defer std.sys.Net.close_quiet(move srv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50068))?
+        defer std.sys.Net.close_quiet(move cli)
+        let shared = Shared.new_mutex<State>(State.new(sim_cfg(), []))
+        defer Shared.release_mutex(move shared)
+        let disc: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1), flags: 0x8000 })
+        let req: Vec<u8> = bytes_of(Pkt { kind: REQUEST, hw: mac(1), flags: 0x8000, opts: cat(opt_ip(50, "127.0.0.100"), opt_ip(54, "127.0.0.1")) })
+        let junk: Vec<u8> = [1u8, 2, 3]
+        let to_srv = std.sys.SocketAddr.v4(lo, 50067)
+        let _ = std.sys.Net.send_to(cli, to_srv, junk.view_of())?
+        let _ = std.sys.Net.send_to(cli, to_srv, disc.view_of())?
+        let _ = std.sys.Net.send_to(cli, to_srv, req.view_of())?
+        let opts: ServeOptions = ServeOptions { broadcast: lo, client_port: 50068, max_packets: 3 }
+        serve_on(srv, sim_cfg(), lo, shared, opts)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(cli, mut rx, 1500)?
+        assert msg_type(rx.view_of()) == OFFER
+        assert yiaddr(rx.view_of()) == ip("127.0.0.100")
+        rx.clear()
+        let _ = std.sys.Net.recv_from(cli, mut rx, 1500)?
+        assert msg_type(rx.view_of()) == ACK
+        let n: u64 = shared.with_mutex { mut st => st.leases.len() }
+        assert n == 1
+    }
+}
+
+test "find_servers' collector lists each offering server once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let lo: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+        let me: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50168))?
+        defer std.sys.Net.close_quiet(move me)
+        let router: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50167))?
+        defer std.sys.Net.close_quiet(move router)
+        let xid: u32 = 0x5eed
+        let probe: Vec<u8> = probe_packet(xid)
+        let _ = std.sys.Net.send_to(me, std.sys.SocketAddr.v4(lo, 50167), probe.view_of())?
+        // The fake router answers with our own server code, as a real one would.
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(router, mut rx, 1500)?
+        let st = State.new(sim_cfg(), [])
+        let r: Reply = handle(mut st, sim_cfg(), addr("127.0.0.254"), addr("127.0.0.254"), rx.view_of(), NOW)
+        assert r.kind == OFFER
+        assert r.dest == Dest.Broadcast
+        let _ = std.sys.Net.send_to(router, std.sys.SocketAddr.v4(lo, 50168), r.bytes.view_of())?
+        let _ = std.sys.Net.send_to(router, std.sys.SocketAddr.v4(lo, 50168), r.bytes.view_of())?
+        let found = collect_offers(me, xid, 100)?
+        assert found == [addr("127.0.0.254")]
+    }
+}
+
+test "offer_server ignores other transactions and non-offers" {
+    let st = fresh()
+    let r: Reply = run(mut st, Pkt { kind: DISCOVER, hw: mac(1), xid: 77 }, NOW)
+    assert offer_server(r.bytes.view_of(), 77) == .Some(server())
+    assert offer_server(r.bytes.view_of(), 78) is .None
+    let a: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), xid: 77, opts: opt_ip(50, "192.168.1.100") }, NOW)
+    assert offer_server(a.bytes.view_of(), 77) is .None
+    assert offer_server([1u8, 2, 3], 77) is .None
+    let p: Vec<u8> = probe_packet(9)
+    assert p.len() == 300
+    // Our own probe parses as a valid DISCOVER from a locally administered address.
+    let st2 = fresh()
+    assert handle(mut st2, cfg(), server(), server(), p.view_of(), NOW).kind == OFFER
+    assert st2.leases[0].mac == "02:67:61:75:7a:65"
+}
+
+test "without a broadcast layer serve and find_servers refuse cleanly" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Broadcast.Unsupported } {
+        let r = try find_servers(10)
+        assert r.is_err()
+        let shared = Shared.new_mutex<State>(State.new(sim_cfg(), []))
+        defer Shared.release_mutex(move shared)
+        let r2 = try serve(sim_cfg(), std.sys.Ipv4Addr.LOCALHOST, shared)
+        assert r2.is_err()
+    }
+}
+
+test "tape-driven packets never trap (blood test --fuzz)" (seed: u64, mut t: std.Tape) {
+    let st = fresh()
+    let base: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1), opts: [55u8, 2, 1, 15, 52, 1, 3] })
+    let b: Vec<u8> = std.slice.to_vec(base.view_of()[0..240])
+    let n: u64 = t.pick(120)
+    for _ in 0..n { b.push(t.pick(256).to_u8()) }
+    if t.bool() { b[0] = t.pick(256).to_u8() }
+    for at in [44u64, 108] {
+        if t.bool() {
+            for i in 0u64..8 { b[at + i] = t.pick(256).to_u8() }
+        }
+    }
+    let r: Reply = handle(mut st, cfg(), server(), server(), b.view_of(), NOW + t.pick(100000))
+    assert r.bytes.is_empty() || r.bytes.len() >= 300
+}
+
+// ---------------------------------------------------------------------------------------------
+// Takeover supervision hooks: rev, hold_new, reservations from settings, stop
+
+test "rev changes with every lease change and not otherwise" {
+    let st = fresh()
+    let r0: u64 = st.rev
+    let _ = run(mut st, Pkt { kind: INFORM, hw: mac(9), ciaddr: ip("192.168.1.50") }, NOW)
+    assert st.rev == r0
+    let a: u32 = dora(mut st, 1, NOW)
+    let r1: u64 = st.rev
+    assert r1 > r0
+    let _ = run(mut st, Pkt { kind: REQUEST, hw: mac(1), ciaddr: a }, NOW + 10)
+    assert st.rev > r1
+    let r2: u64 = st.rev
+    let _ = run(mut st, Pkt { kind: RELEASE, hw: mac(1), ciaddr: a }, NOW + 20)
+    assert st.rev > r2
+    let r3: u64 = st.rev
+    let _ = run(mut st, Pkt { kind: DISCOVER, hw: [0u8, 0, 0, 0, 0, 0] }, NOW + 30)
+    assert st.rev == r3
+}
+
+test "while another server answers, only Gauze's own leases are renewed" {
+    let st = fresh()
+    let a: u32 = dora(mut st, 1, NOW)
+    st.hold_new = true
+    // No offers to anyone.
+    assert run(mut st, Pkt { kind: DISCOVER, hw: mac(2) }, NOW).dest == Dest.Nowhere
+    assert run(mut st, Pkt { kind: DISCOVER, hw: mac(1) }, NOW).dest == Dest.Nowhere
+    // A renewal of our own lease still works.
+    let r: Reply = run(mut st, Pkt { kind: REQUEST, hw: mac(1), ciaddr: a }, NOW + 100)
+    assert r.kind == ACK
+    // Anything else is silence, not a NAK that would fight the other server.
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(2), opts: opt_ip(50, "192.168.1.101") }, NOW).dest == Dest.Nowhere
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(2), opts: opt_ip(50, "10.0.0.1") }, NOW).dest == Dest.Nowhere
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1), opts: opt_ip(50, "192.168.1.102") }, NOW).dest == Dest.Nowhere
+    // An expired lease isn't renewed either.
+    assert run(mut st, Pkt { kind: REQUEST, hw: mac(1), ciaddr: a }, NOW + 100000).dest == Dest.Nowhere
+    st.hold_new = false
+    assert run(mut st, Pkt { kind: DISCOVER, hw: mac(2) }, NOW).kind == OFFER
+}
+
+test "reservations follow the settings" {
+    let st = fresh()
+    st.sync_statics([gauze.config.DhcpStatic { mac: mac_str(8), ip: "192.168.1.50", name: "printer" }, gauze.config.DhcpStatic { mac: "junk", ip: "1.2.3.4" }])
+    assert st.leases.len() == 1
+    assert (lease_of(st, 8) ?? Lease { mac: "", ip: "" }).static_lease
+    let r: u64 = st.rev
+    // The same list again changes nothing.
+    st.sync_statics([gauze.config.DhcpStatic { mac: mac_str(8), ip: "192.168.1.50", name: "printer" }])
+    assert st.rev == r
+    // Moved to another address.
+    st.sync_statics([gauze.config.DhcpStatic { mac: mac_str(8), ip: "192.168.1.51", name: "printer" }])
+    assert (lease_of(st, 8) ?? Lease { mac: "", ip: "" }).ip == "192.168.1.51"
+    // Removed: becomes an ordinary expired lease, still sticky.
+    st.sync_statics([])
+    let l = lease_of(st, 8) ?? Lease { mac: "", ip: "" }
+    assert !l.static_lease && l.expires == 0 && l.ip == "192.168.1.51"
+    assert st.rev > r
+}
+
+test "serve_on answers what's waiting, then stops when asked" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let lo: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50267))?
+        defer std.sys.Net.close_quiet(move srv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(lo, 50268))?
+        defer std.sys.Net.close_quiet(move cli)
+        let shared = Shared.new_mutex<State>(State.new(sim_cfg(), []))
+        defer Shared.release_mutex(move shared)
+        let disc: Vec<u8> = bytes_of(Pkt { kind: DISCOVER, hw: mac(1), flags: 0x8000 })
+        let _ = std.sys.Net.send_to(cli, std.sys.SocketAddr.v4(lo, 50267), disc.view_of())?
+        shared.with_mutex { mut st => st.stop = true }
+        serve_on(srv, sim_cfg(), lo, shared, ServeOptions { broadcast: lo, client_port: 50268 })?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(cli, mut rx, 1500)?
+        assert msg_type(rx.view_of()) == OFFER
+    }
+}

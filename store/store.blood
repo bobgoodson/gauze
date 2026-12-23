@@ -1,0 +1,458 @@
+/// Everything Gauze keeps on disk, in one data folder:
+///
+///   gauze.json            settings (written atomically, mode 0600 because it holds the
+///                         dashboard password hash; the previous copy kept as gauze.json.bak)
+///   lists/<id>.txt        last good download of each block list (fast, offline start)
+///   leases.json           DHCP leases (takeover mode only)
+///   days/<YYYY-MM-DD>.json daily counts for the weekly report (no names unless logging is on)
+///   log/<YYYY-MM-DD>.jsonl query log, only in LogMode.Full, deleted after `log_days`
+///
+/// Nothing here trusts what it reads back: a damaged file is set aside and Gauze carries on.
+namespace gauze.store
+
+pub struct StoreError {
+    pub what: str
+}
+
+/// The settings file's name inside the data folder.
+pub const SETTINGS_FILE: str = "gauze.json"
+
+/// Biggest settings file we will read (a family's settings are a few kilobytes).
+priv const MAX_SETTINGS_BYTES: u64 = 8388608
+
+/// Biggest cached list we will read back (1M+ domains is about 30 MB).
+priv const MAX_LIST_BYTES: u64 = 268435456
+
+/// The default data folder: `$GAUZE_DATA`, else `/var/lib/gauze` when running as root on
+/// Linux, `/Library/Application Support/Gauze` as root on macOS, else
+/// `~/.local/share/gauze` / `~/Library/Application Support/Gauze`.
+///
+/// "Root" here means the environment looks like a system service: `USER`/`LOGNAME` is `root`,
+/// or there is no `HOME` at all (launchd and systemd daemons).
+pub fn default_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("GAUZE_DATA") is .Some(d) {
+        return d
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let user = std.sys.Env.var_non_empty("USER") ?? (std.sys.Env.var_non_empty("LOGNAME") ?? "")
+    dir_for(std.os.target() is .MacOs, user == "root" || home.is_empty(), home)
+}
+
+/// The pure part of `default_dir`, for tests.
+pub fn dir_for(macos: bool, root: bool, home: str) -> str {
+    if root {
+        if macos { "/Library/Application Support/Gauze" } else { "/var/lib/gauze" }
+    } else if macos {
+        std.path.join(home, "Library/Application Support/Gauze")
+    } else {
+        std.path.join(home, ".local/share/gauze")
+    }
+}
+
+/// What `load_settings` found.
+pub struct Loaded {
+    pub settings: gauze.config.Settings
+    /// No usable settings were on disk: this is a first run (or a recovery from defaults).
+    pub fresh: bool
+    /// A plain-English note for the log when something was wrong (empty when all is well).
+    pub note: str = ""
+}
+
+/// Loads settings; a missing file gives `gauze.config.defaults()` (and `fresh` true).
+///
+/// A file that cannot be read as settings is kept as `gauze.json.corrupt-<unix time>` (never
+/// deleted). Gauze then tries the previous copy (`gauze.json.bak`) and only falls back to the
+/// defaults when that is unusable too. Validation problems in a readable file are reported in
+/// `note` but the family's settings are kept: losing them would be worse.
+pub fn load_settings(dir: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let path = std.path.join(dir, SETTINGS_FILE)
+    let bak = "$path.bak"
+    if !exists(path) {
+        if exists(bak) {
+            if read_settings(bak) is .Ok(s0) {
+                let note = "gauze.json was missing; the previous copy (gauze.json.bak) was loaded. Changes made just before may be missing."
+                return Loaded { settings: s0.clone(), fresh: false, note }
+            }
+        }
+        return Loaded { settings: gauze.config.defaults(), fresh: true }
+    }
+    let why = match move read_settings(path) {
+        .Ok(s) => {
+            let note = problems_note(s)
+            return Loaded { settings: s, fresh: false, note }
+        },
+        .Err(e) => e,
+    }
+    let stamp = (std.time.wall_ns() / 1000000000).to_u64()
+    let kept = "$path.corrupt-$stamp"
+    std.sys.Fs.rename(path, kept) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+    if exists(bak) {
+        if read_settings(bak) is .Ok(s0) {
+            let s = s0.clone()
+            let note = "gauze.json could not be read ($why); it was kept as gauze.json.corrupt-$stamp and the previous copy (gauze.json.bak) was loaded instead. Changes made just before may be missing: please check devices and profiles."
+            return Loaded { settings: s, fresh: false, note }
+        }
+    }
+    Loaded {
+        settings: gauze.config.defaults()
+        fresh: true
+        note: "gauze.json could not be read ($why); it was kept as gauze.json.corrupt-$stamp and Gauze started with its default settings. Devices are NOT assigned to their profiles (everyone is on the default profile) until you set them up again or restore that file."
+    }
+}
+
+priv fn problems_note(s: gauze.config.Settings) -> str {
+    let problems = gauze.config.validate(s)
+    if problems.is_empty() { return "" }
+    "gauze.json has problems: ${std.text.join(problems, "; ")}"
+}
+
+/// Reads and decodes one settings file; `.Err` carries a short reason.
+priv fn read_settings(path: str) -> Result<gauze.config.Settings, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err(kind.message()) },
+    }
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => { return .Err("not UTF-8 text") } }
+    try { .Ok(gauze.config.decode(text)?) } catch { std.json.Bad { .. } => .Err("not valid settings JSON") }
+}
+
+/// Saves settings atomically with mode 0600 (it holds the password hash). The copy being
+/// replaced is kept as `gauze.json.bak`.
+pub fn save_settings(dir: str, s: gauze.config.Settings) needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(dir)?
+    let path = std.path.join(dir, SETTINGS_FILE)
+    let text = gauze.config.encode(s)
+    if exists(path) {
+        // Only a readable file becomes the backup: never overwrite a good .bak with junk.
+        if read_settings(path) is .Ok(_) {
+            let old = std.sys.Fs.read(path) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+            write_private(std.path.join(dir, "$SETTINGS_FILE.bak"), old.view_of())?
+        }
+    }
+    write_private(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Writes `bytes` to `path` atomically (temp file, then rename) with permission bits 0600.
+/// The folder is created (0700) when missing.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { ensure_dir(parent)? }
+    let tmp = "$path.tmp"
+    if exists(tmp) {
+        std.sys.Fs.remove(tmp) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 384) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+    let wrote = try { std.sys.Fs.write_all(fd, bytes)?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+    let closed = try { std.sys.Fs.close(move fd)?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+    if !wrote.is_empty() || !closed.is_empty() {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail StoreError { what: "could not write $path: $wrote$closed" }
+    }
+    std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+}
+
+/// Saves the last good download of list `id` as `lists/<id>.txt`.
+pub fn save_list(dir: str, id: str, text: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(dir)?
+    if !safe_name(id) {
+        fail StoreError { what: "list id '$id' is not a safe file name" }
+    }
+    let lists = std.path.join(dir, "lists")
+    ensure_dir(lists)?
+    write_private(std.path.join(lists, "$id.txt"), text)?
+}
+
+/// The cached copy of list `id`, empty when there is none (or it cannot be read).
+pub fn load_list(dir: str, id: str) -> Vec<u8> needs { std.sys.Fs } {
+    if !safe_name(id) { return [] }
+    let path = std.path.join(std.path.join(dir, "lists"), "$id.txt")
+    let b = try { std.sys.Fs.read_regular_bounded(path, MAX_LIST_BYTES)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Removes the cached copy of list `id` (the user unsubscribed). Missing is fine.
+pub fn remove_list(dir: str, id: str) needs { std.sys.Fs } {
+    if !safe_name(id) { return }
+    let path = std.path.join(std.path.join(dir, "lists"), "$id.txt")
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// One day's counts for the weekly parent report.
+@derive(std.Json)
+pub struct Day {
+    pub date: str
+    pub total: u64
+    pub blocked: u64
+    /// Block counts by tag bit number.
+    pub by_tag: Vec<u64>
+    /// Per device id: queries, blocked, active 10-minute slots (bitmask as 144 chars "0"/"1").
+    pub devices: Vec<DeviceDay>
+    pub bypass_attempts: u64
+    /// Top blocked names; empty unless the log mode keeps names.
+    pub top_blocked: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DeviceDay {
+    pub id: str
+    pub queries: u64
+    pub blocked: u64
+    pub active: str
+    pub bypass: u64
+}
+
+/// Saves one day's summary as `days/<date>.json` (`date` must be `YYYY-MM-DD`).
+pub fn save_day(dir: str, d: Day) needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(dir)?
+    if !is_date(d.date) {
+        fail StoreError { what: "day summary has a bad date '${d.date}'" }
+    }
+    let days = std.path.join(dir, "days")
+    ensure_dir(days)?
+    let text = std.json.encode<Day>(d)
+    write_private(std.path.join(days, "${d.date}.json"), std.bytes.of_str(text).view_of())?
+}
+
+/// The last `n` days present, oldest first. Damaged files are skipped.
+pub fn load_days(dir: str, n: u64) -> Vec<Day> needs { std.sys.Fs } {
+    let days = std.path.join(dir, "days")
+    let names = dated_files(days, ".json")
+    let out: Vec<Day> = []
+    let start = if names.len() > n { names.len() - n } else { 0 }
+    for i in start..names.len() {
+        let path = std.path.join(days, names[i])
+        let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS_BYTES)? } catch { std.sys.IoError { .. } => { continue } }
+        let text = try { raw.to_str()? } catch { std.Malformed { .. } => { continue } }
+        let day = try { std.json.decode<Day>(text)? } catch { std.json.Bad { .. } => { continue } }
+        out.push(day)
+    }
+    out
+}
+
+/// Appends events to today's log file (caller only calls this in `LogMode.Full`) and removes
+/// files older than `keep_days`. One JSON object per line:
+/// `{"t":ms,"client":"192.168.1.20","name":"example.com","qtype":1,"outcome":"blocked",
+/// "reason":"tag:16","profile":0,"latency_us":120,"rcode":3}`.
+pub fn append_log(dir: str, events: Vec<gauze.policy.QueryEvent>, today: str, keep_days: u64) needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(dir)?
+    if !is_date(today) {
+        fail StoreError { what: "log date '$today' is not YYYY-MM-DD" }
+    }
+    let logs = std.path.join(dir, "log")
+    ensure_dir(logs)?
+    if !events.is_empty() {
+        let b = std.bytes.Bytes.new()
+        for e in events {
+            push_event(mut b, e)
+        }
+        let path = std.path.join(logs, "$today.jsonl")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+        let wrote = try { std.sys.Fs.write_all(fd, b.view_of())?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+        std.sys.Fs.close_quiet(move fd)
+        if !wrote.is_empty() {
+            fail StoreError { what: "could not write the query log: $wrote" }
+        }
+    }
+    prune_log(dir, today, keep_days)
+}
+
+/// Removes log files dated more than `keep_days` before `today` (`keep_days` 1 keeps only
+/// today's file).
+pub fn prune_log(dir: str, today: str, keep_days: u64) needs { std.sys.Fs } {
+    let cutoff = cutoff_date(today, keep_days)
+    if cutoff.is_empty() { return }
+    let logs = std.path.join(dir, "log")
+    for name in dated_files(logs, ".jsonl") {
+        let date: view str = name[0..10]
+        if date < cutoff {
+            let _ = try std.sys.Fs.remove(std.path.join(logs, name))
+        }
+    }
+}
+
+/// The oldest date (`YYYY-MM-DD`) still kept when keeping `keep_days` days up to `today`;
+/// empty when `today` is not a date.
+pub fn cutoff_date(today: str, keep_days: u64) -> str {
+    let d = try { std.time.parse_date(today)? } catch { std.Malformed { .. } => { return "" } }
+    let keep = if keep_days == 0 { 1 } else { std.num.min(keep_days, 100000) }
+    let back = std.time.add_days_checked(d, 0 - (keep - 1).to_i64())
+    let .Some(c) = back else { return "" }
+    std.time.format_date(c)
+}
+
+/// Deletes every log file (when the user turns logging off or presses "Forget history").
+pub fn clear_log(dir: str) needs { std.sys.Fs } {
+    let logs = std.path.join(dir, "log")
+    let entries = try { std.sys.Fs.list(logs)? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.name.ends_with(".jsonl") {
+            let _ = try std.sys.Fs.remove(std.path.join(logs, e.name))
+        }
+    }
+}
+
+/// The names of the log files present (`YYYY-MM-DD.jsonl`), oldest first.
+pub fn log_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    dated_files(std.path.join(dir, "log"), ".jsonl")
+}
+
+/// One DHCP lease as saved in `leases.json` (takeover mode only).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Lease {
+    pub mac: str
+    pub ip: str
+    pub hostname: str = ""
+    /// Unix seconds.
+    pub expires: u64
+    pub static_lease: bool = false
+}
+
+/// Saves the DHCP leases (mode 0600: hostnames say who lives in the house).
+pub fn save_leases(dir: str, leases: Vec<Lease>) needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(dir)?
+    let text = std.json.encode<Vec<Lease>>(leases)
+    write_private(std.path.join(dir, "leases.json"), std.bytes.of_str(text).view_of())?
+}
+
+/// The saved DHCP leases; empty when there are none or the file is damaged.
+pub fn load_leases(dir: str) -> Vec<Lease> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "leases.json")
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS_BYTES)? } catch { std.sys.IoError { .. } => { return [] } }
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => { return [] } }
+    try { std.json.decode<Vec<Lease>>(text)? } catch { std.json.Bad { .. } => [] }
+}
+
+// ---- helpers ----
+
+/// Appends one event as a JSON line.
+pub fn push_event(mut b: std.bytes.Bytes, e: gauze.policy.QueryEvent) {
+    let opts = std.json.PutStrOptions { escape_non_ascii: true }
+    b.push_str("{\"t\":")
+    b.push_u64(e.unix_ms)
+    b.push_str(",\"client\":")
+    std.json.push_str_with(mut b, addr_text(e.client), opts)
+    b.push_str(",\"name\":")
+    std.json.push_str_with(mut b, e.name, opts)
+    b.push_str(",\"qtype\":")
+    b.push_u64(e.qtype.to_u64())
+    b.push_str(",\"outcome\":")
+    std.json.push_str_with(mut b, outcome_name(e.outcome), opts)
+    b.push_str(",\"reason\":")
+    std.json.push_str_with(mut b, reason_name(e.reason), opts)
+    b.push_str(",\"profile\":")
+    b.push_u64(e.profile)
+    b.push_str(",\"latency_us\":")
+    b.push_u64(e.latency_us.to_u64())
+    b.push_str(",\"rcode\":")
+    b.push_u64(e.rcode.to_u64())
+    b.push_str("}\n")
+}
+
+/// The log's word for an outcome.
+pub fn outcome_name(o: gauze.policy.Outcome) -> str {
+    match o {
+        .Forwarded => "forwarded",
+        .Cached => "cached",
+        .Blocked => "blocked",
+        .Rewritten => "rewritten",
+        .Local => "local",
+        .Failed => "failed",
+    }
+}
+
+/// The log's word for a reason (`tag:<n>` and `schedule:<i>` carry their number).
+pub fn reason_name(r: gauze.policy.Reason) -> str {
+    match r {
+        .None => "",
+        .Tag(t) => "tag:$t",
+        .UserBlock => "user-block",
+        .Schedule(i) => "schedule:$i",
+        .Paused => "paused",
+        .Bypass => "bypass",
+        .SafeSearch => "safe-search",
+        .Allowed => "allowed",
+        .ProtectionOff => "protection-off",
+        .ListException => "list-exception",
+    }
+}
+
+/// A 4- or 16-byte address as text (`192.168.1.20`, `fe80:0:0:0:...`); empty otherwise.
+pub fn addr_text(a: [u8]) -> str {
+    let s = ""
+    if a.len() == 4 {
+        for i in 0..4 {
+            if i > 0 { s.push(".") }
+            s.push_u64(a[i].to_u64())
+        }
+    } else if a.len() == 16 {
+        let hex = "0123456789abcdef"
+        for i in 0..8 {
+            if i > 0 { s.push(":") }
+            let w = a[i * 2].to_u64() * 256 + a[i * 2 + 1].to_u64()
+            let started = false
+            for k in 0..4 {
+                let nib = (w >> ((3 - k) * 4)) & 15
+                if nib != 0 || started || k == 3 {
+                    started = true
+                    let c: view str = hex[nib..nib + 1]
+                    s.push(c)
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Is `s` exactly `YYYY-MM-DD` (digits and dashes; checked by the date parser)?
+pub fn is_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    try { let _ = std.time.parse_date(s)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// A list id we are willing to use as a file name: 1..64 of `a-z 0-9 - _`.
+pub fn safe_name(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Files in `dir` named `YYYY-MM-DD<ext>`, sorted oldest first.
+priv fn dated_files(dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return [] } }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.len() == 10 + ext.len() && e.name.ends_with(ext) {
+            let date: str = e.name[0..10]
+            if is_date(date) { out.push(e.name.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Makes `dir` (and its parents). A new data folder is private to its owner (0700): it holds the
+/// settings, the device names and, when turned on, the query log.
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    if exists(dir) { return }
+    let parent = std.path.parent(dir) ?? ""
+    if !parent.is_empty() && !exists(parent) {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+    }
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+}
+
+priv fn io_fail(kind: std.sys.IoKind, path: str) -> StoreError {
+    StoreError { what: "$path: ${kind.message()}" }
+}

@@ -1,0 +1,1126 @@
+/// DNS wire format (RFC 1035, 2308, 3596, 6891, 8482): reading queries and upstream answers,
+/// writing synthesized answers, patching cached answers. Pure: no host services at all
+/// (`caps: []`).
+///
+/// Every reader is total over hostile input: it fails `gauze.dns.Bad`, never traps, never
+/// loops on compression pointers, and never reads past the message.
+///
+/// Compression pointers are followed only backwards: each pointer must land strictly before
+/// the run of labels it was found in, and never inside the 12-byte header, so a walk always
+/// ends after at most one pass over the message.
+namespace gauze.dns
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_NS: u16 = 2
+pub const TYPE_CNAME: u16 = 5
+pub const TYPE_SOA: u16 = 6
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_HINFO: u16 = 13
+pub const TYPE_MX: u16 = 15
+pub const TYPE_TXT: u16 = 16
+pub const TYPE_AAAA: u16 = 28
+pub const TYPE_SRV: u16 = 33
+pub const TYPE_DNAME: u16 = 39
+pub const TYPE_OPT: u16 = 41
+pub const TYPE_SVCB: u16 = 64
+pub const TYPE_HTTPS: u16 = 65
+pub const TYPE_ANY: u16 = 255
+pub const CLASS_IN: u16 = 1
+pub const CLASS_CH: u16 = 3
+
+pub const RCODE_NOERROR: u8 = 0
+pub const RCODE_FORMERR: u8 = 1
+pub const RCODE_SERVFAIL: u8 = 2
+pub const RCODE_NXDOMAIN: u8 = 3
+pub const RCODE_NOTIMP: u8 = 4
+pub const RCODE_REFUSED: u8 = 5
+/// Extended RCODE (needs an OPT record): the query's EDNS version is not supported.
+pub const RCODE_BADVERS: u8 = 16
+
+/// Largest UDP answer we send without EDNS.
+pub const UDP_PLAIN_MAX: u64 = 512
+/// The EDNS payload size we advertise and honour (DNS flag day 2020).
+pub const EDNS_PAYLOAD: u16 = 1232
+/// Largest DNS message over TCP.
+pub const TCP_MAX: u64 = 65535
+
+/// Header flag bits (second 16-bit word of the header).
+pub const FLAG_QR: u16 = 0x8000
+pub const FLAG_AA: u16 = 0x0400
+pub const FLAG_TC: u16 = 0x0200
+pub const FLAG_RD: u16 = 0x0100
+pub const FLAG_RA: u16 = 0x0080
+pub const FLAG_AD: u16 = 0x0020
+pub const FLAG_CD: u16 = 0x0010
+
+/// Longest name in wire form, counting every length byte and the root byte.
+pub const NAME_MAX: u64 = 255
+/// Longest label.
+pub const LABEL_MAX: u64 = 63
+/// Most answer-section records `parse_answer` keeps (a compressed 64 KB answer could otherwise
+/// expand to megabytes of text).
+pub const ANSWER_MAX_RECORDS: u64 = 1024
+/// Most bytes of names, targets and RDATA `parse_answer` expands in total.
+pub const ANSWER_MAX_EXPANDED: u64 = 262144
+
+priv const HEADER_LEN: u64 = 12
+priv const MAX_JUMPS: u64 = 128
+priv const MODE_TEXT: u8 = 1
+priv const MODE_WIRE: u8 = 2
+priv const OFF_QD: u64 = 4
+priv const OFF_AN: u64 = 6
+priv const OFF_NS: u64 = 8
+priv const OFF_AR: u64 = 10
+/// Compression pointer to the question name, which always starts at offset 12.
+priv const PTR_QNAME: u16 = 0xC00C
+
+/// Why a message could not be read.
+@derive(Copy, std.Eq, std.Show)
+pub enum BadKind {
+    /// The message ends in the middle of something.
+    Short
+    /// A query was expected but QR is set.
+    NotQuery
+    /// QDCOUNT is zero.
+    NoQuestion
+    /// QDCOUNT is more than one.
+    ManyQuestions
+    /// A name is malformed: label or name too long, reserved label type, or a name that does
+    /// not encode.
+    BadName
+    /// A compression pointer points forwards, at itself, into the header, or chains too far.
+    PointerLoop
+    /// The opcode is not QUERY.
+    Opcode
+    /// Bytes follow the last record the header announced.
+    Trailing
+    /// A response was expected but QR is clear.
+    NotResponse
+    /// A record is malformed: bad RDATA length for its type, a misplaced or repeated OPT.
+    BadRecord
+    /// The message is longer than 65535 bytes, or expands past `ANSWER_MAX_RECORDS` /
+    /// `ANSWER_MAX_EXPANDED` when read.
+    TooBig
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Bad {
+    pub kind: BadKind
+}
+
+/// The single question of a query. `name` is lower-cased ASCII presentation form without the
+/// trailing dot (`"www.example.com"`, root is `""`); labels holding bytes outside
+/// `[a-z0-9-_]` are escaped as `\DDD` so the text is always printable and unambiguous.
+pub struct Question {
+    pub name: str
+    pub qtype: u16
+    pub qclass: u16
+}
+
+/// EDNS(0) facts from the query's OPT record.
+@derive(Copy, std.Eq)
+pub struct Edns {
+    pub payload: u16
+    pub do_bit: bool
+    /// EDNS version the client asked for; anything but 0 is answered with BADVERS.
+    pub version: u8 = 0
+}
+
+/// A parsed client query. `raw_len` is the length of the bytes it came from.
+pub struct Query {
+    pub id: u16
+    pub opcode: u8
+    pub rd: bool
+    pub cd: bool
+    pub ad: bool
+    pub question: Question
+    pub edns: Option<Edns>
+    /// Length of the message the query was read from.
+    pub raw_len: u64 = 0
+    /// Offset just past the question section in the raw message.
+    pub qend: u64 = 0
+    /// Bit `i` is set when byte `i` of the question name (wire form) was an upper-case
+    /// letter, so answers can repeat the client's 0x20 letter case exactly.
+    pub case_bits: [u64; 4] = [0, 0, 0, 0]
+}
+
+/// The largest answer this query may receive over UDP.
+pub fn Query.udp_limit(q: Query) -> u64 {
+    if q.edns is .Some(e) {
+        let p = e.payload.to_u64()
+        if p < UDP_PLAIN_MAX { UDP_PLAIN_MAX } else if p > EDNS_PAYLOAD.to_u64() { EDNS_PAYLOAD.to_u64() } else { p }
+    } else {
+        UDP_PLAIN_MAX
+    }
+}
+
+/// True when the query carries an OPT record with a version other than 0 (answer it with
+/// `write_rcode(q, RCODE_BADVERS, out)`).
+pub fn Query.bad_edns_version(q: Query) -> bool {
+    if q.edns is .Some(e) { e.version != 0 } else { false }
+}
+
+/// True for a CHAOS-class `version.bind` / `version.server` TXT (or ANY) query.
+pub fn Query.is_version_query(q: Query) -> bool {
+    q.question.qclass == CLASS_CH && (q.question.qtype == TYPE_TXT || q.question.qtype == TYPE_ANY) && (q.question.name == "version.bind" || q.question.name == "version.server")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading helpers
+// ---------------------------------------------------------------------------------------------
+
+@inline
+priv fn rd16(msg: [u8], at: u64) -> u16 {
+    (msg[at].to_u16() << 8) | msg[at + 1].to_u16()
+}
+
+@inline
+priv fn rd32(msg: [u8], at: u64) -> u32 {
+    (msg[at].to_u32() << 24) | (msg[at + 1].to_u32() << 16) | (msg[at + 2].to_u32() << 8) | msg[at + 3].to_u32()
+}
+
+@inline
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+@inline
+priv fn plain_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+priv fn push_escaped(mut text: str, c: u8) {
+    text.push_byte('\\')
+    text.push_byte(('0' + c / 100) & 127)
+    text.push_byte(('0' + (c / 10) % 10) & 127)
+    text.push_byte(('0' + c % 10) & 127)
+}
+
+/// Walks the name starting at `start`, following compression pointers. Returns the offset just
+/// past the name where it starts (after its first pointer when compressed). With `MODE_TEXT`
+/// appends the lower-cased, escaped presentation form to `text`; with `MODE_WIRE` appends the
+/// uncompressed wire form (original letter case) to `wire`.
+priv fn walk_name(msg: [u8], start: u64, mode: u8, mut text: str, mut wire: std.bytes.Bytes) -> u64 fails { Bad } {
+    let n = msg.len()
+    let pos: u64 = start
+    let seg: u64 = start
+    let end: u64 = 0
+    let wire_len: u64 = 0
+    let jumps: u64 = 0
+    let first = true
+    while true {
+        if pos >= n { fail Bad { kind: .Short } }
+        let len = msg[pos]
+        if len == 0 {
+            if mode & MODE_WIRE != 0 { wire.push_byte(0) }
+            if end == 0 { end = pos + 1 }
+            break
+        }
+        let top = len & 0xC0
+        if top == 0xC0 {
+            if pos + 1 >= n { fail Bad { kind: .Short } }
+            let target = ((len & 0x3F).to_u64() << 8) | msg[pos + 1].to_u64()
+            if end == 0 { end = pos + 2 }
+            if target >= seg || target < HEADER_LEN { fail Bad { kind: .PointerLoop } }
+            jumps += 1
+            if jumps > MAX_JUMPS { fail Bad { kind: .PointerLoop } }
+            pos = target
+            seg = target
+        } else if top != 0 {
+            fail Bad { kind: .BadName }
+        } else {
+            let l = len.to_u64()
+            if pos + 1 + l > n { fail Bad { kind: .Short } }
+            wire_len += 1 + l
+            if wire_len + 1 > NAME_MAX { fail Bad { kind: .BadName } }
+            if mode & MODE_TEXT != 0 {
+                if !first { text.push_byte('.') }
+                for i in pos + 1..pos + 1 + l {
+                    let c = lower(msg[i])
+                    if plain_name_byte(c) { text.push_byte(c & 127) } else { push_escaped(mut text, c) }
+                }
+            }
+            if mode & MODE_WIRE != 0 { wire.push_bytes(msg[pos..pos + 1 + l]) }
+            first = false
+            pos += 1 + l
+        }
+    }
+    end
+}
+
+/// Offset just past the name at `at` (validated, pointers followed).
+priv fn skip_name(msg: [u8], at: u64) -> u64 fails { Bad } {
+    let t: str = ""
+    let w = std.bytes.Bytes.new()
+    walk_name(msg, at, 0, mut t, mut w)?
+}
+
+/// The name at `at` as presentation text, and the offset just past it.
+priv fn read_name(msg: [u8], at: u64) -> (str, u64) fails { Bad } {
+    let t: str = ""
+    let w = std.bytes.Bytes.new()
+    let end = walk_name(msg, at, MODE_TEXT, mut t, mut w)?
+    (t, end)
+}
+
+/// Reads the name at `at` (in the message) as presentation text, for callers outside this
+/// package that hold a whole message (e.g. logging an answer's owner name).
+pub fn name_at(msg: [u8], at: u64) -> str fails { Bad } {
+    read_name(msg, at)?.0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header accessors (total: short input gives 0 / false)
+// ---------------------------------------------------------------------------------------------
+
+/// The message ID, or 0 when `msg` is shorter than two bytes.
+pub fn id_of(msg: [u8]) -> u16 {
+    if msg.len() < 2 { 0 } else { rd16(msg, 0) }
+}
+
+/// The 16-bit flags word, or 0 when the header is incomplete.
+pub fn flags_of(msg: [u8]) -> u16 {
+    if msg.len() < 4 { 0 } else { rd16(msg, 2) }
+}
+
+/// The header RCODE (low 4 bits only; see `Answer.rcode` for extended codes).
+pub fn rcode_of(msg: [u8]) -> u8 {
+    (flags_of(msg) & 0xF).to_u8()
+}
+
+/// True when QR is set.
+pub fn is_response(msg: [u8]) -> bool {
+    flags_of(msg) & FLAG_QR != 0
+}
+
+/// True when TC is set.
+pub fn is_truncated(msg: [u8]) -> bool {
+    flags_of(msg) & FLAG_TC != 0
+}
+
+/// Sets the 2-byte ID of message `msg` in place.
+pub fn set_id(mut msg: std.bytes.Bytes, id: u16) {
+    if msg.len() >= 2 { msg.put_u16_be(0, id) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TCP framing (RFC 1035 4.2.2, RFC 7766)
+// ---------------------------------------------------------------------------------------------
+
+/// The message length announced by a TCP stream's 2-byte prefix, if `buf` holds it yet.
+pub fn frame_len(buf: [u8]) -> Option<u64> {
+    if buf.len() < 2 { .None } else { .Some(rd16(buf, 0).to_u64()) }
+}
+
+/// True when `buf` starts with a complete length-prefixed message.
+pub fn frame_ready(buf: [u8]) -> bool {
+    if frame_len(buf) is .Some(n) { buf.len() >= 2 + n } else { false }
+}
+
+/// Appends `msg` to `out` with its 2-byte length prefix. Messages over 65535 bytes are cut to
+/// 65535 (callers never build those).
+pub fn push_framed(msg: [u8], mut out: std.bytes.Bytes) {
+    let n = if msg.len() > TCP_MAX { TCP_MAX } else { msg.len() }
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(msg[0..n])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a client query: exactly one question, QR clear, opcode QUERY. Records in the other
+/// sections are checked for shape and skipped, except the OPT record (additional section, root
+/// owner, at most one) whose payload size, DO bit and version are kept.
+pub fn parse_query(msg: [u8]) -> Query fails { Bad } {
+    let n = msg.len()
+    if n < HEADER_LEN { fail Bad { kind: .Short } }
+    let flags = rd16(msg, 2)
+    if flags & FLAG_QR != 0 { fail Bad { kind: .NotQuery } }
+    let opcode = ((flags >> 11) & 0xF).to_u8()
+    if opcode != 0 { fail Bad { kind: .Opcode } }
+    let qd = rd16(msg, OFF_QD)
+    if qd == 0 { fail Bad { kind: .NoQuestion } }
+    if qd > 1 { fail Bad { kind: .ManyQuestions } }
+    let text: str = ""
+    let dummy = std.bytes.Bytes.new()
+    let name_end = walk_name(msg, HEADER_LEN, MODE_TEXT, mut text, mut dummy)?
+    if name_end + 4 > n { fail Bad { kind: .Short } }
+    let qtype = rd16(msg, name_end)
+    let qclass = rd16(msg, name_end + 2)
+    let qend = name_end + 4
+    // A query's question name cannot be compressed (a pointer would have to land in the
+    // header), so its wire bytes are msg[12..name_end] and length bytes are all < 64.
+    let bits: [u64; 4] = [0, 0, 0, 0]
+    for i in HEADER_LEN..name_end {
+        let c = msg[i]
+        if c >= 'A' && c <= 'Z' {
+            let k = i - HEADER_LEN
+            bits[k >> 6] = bits[k >> 6] | (1u64 << (k & 63))
+        }
+    }
+    let an = rd16(msg, OFF_AN).to_u64()
+    let ns = rd16(msg, OFF_NS).to_u64()
+    let ar = rd16(msg, OFF_AR).to_u64()
+    let edns: Option<Edns> = .None
+    let pos: u64 = qend
+    let total = an + ns + ar
+    let idx: u64 = 0
+    while idx < total {
+        let rr = pos
+        let ne = skip_name(msg, pos)?
+        if ne + 10 > n { fail Bad { kind: .Short } }
+        let rtype = rd16(msg, ne)
+        let rdlen = rd16(msg, ne + 8).to_u64()
+        let rd_end = ne + 10 + rdlen
+        if rd_end > n { fail Bad { kind: .Short } }
+        if rtype == TYPE_OPT {
+            if idx < an + ns || ne != rr + 1 || edns.is_some() { fail Bad { kind: .BadRecord } }
+            check_opt_options(msg, ne + 10, rd_end)?
+            let ttl = rd32(msg, ne + 4)
+            edns = .Some(Edns {
+                payload: rd16(msg, ne + 2)
+                do_bit: ttl & 0x8000 != 0
+                version: ((ttl >> 16) & 0xFF).to_u8()
+            })
+        }
+        pos = rd_end
+        idx += 1
+    }
+    if pos != n { fail Bad { kind: .Trailing } }
+    Query {
+        id: rd16(msg, 0)
+        opcode
+        rd: flags & FLAG_RD != 0
+        cd: flags & FLAG_CD != 0
+        ad: flags & FLAG_AD != 0
+        question: Question { name: text, qtype, qclass }
+        edns
+        raw_len: n
+        qend
+        case_bits: bits
+    }
+}
+
+/// EDNS options must tile the OPT RDATA exactly (code, length, data).
+priv fn check_opt_options(msg: [u8], from: u64, to: u64) fails { Bad } {
+    let p: u64 = from
+    while p < to {
+        if p + 4 > to { fail Bad { kind: .BadRecord } }
+        let olen = rd16(msg, p + 2).to_u64()
+        if p + 4 + olen > to { fail Bad { kind: .BadRecord } }
+        p += 4 + olen
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answers from upstream
+// ---------------------------------------------------------------------------------------------
+
+/// One resource record from an answer. `rdata` is self-contained wire form: names inside it
+/// (CNAME, NS, PTR, DNAME, MX, SRV, SOA) are expanded, never compressed, so it can be copied
+/// into any message. `target` is the first name in the RDATA as text (the CNAME/NS/PTR/DNAME
+/// target, the MX/SRV host, the SOA primary, the SVCB/HTTPS TargetName; "" for the root), else
+/// "".
+pub struct Record {
+    pub name: str
+    pub rtype: u16
+    pub class: u16
+    pub ttl: u32
+    pub rdata: Vec<u8>
+    pub target: str
+}
+
+/// What an upstream answer said, enough to cache and to log it.
+pub struct Answer {
+    pub id: u16
+    /// The full RCODE, including the OPT record's extended bits (BADVERS is 16).
+    pub rcode: u8
+    pub truncated: bool
+    pub question: Question
+    pub answers: Vec<Record>
+    /// Smallest TTL over every record in the answer and authority sections (OPT excluded).
+    /// A negative answer (NXDOMAIN, or NOERROR with no answer records) is cached for the SOA
+    /// record's TTL capped by its MINIMUM field (RFC 2308); with no SOA it is 0 (don't cache).
+    /// TTLs with the top bit set count as 0 (RFC 2181).
+    pub min_ttl: u32
+    /// Number of records in the authority section.
+    pub authority: u64 = 0
+    /// True when the answer carried an OPT record.
+    pub has_opt: bool = false
+}
+
+@inline
+priv fn clean_ttl(t: u32) -> u32 {
+    if t & 0x8000_0000 != 0 { 0 } else { t }
+}
+
+/// Reads an upstream response (any number of records, compression allowed).
+pub fn parse_answer(msg: [u8]) -> Answer fails { Bad } {
+    let n = msg.len()
+    if n > TCP_MAX { fail Bad { kind: .TooBig } }
+    if n < HEADER_LEN { fail Bad { kind: .Short } }
+    let flags = rd16(msg, 2)
+    if flags & FLAG_QR == 0 { fail Bad { kind: .NotResponse } }
+    if (flags >> 11) & 0xF != 0 { fail Bad { kind: .Opcode } }
+    let qd = rd16(msg, OFF_QD)
+    if qd == 0 { fail Bad { kind: .NoQuestion } }
+    if qd > 1 { fail Bad { kind: .ManyQuestions } }
+    let (qname, ne) = read_name(msg, HEADER_LEN)?
+    if ne + 4 > n { fail Bad { kind: .Short } }
+    let question = Question { name: qname, qtype: rd16(msg, ne), qclass: rd16(msg, ne + 2) }
+    let an = rd16(msg, OFF_AN).to_u64()
+    let ns = rd16(msg, OFF_NS).to_u64()
+    let ar = rd16(msg, OFF_AR).to_u64()
+    // Every record takes at least 11 bytes, so no honest message announces more than n / 11.
+    let cap = if an < n / 11 { an } else { n / 11 }
+    let answers: Vec<Record> = Vec.with_capacity(if cap > ANSWER_MAX_RECORDS { ANSWER_MAX_RECORDS } else { cap })
+    let expanded: u64 = 0
+    let pos: u64 = ne + 4
+    let min_ttl: u32 = std.u32.MAX
+    let soa_ttl: Option<u32> = .None
+    let ext_rcode: u64 = 0
+    let has_opt = false
+    let idx: u64 = 0
+    let total = an + ns + ar
+    while idx < total {
+        let rr = pos
+        let in_answer = idx < an
+        let in_auth = !in_answer && idx < an + ns
+        let owner: str = ""
+        let dummy = std.bytes.Bytes.new()
+        let oe = walk_name(msg, pos, if in_answer { MODE_TEXT } else { 0 }, mut owner, mut dummy)?
+        if oe + 10 > n { fail Bad { kind: .Short } }
+        let rtype = rd16(msg, oe)
+        let class = rd16(msg, oe + 2)
+        let raw_ttl = rd32(msg, oe + 4)
+        let rdlen = rd16(msg, oe + 8).to_u64()
+        let rd_start = oe + 10
+        let rd_end = rd_start + rdlen
+        if rd_end > n { fail Bad { kind: .Short } }
+        if rtype == TYPE_OPT {
+            if in_answer || in_auth || oe != rr + 1 || has_opt { fail Bad { kind: .BadRecord } }
+            check_opt_options(msg, rd_start, rd_end)?
+            has_opt = true
+            ext_rcode = (raw_ttl >> 24).to_u64()
+        } else {
+            let ttl = clean_ttl(raw_ttl)
+            if in_answer || in_auth {
+                if ttl < min_ttl { min_ttl = ttl }
+            }
+            let rdata = std.bytes.Bytes.new()
+            let target: str = ""
+            read_rdata(msg, rtype, rd_start, rd_end, in_answer, mut rdata, mut target)?
+            if in_auth && rtype == TYPE_SOA && rd_end >= 4 {
+                let minimum = rd32(msg, rd_end - 4)
+                let neg = if minimum < ttl { minimum } else { ttl }
+                if soa_ttl is .Some(s) {
+                    if neg < s { soa_ttl = .Some(neg) }
+                } else {
+                    soa_ttl = .Some(neg)
+                }
+            }
+            if in_answer {
+                expanded += owner.len() + target.len() + rdata.len()
+                if answers.len() >= ANSWER_MAX_RECORDS || expanded > ANSWER_MAX_EXPANDED { fail Bad { kind: .TooBig } }
+                answers.push(Record { name: owner, rtype, class, ttl, rdata: rdata.into_vec(), target })
+            }
+        }
+        pos = rd_end
+        idx += 1
+    }
+    if pos != n { fail Bad { kind: .Trailing } }
+    let full = (ext_rcode << 4) | (flags & 0xF).to_u64()
+    let rcode: u8 = if full > 255 { 255 } else { full.to_u8() }
+    let low = (flags & 0xF).to_u8()
+    let negative = low == RCODE_NXDOMAIN || (low == RCODE_NOERROR && an == 0)
+    let final_ttl: u32 = if negative {
+        let s = soa_ttl ?? 0
+        if an > 0 && min_ttl < s { min_ttl } else { s }
+    } else if min_ttl == std.u32.MAX {
+        0
+    } else {
+        min_ttl
+    }
+    Answer {
+        id: rd16(msg, 0)
+        rcode
+        truncated: flags & FLAG_TC != 0
+        question
+        answers
+        min_ttl: final_ttl
+        authority: ns
+        has_opt
+    }
+}
+
+/// Checks a record's RDATA against its type and, when `keep`, copies it into `out` in
+/// self-contained form (names expanded) and puts its first name in `target`.
+priv fn read_rdata(msg: [u8], rtype: u16, from: u64, to: u64, keep: bool, mut out: std.bytes.Bytes, mut target: str) fails { Bad } {
+    let len = to - from
+    let mode: u8 = if keep { MODE_TEXT | MODE_WIRE } else { 0 }
+    if rtype == TYPE_A {
+        if len != 4 { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[from..to]) }
+    } else if rtype == TYPE_AAAA {
+        if len != 16 { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[from..to]) }
+    } else if rtype == TYPE_CNAME || rtype == TYPE_NS || rtype == TYPE_PTR || rtype == TYPE_DNAME {
+        let e = walk_name(msg[0..to], from, mode, mut target, mut out)?
+        if e != to { fail Bad { kind: .BadRecord } }
+    } else if rtype == TYPE_MX {
+        if len < 3 { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[from..from + 2]) }
+        let e = walk_name(msg[0..to], from + 2, mode, mut target, mut out)?
+        if e != to { fail Bad { kind: .BadRecord } }
+    } else if rtype == TYPE_SRV {
+        if len < 7 { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[from..from + 6]) }
+        let e = walk_name(msg[0..to], from + 6, mode, mut target, mut out)?
+        if e != to { fail Bad { kind: .BadRecord } }
+    } else if rtype == TYPE_SVCB || rtype == TYPE_HTTPS {
+        // SvcPriority, then TargetName (never compressed, RFC 9460 2.2), then parameters.
+        if len < 3 { fail Bad { kind: .BadRecord } }
+        let wire = std.bytes.Bytes.new()
+        let e = walk_name(msg[0..to], from + 2, mode | MODE_WIRE, mut target, mut wire)?
+        if e - (from + 2) != wire.len() { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[from..to]) }
+    } else if rtype == TYPE_SOA {
+        let e1 = walk_name(msg[0..to], from, mode, mut target, mut out)?
+        let ignored: str = ""
+        let e2 = walk_name(msg[0..to], e1, if keep { MODE_WIRE } else { 0 }, mut ignored, mut out)?
+        if e2 + 20 != to { fail Bad { kind: .BadRecord } }
+        if keep { out.push_bytes(msg[e2..to]) }
+    } else if keep {
+        out.push_bytes(msg[from..to])
+    }
+}
+
+/// True when `answer_msg` is a response whose question is the same name (letter case
+/// ignored), type and class as `q`'s. Use it to reject spoofed or mixed-up upstream answers.
+pub fn question_matches(answer_msg: [u8], q: Query) -> bool {
+    if answer_msg.len() < HEADER_LEN || !is_response(answer_msg) || rd16(answer_msg, OFF_QD) != 1 { return false }
+    let r = try read_name(answer_msg, HEADER_LEN)
+    let .Ok((name, ne)) = r else { return false }
+    if ne + 4 > answer_msg.len() { return false }
+    name == q.question.name && rd16(answer_msg, ne) == q.question.qtype && rd16(answer_msg, ne + 2) == q.question.qclass
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing names
+// ---------------------------------------------------------------------------------------------
+
+/// Encodes `name` (presentation form, as in `Question.name`) in wire form onto `out`.
+/// Accepts `\DDD` and `\X` escapes and one optional trailing dot; `""` and `"."` are the root.
+/// Fails `BadName` for empty labels, labels over 63 bytes, names over 255 bytes or bad escapes;
+/// `out` is left as it was on failure.
+pub fn push_name(name: str, mut out: std.bytes.Bytes) fails { Bad } {
+    let b: [u8] = name
+    let n = b.len()
+    let start = out.len()
+    if n == 0 || (n == 1 && b[0] == '.') {
+        out.push_byte(0)
+        return
+    }
+    let len_at = out.len()
+    out.push_byte(0)
+    let label: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '.' {
+            if label == 0 {
+                out.truncate(start)
+                fail Bad { kind: .BadName }
+            }
+            out.set(len_at, label.to_u8())
+            if i + 1 == n {
+                label = 0
+                len_at = std.u64.MAX
+                i += 1
+                continue
+            }
+            len_at = out.len()
+            out.push_byte(0)
+            label = 0
+            i += 1
+            continue
+        }
+        let v: u8 = c
+        if c == '\\' {
+            if i + 1 >= n {
+                out.truncate(start)
+                fail Bad { kind: .BadName }
+            }
+            let d1 = b[i + 1]
+            if d1 >= '0' && d1 <= '9' {
+                if i + 3 >= n {
+                    out.truncate(start)
+                    fail Bad { kind: .BadName }
+                }
+                let d2 = b[i + 2]
+                let d3 = b[i + 3]
+                if d2 < '0' || d2 > '9' || d3 < '0' || d3 > '9' {
+                    out.truncate(start)
+                    fail Bad { kind: .BadName }
+                }
+                let val = (d1 - '0').to_u64() * 100 + (d2 - '0').to_u64() * 10 + (d3 - '0').to_u64()
+                if val > 255 {
+                    out.truncate(start)
+                    fail Bad { kind: .BadName }
+                }
+                v = val.to_u8()
+                i += 4
+            } else {
+                v = d1
+                i += 2
+            }
+        } else {
+            i += 1
+        }
+        label += 1
+        if label > LABEL_MAX {
+            out.truncate(start)
+            fail Bad { kind: .BadName }
+        }
+        out.push_byte(v)
+    }
+    if label > 0 { out.set(len_at, label.to_u8()) }
+    out.push_byte(0)
+    if out.len() - start > NAME_MAX {
+        out.truncate(start)
+        fail Bad { kind: .BadName }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing responses
+// ---------------------------------------------------------------------------------------------
+
+priv fn bump(mut out: std.bytes.Bytes, at: u64) {
+    let v = (out.byte(at).to_u16() << 8) | out.byte(at + 1).to_u16()
+    if v < 0xFFFF { out.put_u16_be(at, v + 1) }
+}
+
+/// Header + question for a response to `q`. Returns false (and leaves a header-only SERVFAIL
+/// in `out`) when the question name does not encode, which only happens for a hand-built
+/// `Query`.
+priv fn begin(q: Query, rcode: u8, aa: bool, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    out.push_u16_be(q.id)
+    let flags: u16 = FLAG_QR | ((q.opcode & 0xF).to_u16() << 11) | FLAG_RA | (rcode & 0xF).to_u16()
+    if aa { flags = flags | FLAG_AA }
+    if q.rd { flags = flags | FLAG_RD }
+    if q.cd { flags = flags | FLAG_CD }
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    let ok = try push_name(q.question.name, mut out)
+    if ok.is_err() {
+        out.put_u16_be(2, (flags & 0xFFF0) | RCODE_SERVFAIL.to_u16())
+        out.put_u16_be(OFF_QD, 0)
+        return false
+    }
+    // Restore the client's letter case (0x20). Only letters are touched, and only where the
+    // query had an upper-case letter at that byte, so a hand-built Query with no bits is a no-op.
+    let wire_end = out.len()
+    for w in 0..4u64 {
+        let bits = q.case_bits[w]
+        if bits != 0 {
+            for k in 0..64u64 {
+                if bits & (1u64 << k) != 0 {
+                    let at = HEADER_LEN + w * 64 + k
+                    if at < wire_end {
+                        let c = out.byte(at)
+                        if c >= 'a' && c <= 'z' { out.set(at, c - 32) }
+                    }
+                }
+            }
+        }
+    }
+    out.push_u16_be(q.question.qtype)
+    out.push_u16_be(q.question.qclass)
+    true
+}
+
+/// Appends our OPT record when the query had one (payload 1232, DO echoed, no options).
+priv fn finish(q: Query, ext_rcode: u8, mut out: std.bytes.Bytes) {
+    if q.edns is .Some(e) {
+        out.push_byte(0)
+        out.push_u16_be(TYPE_OPT)
+        out.push_u16_be(EDNS_PAYLOAD)
+        out.push_byte(ext_rcode)
+        out.push_byte(0)
+        out.push_u16_be(if e.do_bit { 0x8000 } else { 0 })
+        out.push_u16_be(0)
+        bump(mut out, OFF_AR)
+    }
+}
+
+priv fn push_rr_head(mut out: std.bytes.Bytes, rtype: u16, class: u16, ttl: u32) {
+    out.push_u16_be(PTR_QNAME)
+    out.push_u16_be(rtype)
+    out.push_u16_be(class)
+    out.push_u32_be(ttl)
+}
+
+/// The synthetic SOA `gauze.home. hostmaster.gauze.home.` owned by the question name, with
+/// MINIMUM = `ttl`, so blocked answers are negatively cached for `ttl` seconds.
+priv fn push_soa(mut out: std.bytes.Bytes, ttl: u32) {
+    push_rr_head(mut out, TYPE_SOA, CLASS_IN, ttl)
+    let len_at = out.len()
+    out.push_u16_be(0)
+    let mname_at = out.len()
+    out.push_byte(5)
+    out.push_str("gauze")
+    out.push_byte(4)
+    out.push_str("home")
+    out.push_byte(0)
+    out.push_byte(10)
+    out.push_str("hostmaster")
+    out.push_u16_be(0xC000 | mname_at.to_u16())
+    out.push_u32_be(1)
+    out.push_u32_be(1800)
+    out.push_u32_be(900)
+    out.push_u32_be(604800)
+    out.push_u32_be(ttl)
+    out.put_u16_be(len_at, (out.len() - len_at - 2).to_u16())
+    bump(mut out, OFF_NS)
+}
+
+/// Writes a complete response to `q` into `out` (cleared first). Echoes the question and an
+/// OPT record when the query had one.
+pub fn write_blocked(q: Query, style: BlockStyle, ttl: u32, mut out: std.bytes.Bytes) {
+    match style {
+        .NxDomain => {
+            if begin(q, RCODE_NXDOMAIN, false, mut out) {
+                push_soa(mut out, ttl)
+                finish(q, 0, mut out)
+            }
+        }
+        .NullIp => {
+            if begin(q, RCODE_NOERROR, false, mut out) {
+                if q.question.qtype == TYPE_A {
+                    push_rr_head(mut out, TYPE_A, CLASS_IN, ttl)
+                    out.push_u16_be(4)
+                    out.push_u32_be(0)
+                    bump(mut out, OFF_AN)
+                } else if q.question.qtype == TYPE_AAAA {
+                    push_rr_head(mut out, TYPE_AAAA, CLASS_IN, ttl)
+                    out.push_u16_be(16)
+                    out.push_u64_be(0)
+                    out.push_u64_be(0)
+                    bump(mut out, OFF_AN)
+                } else {
+                    push_soa(mut out, ttl)
+                }
+                finish(q, 0, mut out)
+            }
+        }
+        .Refused => {
+            if begin(q, RCODE_REFUSED, false, mut out) { finish(q, 0, mut out) }
+        }
+    }
+}
+
+/// Writes an error response (SERVFAIL, REFUSED, NOTIMP, BADVERS...). Extended codes above 15
+/// go in the OPT record's upper bits; without an OPT record they can't be expressed and the
+/// answer is SERVFAIL instead.
+pub fn write_rcode(q: Query, rcode: u8, mut out: std.bytes.Bytes) {
+    let code: u8 = if rcode > 15 && q.edns.is_none() { RCODE_SERVFAIL } else { rcode }
+    if begin(q, code & 0xF, false, mut out) { finish(q, code >> 4, mut out) }
+}
+
+/// Answers an unreadable message from its header bytes alone: same ID, opcode and RD, QR set,
+/// `rcode`, every count 0. Leaves `out` empty (send nothing) when `msg` is shorter than a
+/// header or is itself a response (never answer answers: that is how reflection loops start).
+pub fn write_rcode_raw(msg: [u8], rcode: u8, mut out: std.bytes.Bytes) {
+    out.clear()
+    if msg.len() < HEADER_LEN { return }
+    let flags = rd16(msg, 2)
+    if flags & FLAG_QR != 0 { return }
+    out.push_u16_be(rd16(msg, 0))
+    out.push_u16_be(FLAG_QR | (flags & 0x7800) | (flags & FLAG_RD) | FLAG_RA | (rcode & 0xF).to_u16())
+    out.push_u64_be(0)
+}
+
+/// FORMERR for an unreadable message (see `write_rcode_raw`).
+pub fn write_formerr_raw(msg: [u8], mut out: std.bytes.Bytes) {
+    write_rcode_raw(msg, RCODE_FORMERR, mut out)
+}
+
+/// A synthesized address answer: `addrs` are 4-byte (A) or 16-byte (AAAA) values matching
+/// `q.question.qtype`; addresses of the other family are skipped (NOERROR, no data).
+pub fn write_addrs(q: Query, addrs: Vec<Vec<u8>>, ttl: u32, mut out: std.bytes.Bytes) {
+    if !begin(q, RCODE_NOERROR, true, mut out) { return }
+    let want: u64 = if q.question.qtype == TYPE_A { 4 } else if q.question.qtype == TYPE_AAAA { 16 } else { 0 }
+    let count: u64 = 0
+    if want != 0 {
+        for a in addrs {
+            if a.len() == want && count < 64 {
+                push_rr_head(mut out, q.question.qtype, CLASS_IN, ttl)
+                out.push_u16_be(want.to_u16())
+                out.push_bytes(a)
+                bump(mut out, OFF_AN)
+                count += 1
+            }
+        }
+    }
+    if count == 0 { push_soa(mut out, ttl) }
+    finish(q, 0, mut out)
+}
+
+/// Safe-search style rewrite: answers `q` with `CNAME target` followed by `records` (the
+/// target's own A/AAAA records from upstream, already TTL-adjusted). Owner names equal to the
+/// target (or to the target of an earlier CNAME in `records`) are compressed to a pointer.
+/// If `target` does not encode the answer is SERVFAIL.
+pub fn write_cname(q: Query, target: str, records: Vec<Record>, ttl: u32, mut out: std.bytes.Bytes) {
+    if !begin(q, RCODE_NOERROR, false, mut out) { return }
+    push_rr_head(mut out, TYPE_CNAME, CLASS_IN, ttl)
+    let len_at = out.len()
+    out.push_u16_be(0)
+    let target_at = out.len()
+    let ok = try push_name(target, mut out)
+    if ok.is_err() {
+        write_rcode(q, RCODE_SERVFAIL, mut out)
+        return
+    }
+    out.put_u16_be(len_at, (out.len() - target_at).to_u16())
+    bump(mut out, OFF_AN)
+    // Names already written, with the offset of their wire form (for pointers).
+    let known: Vec<str> = [target.clone()]
+    let known_at: Vec<u64> = [target_at]
+    for r in records {
+        if out.len() > 60000 { break }
+        let owner_at: u64 = std.u64.MAX
+        for k in 0..known.len() {
+            if known[k] == r.name { owner_at = known_at[k] }
+        }
+        let rr_start = out.len()
+        if owner_at != std.u64.MAX && owner_at < 0x4000 {
+            out.push_u16_be(0xC000 | owner_at.to_u16())
+        } else {
+            let pushed = try push_name(r.name, mut out)
+            if pushed.is_err() { continue }
+        }
+        if r.rdata.len() > 0xFFFF {
+            out.truncate(rr_start)
+            continue
+        }
+        out.push_u16_be(r.rtype)
+        out.push_u16_be(r.class)
+        out.push_u32_be(r.ttl)
+        out.push_u16_be(r.rdata.len().to_u16())
+        let rd_at = out.len()
+        out.push_bytes(r.rdata)
+        if r.rtype == TYPE_CNAME && r.target != "" {
+            known.push(r.target.clone())
+            known_at.push(rd_at)
+        }
+        bump(mut out, OFF_AN)
+    }
+    finish(q, 0, mut out)
+}
+
+/// The CHAOS TXT answer to `version.bind` (see `Query.is_version_query`): `text` (cut to 255
+/// bytes) with TTL 0.
+pub fn write_version(q: Query, text: str, mut out: std.bytes.Bytes) {
+    if !begin(q, RCODE_NOERROR, true, mut out) { return }
+    let t: [u8] = text
+    let n = if t.len() > 255 { 255 } else { t.len() }
+    push_rr_head(mut out, TYPE_TXT, CLASS_CH, 0)
+    out.push_u16_be((n + 1).to_u16())
+    out.push_byte(n.to_u8())
+    out.push_bytes(t[0..n])
+    bump(mut out, OFF_AN)
+    finish(q, 0, mut out)
+}
+
+/// The RFC 8482 answer to an `ANY` query: one `HINFO "RFC8482" ""` record, so ANY can't be
+/// used to amplify traffic.
+pub fn write_any(q: Query, ttl: u32, mut out: std.bytes.Bytes) {
+    if !begin(q, RCODE_NOERROR, false, mut out) { return }
+    push_rr_head(mut out, TYPE_HINFO, CLASS_IN, ttl)
+    out.push_u16_be(9)
+    out.push_byte(7)
+    out.push_str("RFC8482")
+    out.push_byte(0)
+    bump(mut out, OFF_AN)
+    finish(q, 0, mut out)
+}
+
+/// A query message for `name`/`qtype` with RD set and an EDNS OPT record (used for upstream
+/// lookups Gauze makes itself, e.g. safe-search targets).
+pub fn write_query(id: u16, name: str, qtype: u16, mut out: std.bytes.Bytes) fails { Bad } {
+    out.clear()
+    out.push_u16_be(id)
+    out.push_u16_be(FLAG_RD)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    push_name(name, mut out)?
+    out.push_u16_be(qtype)
+    out.push_u16_be(CLASS_IN)
+    out.push_byte(0)
+    out.push_u16_be(TYPE_OPT)
+    out.push_u16_be(EDNS_PAYLOAD)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+}
+
+/// Copies a cached upstream answer for a new query: sets the ID to `q.id`, copies the
+/// question bytes from the query (keeping the client's 0x20 letter case), subtracts
+/// `elapsed_s` from every TTL (floor 0, OPT untouched), and truncates with TC when it no
+/// longer fits `limit`. Fails `Bad` if `cached` is malformed or its question is not the
+/// query's question.
+///
+/// The upstream's OPT record (anywhere in the additional section; additional records after it
+/// are dropped) is replaced by ours, echoing the client's EDNS; the RD bit follows the query, and AD is cleared unless the client set AD or
+/// DO (RFC 6840 5.8).
+pub fn reuse(cached: [u8], q: Query, query_raw: [u8], elapsed_s: u32, limit: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    out.clear()
+    let cn = cached.len()
+    if cn > TCP_MAX || query_raw.len() > TCP_MAX { fail Bad { kind: .TooBig } }
+    if cn < HEADER_LEN || query_raw.len() < HEADER_LEN { fail Bad { kind: .Short } }
+    let qd = rd16(cached, OFF_QD)
+    if qd == 0 { fail Bad { kind: .NoQuestion } }
+    if qd > 1 { fail Bad { kind: .ManyQuestions } }
+    let c_qend = skip_name(cached, HEADER_LEN)? + 4
+    if c_qend > cn { fail Bad { kind: .Short } }
+    let q_qend = skip_name(query_raw, HEADER_LEN)? + 4
+    if q_qend > query_raw.len() { fail Bad { kind: .Short } }
+    if c_qend != q_qend { fail Bad { kind: .BadName } }
+    // The name may differ in letter case only; QTYPE and QCLASS must match exactly.
+    for i in HEADER_LEN..c_qend - 4 {
+        if lower(cached[i]) != lower(query_raw[i]) { fail Bad { kind: .BadName } }
+    }
+    for i in c_qend - 4..c_qend {
+        if cached[i] != query_raw[i] { fail Bad { kind: .BadName } }
+    }
+    let cflags = rd16(cached, 2)
+    let flags = cflags & ~(FLAG_RD | FLAG_AD)
+    if q.rd { flags = flags | FLAG_RD }
+    let wants_ad = q.ad || (if q.edns is .Some(e) { e.do_bit } else { false })
+    if wants_ad && cflags & FLAG_AD != 0 { flags = flags | FLAG_AD }
+    out.push_u16_be(q.id)
+    out.push_u16_be(flags)
+    out.push_bytes(cached[OFF_QD..HEADER_LEN])
+    out.push_bytes(query_raw[HEADER_LEN..q_qend])
+    let an = rd16(cached, OFF_AN).to_u64()
+    let ns = rd16(cached, OFF_NS).to_u64()
+    let ar = rd16(cached, OFF_AR).to_u64()
+    let total = an + ns + ar
+    let pos: u64 = c_qend
+    let idx: u64 = 0
+    let ar_out = ar
+    let ext_rcode: u8 = 0
+    let dropping = false
+    while idx < total {
+        let rr = pos
+        let ne = skip_name(cached, pos)?
+        if ne + 10 > cn { fail Bad { kind: .Short } }
+        let rtype = rd16(cached, ne)
+        let rdlen = rd16(cached, ne + 8).to_u64()
+        let rd_end = ne + 10 + rdlen
+        if rd_end > cn { fail Bad { kind: .Short } }
+        if rtype == TYPE_OPT && !dropping {
+            // Upstream's OPT is replaced by ours. Records after it are dropped too: removing
+            // the OPT would shift them, and a pointer among them could then dangle. Dropping
+            // additional records is always allowed (they are optional glue).
+            if idx < an + ns { fail Bad { kind: .BadRecord } }
+            ext_rcode = cached[ne + 4]
+            dropping = true
+        }
+        if dropping {
+            ar_out -= 1
+        } else {
+            let ttl = clean_ttl(rd32(cached, ne + 4))
+            let left: u32 = if ttl > elapsed_s { ttl - elapsed_s } else { 0 }
+            out.push_bytes(cached[rr..ne + 4])
+            out.push_u32_be(left)
+            out.push_bytes(cached[ne + 8..rd_end])
+        }
+        pos = rd_end
+        idx += 1
+    }
+    if pos != cn { fail Bad { kind: .Trailing } }
+    out.put_u16_be(OFF_AR, ar_out.to_u16())
+    finish(q, ext_rcode, mut out)
+    fit(mut out, limit)?
+}
+
+/// Makes the message in `msg` fit `limit` bytes. Over the limit, records of the additional
+/// section (other than OPT) are dropped first; if it still doesn't fit, every answer and
+/// authority record goes too and TC is set, so the client retries over TCP. Counts always
+/// match what is left; the OPT record is kept. Fails `Bad` if `msg` is malformed.
+pub fn fit(mut msg: std.bytes.Bytes, limit: u64) fails { Bad } {
+    if msg.len() <= limit { return }
+    let opt: Vec<u8> = []
+    let qend: u64 = 0
+    let auth_end: u64 = 0
+    {
+        let m: [u8] = msg.view_of()
+        let n = m.len()
+        if n < HEADER_LEN { fail Bad { kind: .Short } }
+        let qd = rd16(m, OFF_QD).to_u64()
+        let pos: u64 = HEADER_LEN
+        for _ in 0..qd {
+            pos = skip_name(m, pos)? + 4
+            if pos > n { fail Bad { kind: .Short } }
+        }
+        qend = pos
+        let an = rd16(m, OFF_AN).to_u64()
+        let ns = rd16(m, OFF_NS).to_u64()
+        let ar = rd16(m, OFF_AR).to_u64()
+        let total = an + ns + ar
+        let idx: u64 = 0
+        auth_end = pos
+        while idx < total {
+            let rr = pos
+            let ne = skip_name(m, pos)?
+            if ne + 10 > n { fail Bad { kind: .Short } }
+            let rd_end = ne + 10 + rd16(m, ne + 8).to_u64()
+            if rd_end > n { fail Bad { kind: .Short } }
+            if idx >= an + ns && rd16(m, ne) == TYPE_OPT && opt.is_empty() {
+                for i in rr..rd_end { opt.push(m[i]) }
+            }
+            pos = rd_end
+            idx += 1
+            if idx == an + ns { auth_end = pos }
+        }
+    }
+    let opt_n: u16 = if opt.is_empty() { 0 } else { 1 }
+    if auth_end + opt.len() <= limit {
+        msg.truncate(auth_end)
+        msg.push_bytes(opt)
+        msg.put_u16_be(OFF_AR, opt_n)
+        return
+    }
+    let flags = (msg.byte(2).to_u16() << 8) | msg.byte(3).to_u16()
+    msg.put_u16_be(2, flags | FLAG_TC)
+    msg.put_u16_be(OFF_AN, 0)
+    msg.put_u16_be(OFF_NS, 0)
+    if qend + opt.len() <= limit {
+        msg.truncate(qend)
+        msg.push_bytes(opt)
+        msg.put_u16_be(OFF_AR, opt_n)
+    } else {
+        msg.truncate(HEADER_LEN)
+        msg.put_u16_be(OFF_QD, 0)
+        msg.put_u16_be(OFF_AR, 0)
+    }
+}
+
+/// How a blocked name is answered.
+@derive(Copy, std.Eq, std.Show)
+pub enum BlockStyle {
+    /// NXDOMAIN with an SOA in authority (default; what Pi-hole calls NXDOMAIN mode).
+    NxDomain
+    /// NOERROR with `0.0.0.0` / `::` for A / AAAA and no data for other types.
+    NullIp
+    /// REFUSED.
+    Refused
+}

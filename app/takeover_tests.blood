@@ -1,0 +1,123 @@
+namespace gauze
+
+priv fn v4(s: str) -> u32 { ip4_of(s) ?? 0 }
+
+priv const MAC_IFCONFIG: str = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 3c:22:fb:10:20:01\n\tinet 192.168.77.2 netmask 0xffffff00 broadcast 192.168.77.255\nutun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n\tinet 100.64.0.7 --> 100.64.0.7 netmask 0xffffffff\n"
+
+priv const LINUX_IP: str = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 192.168.8.2/24 brd 192.168.8.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: wlan0    inet 192.168.1.40/24 brd 192.168.1.255 scope global dynamic wlan0\n"
+
+priv fn ifs(rows: Vec<(str, str, u64)>) -> Vec<IfAddr4> {
+    let out: Vec<IfAddr4> = []
+    for (n, a, p) in rows { out.push(IfAddr4 { iface: n.clone(), ip: v4(a), prefix: p }) }
+    out
+}
+
+priv fn tcfg() -> gauze.config.Dhcp {
+    gauze.config.Dhcp { enabled: true, range_start: "192.168.77.100", range_end: "192.168.77.150", netmask: "255.255.255.0", router: "192.168.77.1", lease_secs: 300 }
+}
+
+test "interface addresses and prefixes are read from macOS ifconfig" {
+    let a = parse_v4_nets(MAC_IFCONFIG)
+    assert a.len() == 3
+    assert a[1] == IfAddr4 { iface: "en0", ip: v4("192.168.77.2"), prefix: 24 }
+    assert a[0].prefix == 8
+    assert a[2].iface == "utun3" && a[2].p2p
+}
+
+test "interface addresses and prefixes are read from Linux ip -o" {
+    let a = parse_v4_nets(LINUX_IP)
+    assert a.len() == 3
+    assert a[1] == IfAddr4 { iface: "eth0", ip: v4("192.168.8.2"), prefix: 24 }
+    assert a[2].iface == "wlan0" && a[2].prefix == 24
+    assert parse_v4_nets("garbage\ninet\ninet nope/24\n").is_empty()
+}
+
+test "private home addresses" {
+    assert is_private_v4(v4("10.1.2.3")) && is_private_v4(v4("172.16.0.1")) && is_private_v4(v4("172.31.255.1")) && is_private_v4(v4("192.168.1.2"))
+    assert !is_private_v4(v4("172.32.0.1")) && !is_private_v4(v4("8.8.8.8")) && !is_private_v4(v4("100.64.0.1")) && !is_private_v4(v4("169.254.1.1"))
+}
+
+test "the only home network is picked when no interface is set" {
+    let r = pick_takeover(parse_v4_nets(MAC_IFCONFIG), "")
+    assert r == .Ok(TakeoverNet { iface: "en0", ip: v4("192.168.77.2"), mask: v4("255.255.255.0") })
+    // Naming it gives the same answer.
+    assert pick_takeover(parse_v4_nets(MAC_IFCONFIG), "en0") == r
+}
+
+test "two networks are refused, named or not" {
+    let all = parse_v4_nets(LINUX_IP)
+    let r = pick_takeover(all, "")
+    assert r.is_err()
+    assert (r.err() ?? "").contains("more than one network")
+    let r2 = pick_takeover(all, "eth0")
+    assert (r2.err() ?? "").contains("also connected to another network (wlan0 192.168.1.40)")
+}
+
+test "a missing interface, no address, or a public address is refused" {
+    assert (pick_takeover(parse_v4_nets(MAC_IFCONFIG), "en9").err() ?? "").contains("\"en9\" isn't on this computer")
+    assert (pick_takeover([], "").err() ?? "").contains("no network address")
+    let public = ifs([("eth0", "203.0.113.5", 24u64)])
+    assert (pick_takeover(public, "").err() ?? "").contains("isn't a private home address")
+    let wide = ifs([("eth0", "10.0.0.5", 31u64)])
+    assert pick_takeover(wide, "").is_err()
+    // Every message is a takeover message (so the dashboard can replace it).
+    assert (pick_takeover([], "").err() ?? "").starts_with(TAKEOVER_PREFIX)
+}
+
+test "the served settings take the interface's netmask and must fit its network" {
+    let n = TakeoverNet { iface: "en0", ip: v4("192.168.77.2"), mask: v4("255.255.0.0") }
+    let c = takeover_cfg(tcfg(), n)
+    assert (c.ok() ?? gauze.config.Dhcp {}).netmask == "255.255.0.0"
+    let n24 = TakeoverNet { iface: "en0", ip: v4("192.168.8.2"), mask: v4("255.255.255.0") }
+    assert (takeover_cfg(tcfg(), n24).err() ?? "").contains("isn't on en0's network (192.168.8.0/24)")
+    let inside = TakeoverNet { iface: "en0", ip: v4("192.168.77.120"), mask: v4("255.255.255.0") }
+    assert (takeover_cfg(tcfg(), inside).err() ?? "").contains("inside the range")
+    let n77 = TakeoverNet { iface: "en0", ip: v4("192.168.77.2"), mask: v4("255.255.255.0") }
+    assert (takeover_cfg(gauze.config.Dhcp { router: "", ..tcfg() }, n77).err() ?? "").contains("router")
+    assert (takeover_cfg(gauze.config.Dhcp { router: "192.168.77.2", ..tcfg() }, n77).err() ?? "").contains("own address")
+}
+
+test "other DHCP servers exclude this computer" {
+    let me = v4("192.168.77.2")
+    let found: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_bits(me), std.sys.Ipv4Addr.from_bits(v4("192.168.77.1"))]
+    let want: Vec<str> = ["192.168.77.1"]
+    assert other_servers(found, me) == want
+    assert other_servers([std.sys.Ipv4Addr.from_bits(me)], me).is_empty()
+    assert rogue_message(["192.168.77.1"], false).contains("won't hand out addresses")
+    assert rogue_message(["192.168.77.1"], true).contains("stopped handing out new addresses")
+}
+
+test "reservation edits don't restart the server; other changes do" {
+    let a = tcfg()
+    let b = gauze.config.Dhcp { statics: [gauze.config.DhcpStatic { mac: "aa:bb:cc:dd:ee:ff", ip: "192.168.77.60" }], ..tcfg() }
+    assert !needs_restart(a, b)
+    assert needs_restart(a, gauze.config.Dhcp { lease_secs: 600, ..tcfg() })
+    assert needs_restart(a, gauze.config.Dhcp { enabled: false, ..tcfg() })
+}
+
+test "leases convert both ways and pending offers aren't saved" {
+    let ls: Vec<gauze.dhcp.Lease> = [
+        gauze.dhcp.Lease { mac: "aa:bb:cc:dd:ee:01", ip: "192.168.77.100", hostname: "phone", expires: 5 },
+        gauze.dhcp.Lease { mac: "aa:bb:cc:dd:ee:02", ip: "192.168.77.101", offered: true, expires: 9 },
+        gauze.dhcp.Lease { mac: "aa:bb:cc:dd:ee:03", ip: "192.168.77.60", static_lease: true },
+    ]
+    let out = leases_out(ls)
+    assert out.len() == 2
+    assert out[0] == gauze.store.Lease { mac: "aa:bb:cc:dd:ee:01", ip: "192.168.77.100", hostname: "phone", expires: 5 }
+    let back = leases_in(out)
+    assert back[1].static_lease && back[1].ip == "192.168.77.60"
+}
+
+test "the takeover warning is replaced, not piled up" {
+    let live = Shared.new_mutex(gauze.core.Live.new(gauze.config.defaults(), 0))
+    defer Shared.release_mutex(move live)
+    Shared.with_mutex(live) { mut l => l.warnings.push("something else") }
+    set_takeover_warning(live, "${TAKEOVER_PREFIX}one")
+    set_takeover_warning(live, "${TAKEOVER_PREFIX}two")
+    set_takeover_warning(live, "${TAKEOVER_PREFIX}two")
+    let w = Shared.with_mutex(live) { mut l => l.warnings.clone() }
+    assert w == ["something else", "${TAKEOVER_PREFIX}two"]
+    set_takeover_warning(live, "")
+    let w2 = Shared.with_mutex(live) { mut l => l.warnings.clone() }
+    assert w2 == ["something else"]
+}

@@ -1,0 +1,8 @@
+namespace gauze.peer
+
+test "a bad descriptor has no peer" {
+    provide { PeerSys } {
+        assert peer_addr(-1) is .None
+        assert peer_addr(987654) is .None
+    }
+}

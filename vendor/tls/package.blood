@@ -1,0 +1,9 @@
+/// Vendored copy of Blood's `pkg/tls` (v0.0.19, MIT, Copyright (c) 2026 Anomaly), renamed to
+/// `gauze.tls` with `TrustStore.system()` removed so the package needs no host access at all.
+/// Gauze's DNS core can then use TLS while its manifest still forbids the filesystem.
+/// EARLY PRE-ALPHA and UNAUDITED upstream code. See THIRD-PARTY-NOTICES.md.
+Package {
+    name: "gauze_tls"
+    version: "0.0.19"
+    caps: []
+}

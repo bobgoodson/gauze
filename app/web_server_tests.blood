@@ -1,0 +1,128 @@
+/// The dashboard server over real loopback sockets. Here, not in web/, because only a package
+/// with an `ffi` field may provide `gauze.peer.PeerSys` (web has none).
+namespace gauze.webserver
+
+/// Sends `text` to `127.0.0.1:port` and reads until the server closes or `want` bytes arrive.
+priv fn exchange(port: u16, text: str, want: u64) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let sent = try { std.sys.Net.send(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 65536)? } catch { std.sys.IoError { .. } => 0 }
+            if !sent || n == 0 || buf.len() >= want {
+                break
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        buf.into_str_lossy()
+    } catch {
+        std.sys.IoError { .. } => "<io error>",
+    }
+}
+
+priv fn client_script(port: u16) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    // Keep-alive: two requests on one connection, then close.
+    out.push(exchange(port, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nHEAD /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 100000))
+    out.push(exchange(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 100000))
+    out.push(exchange(port, "BLAH\r\n\r\n", 100000))
+    out.push(exchange(port, "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Gauze: 1\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"password\":\"x\"}    ", 100000))
+    out.push(exchange(port, "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000000\r\n\r\n", 100000))
+    out
+}
+
+test "the server answers over a real loopback socket" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, gauze.peer.PeerSys } {
+        let live = Shared.new_mutex(gauze.core.Live.new(gauze.config.defaults(), 1798027200))
+        let port: u16 = 58731
+        let replies: Vec<str> = scope {
+            let srv = fork {
+                let _ = try gauze.web.serve(gauze.web.WebConfig { stop_after_ms: 1500 }, std.sys.SocketAddr.localhost(port), live)
+            }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let r = client_script(port)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        Shared.release_mutex(move live)
+        assert replies[0].starts_with("HTTP/1.1 200 OK\r\n")
+        assert replies[0].contains("{\"ok\":true,\"version\":\"0.1.0\"}HTTP/1.1 200 OK\r\n")
+        assert replies[0].ends_with("Connection: close\r\n\r\n")
+        assert replies[1].contains("Content-Type: text/html")
+        assert replies[1].contains("Cache-Control: no-cache")
+        assert replies[2].starts_with("HTTP/1.1 400 ")
+        assert replies[3].starts_with("HTTP/1.1 401 ")
+        assert replies[4].starts_with("HTTP/1.1 413 ")
+    }
+}
+
+test "a slow client is dropped after the request deadline" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, gauze.peer.PeerSys } {
+        let live = Shared.new_mutex(gauze.core.Live.new(gauze.config.defaults(), 1798027200))
+        let port: u16 = 58732
+        let (reply, took_ms) = scope {
+            let srv = fork {
+                let _ = try gauze.web.serve(gauze.web.WebConfig { stop_after_ms: 4000, request_ms: 300 }, std.sys.SocketAddr.localhost(port), live)
+            }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let t0 = std.sys.Clock.now()
+            let r = exchange(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1", 100000)
+            let took = (std.sys.Clock.now() - t0) / 1000000
+            let _ = std.tasks.Task.join(move srv)
+            (r, took)
+        }
+        Shared.release_mutex(move live)
+        assert reply == ""
+        assert took_ms < 2500
+    }
+}
+
+test "getpeername names the loopback client" {
+    provide { std.sys.Net.Live, gauze.peer.PeerSys } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(58733), std.sys.ListenOptions {})?
+        let got: Option<std.sys.SocketAddr> = try {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(58733), .None)?
+            let a: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(l)?) } catch { std.sys.IoError { .. } => .None }
+            let r: Option<std.sys.SocketAddr> = match a {
+                .Some(fd) => {
+                    let raw = std.os.into_raw(move fd)
+                    let p = gauze.peer.peer_addr(raw)
+                    std.sys.Net.close_quiet(move std.os.from_raw(raw))
+                    p
+                },
+                .None => .None,
+            }
+            std.sys.Net.close_quiet(move c)
+            r
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        std.sys.Net.close_quiet(move l)
+        match got {
+            .Some(p) => assert gauze.web.addr_ip_text(p) == "127.0.0.1",
+            .None => assert false,
+        }
+    }
+}
+
+test "a connection that never sends a request is dropped" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, gauze.peer.PeerSys } {
+        let live = Shared.new_mutex(gauze.core.Live.new(gauze.config.defaults(), 1798027200))
+        let port: u16 = 58734
+        let took_ms = scope {
+            let srv = fork {
+                let _ = try gauze.web.serve(gauze.web.WebConfig { stop_after_ms: 4000, request_ms: 300 }, std.sys.SocketAddr.localhost(port), live)
+            }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let t0 = std.sys.Clock.now()
+            let r = exchange(port, "", 100000)
+            let took = (std.sys.Clock.now() - t0) / 1000000
+            let _ = std.tasks.Task.join(move srv)
+            assert r == ""
+            took
+        }
+        Shared.release_mutex(move live)
+        assert took_ms < 2500
+    }
+}

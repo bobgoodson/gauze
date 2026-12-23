@@ -1,0 +1,70 @@
+/// Hostile-input tests for the list parser and the index: whatever the bytes, nothing traps,
+/// every rule is a valid name, and the index agrees with the parsed rules.
+/// Run longer with `blood test filter/filter_fuzz_tests.blood --fuzz 30s`.
+namespace gauze.filter
+
+/// Pieces real lists are made of, plus trouble.
+priv fn fuzz_piece(i: u64) -> str {
+    let pieces: Vec<str> = [
+        "||", "@@", "^", "$", "$$important", "$$third-party", "##", "#", "!", "[", "|", "/", "*", ".", "..",
+        "*.", "0.0.0.0 ", "127.0.0.1\t", ":: ", "localhost", "example", "com", "xn--p1ai", "-", "_",
+        " ", "\t", "\r", "\n", "\r\n", "a", "Z", "9", "ads", "www", ",", "=", "\u{fc}", "\u{feff}", "1.2.3.4",
+        "\u{0}",
+    ]
+    pieces[i % pieces.len()].clone()
+}
+
+priv fn check_parsed_against_index(text: [u8]) {
+    let p = parse(text, Format.Auto)
+    let b = Builder.new()
+    let st = b.add_text(text, Format.Auto, TAG_ADS)
+    assert st.rules == p.rules.len()
+    assert st.skipped == p.skipped
+    assert st.invalid == p.invalid
+    let ix = b.finish()
+    for r in p.rules {
+        assert valid_domain(r.name)
+        let h = ix.lookup(r.name)
+        if r.allow { assert h.allow == TAG_ADS } else { assert h.block == TAG_ADS }
+    }
+}
+
+test "parser and index survive token soup" (seed: u64, mut t: std.Tape) {
+    let text: Vec<u8> = []
+    let n = t.uint_span(0, 200)
+    for _ in 0..n {
+        text.push_str(fuzz_piece(t.uint_span(0, 100)))
+    }
+    check_parsed_against_index(text)
+}
+
+test "parser survives raw bytes" (seed: u64, mut t: std.Tape) {
+    let text = t.bytes(600)
+    check_parsed_against_index(text)
+    let ix = Index.empty()
+    assert ix.lookup(text).block == 0
+    let _ = sniff(text)
+    let _ = name_hash(text)
+    let _ = valid_domain(text)
+    let _ = is_canary(text)
+}
+
+test "lookups of hostile names never trap" (seed: u64, mut t: std.Tape) {
+    let b = Builder.new()
+    let _ = b.add_text("||example.com^\n0.0.0.0 a.example.org\n@@||ok.example.com^\n", Format.Auto, TAG_SCAM)
+    let ix = b.finish()
+    let name = t.bytes(300)
+    let h = ix.lookup(name)
+    assert (h.block | TAG_SCAM) == TAG_SCAM
+    assert (h.allow | TAG_SCAM) == TAG_SCAM
+}
+
+test "a very long line is one invalid rule" {
+    let text: Vec<u8> = []
+    text.push_str("||")
+    for _ in 0u64..100000 { text.push_str("abcdefghij") }
+    text.push_str("^\n||ok.example^\n")
+    let p = parse(text, Format.Auto)
+    assert p.rules.len() == 1
+    assert p.invalid == 1
+}

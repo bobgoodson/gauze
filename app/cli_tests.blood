@@ -1,0 +1,75 @@
+namespace gauze
+
+priv fn parse_ok(words: Vec<str>) -> Args {
+    try { parse_args(words)? } catch { CliError { what } => { dbg(what); Args { verb: Verb.Help, name: "FAILED" } } }
+}
+
+priv fn parse_err(words: Vec<str>) -> str {
+    try { let _ = parse_args(words)?; "" } catch { CliError { what } => what }
+}
+
+test "no arguments means run" {
+    let a = parse_ok([])
+    assert a.verb == Verb.Run
+    assert a.dns.is_empty()
+}
+
+test "run takes repeatable --dns, --web, --data, --dhcp and --no-filter" {
+    let a = parse_ok(["run", "--dns", "127.0.0.1:53541", "--dns=[::1]:53541", "--web", "127.0.0.1:18053", "--data=/tmp/g", "--dhcp", "--no-filter"])
+    assert a.verb == Verb.Run
+    assert a.dns == ["127.0.0.1:53541", "[::1]:53541"]
+    assert a.web == "127.0.0.1:18053"
+    assert a.data == "/tmp/g"
+    assert a.dhcp
+    assert a.no_filter
+}
+
+test "flags may come before the verb" {
+    let a = parse_ok(["--data", "/d", "status"])
+    assert a.verb == Verb.Status
+    assert a.data == "/d"
+}
+
+test "every verb parses" {
+    assert parse_ok(["install"]).verb == Verb.Install
+    assert parse_ok(["install", "--dry-run", "--bin", "/opt/gauze"]).bin == "/opt/gauze"
+    assert parse_ok(["uninstall", "--dry-run"]).dry_run
+    assert parse_ok(["status"]).verb == Verb.Status
+    assert parse_ok(["version"]).verb == Verb.Version
+    assert parse_ok(["--version"]).verb == Verb.Version
+    assert parse_ok(["help"]).verb == Verb.Help
+    assert parse_ok(["-h"]).verb == Verb.Help
+}
+
+test "check normalises its name" {
+    let a = parse_ok(["check", "TikTok.COM."])
+    assert a.verb == Verb.Check
+    assert a.name == "tiktok.com"
+}
+
+test "mistakes get friendly messages" {
+    assert parse_err(["frobnicate"]).contains("unknown command")
+    assert parse_err(["--colour"]).contains("unknown option")
+    assert parse_err(["run", "--dns"]).contains("needs a value")
+    assert parse_err(["run", "--dns", "localhost"]).contains("address and port")
+    assert parse_err(["run", "--dns", "127.0.0.1:0"]).contains("address and port")
+    assert parse_err(["run", "--web", "1.2.3.4"]).contains("address and port")
+    assert parse_err(["run", "--dhcp=yes"]).contains("does not take a value")
+    assert parse_err(["check"]).contains("which name")
+    assert parse_err(["check", "a b"]).contains("not a name")
+    assert parse_err(["check", "x.com", "--dns", "127.0.0.1:5353"]).contains("--dns only applies")
+    assert parse_err(["check", "x.com", "--web", "127.0.0.1:5353"]).contains("--web only applies")
+    assert parse_ok(["reset-password", "--data", "/d"]).verb == Verb.ResetPassword
+    assert parse_err(["status", "--dhcp"]).contains("only apply to `gauze run`")
+    assert parse_ok(["status", "--dns", "127.0.0.1:5353"]).dns == ["127.0.0.1:5353"]
+    assert parse_err(["run", "--dry-run"]).contains("--dry-run only")
+    assert parse_err(["status", "extra"]).contains("unexpected")
+    assert parse_err(["run", "--bin", "/x"]).contains("--bin only")
+}
+
+test "usage mentions every verb" {
+    let u = usage()
+    for v in ["run", "install", "uninstall", "status", "check", "version", "help", "reset-password"] {
+        assert u.contains("gauze $v")
+    }
+}

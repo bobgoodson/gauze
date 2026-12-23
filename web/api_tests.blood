@@ -1,0 +1,461 @@
+namespace gauze.web
+
+/// 2026-12-23 12:00:00 UTC, a Wednesday.
+priv const T0_MS: u64 = 1798027200000
+
+/// Starter settings like the spec's defaults (the config track fills `defaults()`; these tests
+/// don't depend on it).
+priv fn fixture() -> gauze.config.Settings {
+    let s = gauze.config.defaults()
+    s.profiles = [
+        gauze.config.Profile { id: "kids", name: "Kids", kind: .Kids, block_tags: 1 | 2 | 4 | 8 | 16 | 32 | 256 | 512 | 1024 | 8192, safe_search: true, youtube: .Strict, block_bypass: true, schedules: [gauze.config.Schedule { id: "bedtime", name: "Bedtime", enabled: false, start_min: 1230, end_min: 420 }] },
+        gauze.config.Profile { id: "teen", name: "Teen", kind: .Teen, block_tags: 1 | 2 | 4 | 8 | 16 | 32 | 256 | 8192 },
+        gauze.config.Profile { id: "adults", name: "Adults", kind: .Adults, block_tags: 15 },
+        gauze.config.Profile { id: "devices", name: "Smart devices", kind: .Devices, block_tags: 15 },
+    ]
+    s.default_profile = "adults"
+    s.upstreams = [gauze.config.Upstream { name: "Cloudflare", kind: .Tls, addr: "1.1.1.1:853", host: "cloudflare-dns.com" }]
+    s
+}
+
+priv fn state() -> WebState {
+    WebState { auth: Auth.new(3600), started_ms: T0_MS - 60000, dns_self_test: false, hash_mem_kib: 64, hash_iterations: 1, session_secs: 3600 }
+}
+
+priv fn rq(method: str, path_query: str, body: str, cookie: str) -> Request {
+    let q = try { path_query.find("?")? } catch { std.NotFound {} => path_query.len() }
+    let headers: Vec<Header> = [Header { name: "x-gauze", value: "1" }, Header { name: "host", value: "192.168.1.2" }]
+    if !cookie.is_empty() {
+        headers.push(Header { name: "cookie", value: "gauze_session=$cookie" })
+    }
+    Request { method: method.clone(), path: path_query[0..q].clone(), query: if q < path_query.len() { path_query[q + 1..].clone() } else { "" }, headers, body: std.bytes.of_str(body), client: "192.168.1.9" }
+}
+
+priv fn text(r: Response) -> str {
+    std.text.from_utf8_lossy(r.body)
+}
+
+priv fn jstr(r: Response, key: str) -> str {
+    try { std.json.Cursor.new(r.body).field(key)?.as_str()? } catch { std.json.Bad { .. } => "<missing>" }
+}
+
+priv fn set_cookie(r: Response) -> str {
+    for h in r.headers {
+        if h.name == "set-cookie" {
+            return cookie_token(h.value)
+        }
+    }
+    ""
+}
+
+/// Runs the setup wizard with password "family password" and returns a session token.
+priv fn setup(live: view Shared<Mutex<gauze.core.Live>>, hist: view Shared<Mutex<History>>, mut st: WebState) -> str needs { std.sys.Random, std.sys.Net, std.sys.Clock } {
+    let r = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"mode\":\"router\"}", ""), live, hist, mut st, T0_MS)
+    set_cookie(r)
+}
+
+test "health needs no sign-in and status says setup isn't done" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let r = route(rq("GET", "/api/health", "", ""), live, hist, mut st, T0_MS)
+        assert r.status == 200
+        assert text(r) == "{\"ok\":true,\"version\":\"0.1.0\"}"
+        let s = route(rq("GET", "/api/status", "", ""), live, hist, mut st, T0_MS)
+        assert text(s) == "{\"setup_done\":false,\"password_reset\":false,\"signed_in\":false,\"version\":\"0.1.0\"}"
+        let p = route(rq("GET", "/api/profiles", "", ""), live, hist, mut st, T0_MS)
+        assert p.status == 401
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "setup, sign in, cookie and CSRF" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        // A short password is refused.
+        let short = route(rq("POST", "/api/setup/finish", "{\"password\":\"short\"}", ""), live, hist, mut st, T0_MS)
+        assert short.status == 400
+        assert jstr(short, "field") == "password"
+        // Without the CSRF header.
+        let no_csrf = Request { method: "POST", path: "/api/setup/finish", query: "", headers: [Header { name: "host", value: "gauze.home" }], body: std.bytes.of_str("{\"password\":\"family password\"}") }
+        assert route(no_csrf, live, hist, mut st, T0_MS).status == 403
+        // DNS rebinding: a foreign Host is refused, and HTTP/1.1 needs one.
+        let foreign = rq("GET", "/api/health", "", "")
+        foreign.headers[1] = Header { name: "host", value: "evil.example.com" }
+        assert route(foreign, live, hist, mut st, T0_MS).status == 421
+        let hostless = rq("GET", "/api/health", "", "")
+        let _ = try hostless.headers.pop()
+        assert route(hostless, live, hist, mut st, T0_MS).status == 400
+        hostless.http10 = true
+        assert route(hostless, live, hist, mut st, T0_MS).status == 200
+        let token = setup(live, hist, mut st)
+        assert token.len() == 64
+        assert Shared.with_mutex(live) { mut l => l.settings.setup_done }
+        // Setup is closed now.
+        assert route(rq("GET", "/api/setup/detect", "", ""), live, hist, mut st, T0_MS).status == 403
+        assert route(rq("POST", "/api/setup/finish", "{\"password\":\"another password\"}", ""), live, hist, mut st, T0_MS).status == 403
+        // The wizard's session works.
+        let s = route(rq("GET", "/api/status", "", token), live, hist, mut st, T0_MS)
+        assert s.status == 200
+        assert jstr(s, "protection") == "on"
+        // Wrong password, then right.
+        let bad = route(rq("POST", "/api/login", "{\"password\":\"nope nope\"}", ""), live, hist, mut st, T0_MS)
+        assert bad.status == 401
+        let good = route(rq("POST", "/api/login", "{\"password\":\"family password\"}", ""), live, hist, mut st, T0_MS)
+        assert good.status == 200
+        let t2 = set_cookie(good)
+        assert t2.len() == 64 && t2 != token
+        // Logout ends that session only.
+        assert route(rq("POST", "/api/logout", "{}", t2), live, hist, mut st, T0_MS).status == 200
+        assert route(rq("GET", "/api/profiles", "", t2), live, hist, mut st, T0_MS).status == 401
+        assert route(rq("GET", "/api/profiles", "", token), live, hist, mut st, T0_MS).status == 200
+        // Sessions expire.
+        assert route(rq("GET", "/api/profiles", "", token), live, hist, mut st, T0_MS + 3601000).status == 401
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "sign-in is rate limited" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let _ = setup(live, hist, mut st)
+        for _ in 0..5 {
+            assert route(rq("POST", "/api/login", "{\"password\":\"wrong wrong\"}", ""), live, hist, mut st, T0_MS).status == 401
+        }
+        let r = route(rq("POST", "/api/login", "{\"password\":\"family password\"}", ""), live, hist, mut st, T0_MS)
+        assert r.status == 429
+        assert r.headers.any({ h => h.name == "retry-after" })
+        assert route(rq("POST", "/api/login", "{\"password\":\"family password\"}", ""), live, hist, mut st, T0_MS + 61000).status == 200
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "unknown paths, wrong methods and bad bodies" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        assert route(rq("GET", "/api/nothing", "", t), live, hist, mut st, T0_MS).status == 404
+        assert route(rq("GET", "/api/", "", t), live, hist, mut st, T0_MS).status == 404
+        let m = route(rq("DELETE", "/api/health", "", t), live, hist, mut st, T0_MS)
+        assert m.status == 405
+        assert m.headers.any({ h => h.name == "allow" })
+        assert route(rq("PUT", "/api/profiles/kids", "not json", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/profiles/kids", "[1,2]", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/profiles/kids", "{\"name\": 5}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("POST", "/", "", t), live, hist, mut st, T0_MS).status == 405
+        let page = route(rq("GET", "/", "", ""), live, hist, mut st, T0_MS)
+        assert page.status == 200
+        assert page.content_type.starts_with("text/html")
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "profiles: edit, create, pause, resume, delete" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        let g = route(rq("GET", "/api/profiles", "", t), live, hist, mut st, T0_MS)
+        assert g.status == 200
+        assert text(g).contains("\"id\":\"kids\"")
+        assert text(g).contains("\"youtube\":\"strict\"")
+        let rev0 = Shared.with_mutex(live) { mut l => l.settings_rev }
+        let e = route(rq("PUT", "/api/profiles/kids", "{\"categories\":[\"ads\",\"social\"],\"youtube\":\"moderate\",\"allow\":[\"https://School.example.org/x\"],\"schedules\":[{\"name\":\"Bedtime\",\"days\":127,\"start_min\":1230,\"end_min\":420},{\"name\":\"Homework\",\"days\":31,\"start_min\":960,\"end_min\":1080,\"action\":\"block_categories\",\"categories\":[\"gaming\"]}]}", t), live, hist, mut st, T0_MS)
+        assert e.status == 200
+        assert text(e).contains("\"categories\":[\"ads\",\"social\"]")
+        assert text(e).contains("\"allow\":[\"school.example.org\"]")
+        assert text(e).contains("\"id\":\"homework\"")
+        let (tags, rev1) = Shared.with_mutex(live) { mut l => (l.settings.profiles[0].block_tags, l.settings_rev) }
+        assert tags == 65
+        assert rev1 == rev0 + 1
+        // Validation.
+        let bad = route(rq("PUT", "/api/profiles/kids", "{\"categories\":[\"nonsense\"]}", t), live, hist, mut st, T0_MS)
+        assert bad.status == 400
+        assert jstr(bad, "field") == "categories"
+        assert route(rq("PUT", "/api/profiles/kids", "{\"schedules\":[{\"name\":\"X\",\"start_min\":5000,\"end_min\":1}]}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/profiles/kids", "{\"allow\":[\"not a name\"]}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/profiles/nobody", "{}", t), live, hist, mut st, T0_MS).status == 404
+        // Create.
+        let c = route(rq("POST", "/api/profiles", "{\"name\":\"Grandparents' House\",\"copy_from\":\"adults\"}", t), live, hist, mut st, T0_MS)
+        assert c.status == 201
+        assert jstr(c, "id") == "grandparents-house"
+        assert jstr(c, "kind") == "custom"
+        let c2 = route(rq("POST", "/api/profiles", "{\"name\":\"Grandparents House\"}", t), live, hist, mut st, T0_MS)
+        assert jstr(c2, "id") == "grandparents-house-2"
+        // Pause and resume.
+        let p = route(rq("POST", "/api/profiles/kids/pause", "{\"minutes\":30}", t), live, hist, mut st, T0_MS)
+        assert p.status == 200
+        assert jstr(p, "state") == "paused"
+        assert Shared.with_mutex(live) { mut l => l.settings.profiles[0].paused_until } == T0_MS / 1000 + 1800
+        assert route(rq("POST", "/api/profiles/kids/pause", "{\"minutes\":0}", t), live, hist, mut st, T0_MS).status == 400
+        let rs = route(rq("POST", "/api/profiles/kids/resume", "", t), live, hist, mut st, T0_MS)
+        assert jstr(rs, "state") == "open"
+        // Delete.
+        assert route(rq("DELETE", "/api/profiles/adults", "", t), live, hist, mut st, T0_MS).status == 409
+        assert route(rq("DELETE", "/api/profiles/grandparents-house-2", "", t), live, hist, mut st, T0_MS).status == 200
+        assert route(rq("DELETE", "/api/profiles/grandparents-house-2", "", t), live, hist, mut st, T0_MS).status == 404
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "allow and block names" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        assert route(rq("POST", "/api/block", "{\"name\":\"ads.example.com\"}", t), live, hist, mut st, T0_MS).status == 200
+        let a = route(rq("POST", "/api/allow", "{\"name\":\"ads.example.com.\"}", t), live, hist, mut st, T0_MS)
+        assert a.status == 200
+        assert jstr(a, "list") == "allow"
+        let (allow, block) = Shared.with_mutex(live) { mut l => (l.settings.allow.clone(), l.settings.block.clone()) }
+        assert allow == ["ads.example.com"]
+        assert block.is_empty()
+        assert route(rq("POST", "/api/allow", "{\"name\":\"school.example.org\",\"profile\":\"kids\"}", t), live, hist, mut st, T0_MS).status == 200
+        assert Shared.with_mutex(live) { mut l => l.settings.profiles[0].allow.clone() } == ["school.example.org"]
+        assert route(rq("POST", "/api/unallow", "{\"name\":\"school.example.org\",\"profile\":\"kids\"}", t), live, hist, mut st, T0_MS).status == 200
+        assert route(rq("POST", "/api/unallow", "{\"name\":\"school.example.org\",\"profile\":\"kids\"}", t), live, hist, mut st, T0_MS).status == 404
+        assert route(rq("POST", "/api/allow", "{\"name\":\"no\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("POST", "/api/allow", "{\"name\":\"a.com\",\"profile\":\"ghost\"}", t), live, hist, mut st, T0_MS).status == 400
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "protection switch" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        let p = route(rq("POST", "/api/protection", "{\"on\":false,\"pause_minutes\":15}", t), live, hist, mut st, T0_MS)
+        assert jstr(p, "protection") == "paused"
+        let off = route(rq("POST", "/api/protection", "{\"on\":false}", t), live, hist, mut st, T0_MS)
+        assert jstr(off, "protection") == "off"
+        let on = route(rq("POST", "/api/protection", "{\"on\":true}", t), live, hist, mut st, T0_MS)
+        assert jstr(on, "protection") == "on"
+        assert route(rq("POST", "/api/protection", "{}", t), live, hist, mut st, T0_MS).status == 400
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "settings read and partial update" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        let g = route(rq("GET", "/api/settings", "", t), live, hist, mut st, T0_MS)
+        assert g.status == 200
+        assert !text(g).contains("password")
+        assert jstr(g, "log_mode") == "memory"
+        let u = route(rq("PUT", "/api/settings", "{\"log_mode\":\"anonymous\",\"web_listen\":\"0.0.0.0:8080\",\"upstreams\":[{\"name\":\"Quad9\",\"kind\":\"tls\",\"addr\":\"9.9.9.9:853\",\"host\":\"dns.quad9.net\"}]}", t), live, hist, mut st, T0_MS)
+        assert u.status == 200
+        assert jstr(u, "log_mode") == "anonymous"
+        assert text(u).contains("\"restart_needed\":true")
+        assert Shared.with_mutex(live) { mut l => l.settings.upstreams[0].name.clone() } == "Quad9"
+        assert route(rq("PUT", "/api/settings", "{\"log_mode\":\"everything\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/settings", "{\"upstreams\":[]}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/settings", "{\"upstreams\":[{\"name\":\"X\",\"kind\":\"tls\",\"addr\":\"9.9.9.9\"}]}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/settings", "{\"default_profile\":\"ghost\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/settings", "{\"dhcp\":{\"lease_secs\":5}}", t), live, hist, mut st, T0_MS).status == 400
+        // Password change.
+        assert route(rq("POST", "/api/password", "{\"current\":\"wrong one\",\"new\":\"a new password\"}", t), live, hist, mut st, T0_MS).status == 403
+        assert route(rq("POST", "/api/password", "{\"current\":\"family password\",\"new\":\"short\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("POST", "/api/password", "{\"current\":\"family password\",\"new\":\"a new password\"}", t), live, hist, mut st, T0_MS).status == 200
+        assert route(rq("POST", "/api/login", "{\"password\":\"a new password\"}", ""), live, hist, mut st, T0_MS).status == 200
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "lists: custom lists and refresh" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        assert route(rq("GET", "/api/lists", "", t), live, hist, mut st, T0_MS).status == 200
+        let u = route(rq("PUT", "/api/lists", "{\"lists\":[{\"name\":\"School list\",\"url\":\"https://example.org/list.txt\",\"categories\":[\"social\"]}]}", t), live, hist, mut st, T0_MS)
+        assert u.status == 200
+        assert text(u).contains("\"id\":\"custom-school-list\"")
+        assert text(u).contains("\"updating\":true")
+        let (n, tags) = Shared.with_mutex(live) { mut l => (l.settings.lists.len(), l.settings.lists[0].tags) }
+        assert n == 1 && tags == 64
+        assert route(rq("PUT", "/api/lists", "{\"lists\":[{\"name\":\"Bad\",\"url\":\"ftp://x\"}]}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/lists", "{}", t), live, hist, mut st, T0_MS).status == 400
+        Shared.with_mutex(live) { mut l => l.lists_dirty = false }
+        assert route(rq("POST", "/api/lists/refresh", "", t), live, hist, mut st, T0_MS).status == 202
+        assert Shared.with_mutex(live) { mut l => l.lists_dirty }
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "devices: seen clients appear and can be named and assigned" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        Shared.with_mutex(live) { mut l =>
+            let cs = gauze.core.ClientStats.new(1797990000)
+            cs.queries = 300
+            cs.blocked = 40
+            cs.last_seen = 1798027190
+            cs.slots = Vec.filled(144, 1u32)
+            cs.slot_at = 1798027190 / 600
+            l.clients.insert("192.168.1.23", cs)
+        }
+        let g = route(rq("GET", "/api/devices", "", t), live, hist, mut st, T0_MS)
+        assert g.status == 200
+        assert text(g).contains("\"id\":\"ip:192.168.1.23\"")
+        assert text(g).contains("\"known\":false")
+        let p = route(rq("PUT", "/api/devices/ip%3A192.168.1.23", "{\"name\":\"Sam's iPad\",\"profile\":\"kids\",\"icon\":\"tablet\"}", t), live, hist, mut st, T0_MS)
+        assert p.status == 200
+        assert jstr(p, "name") == "Sam's iPad"
+        assert jstr(p, "profile") == "kids"
+        assert text(p).contains("\"queries\":300")
+        assert text(p).contains("\"activity\":[1,1,")
+        assert route(rq("PUT", "/api/devices/ip%3A192.168.1.23", "{\"profile\":\"ghost\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("PUT", "/api/devices/ip%3A10.9.9.9", "{\"name\":\"x\"}", t), live, hist, mut st, T0_MS).status == 404
+        assert route(rq("PUT", "/api/devices/ip%3A192.168.1.23", "{\"icon\":\"<script>\"}", t), live, hist, mut st, T0_MS).status == 400
+        let pr = route(rq("GET", "/api/profiles", "", t), live, hist, mut st, T0_MS)
+        assert text(pr).contains("\"devices\":[\"ip:192.168.1.23\"]")
+        // Deleting the kids profile moves the device to the default.
+        assert route(rq("DELETE", "/api/profiles/kids", "", t), live, hist, mut st, T0_MS).status == 200
+        assert Shared.with_mutex(live) { mut l => l.settings.devices[0].profile.clone() } == "adults"
+        assert route(rq("DELETE", "/api/devices/ip%3A192.168.1.23", "", t), live, hist, mut st, T0_MS).status == 200
+        assert route(rq("DELETE", "/api/devices/ip%3A192.168.1.23", "", t), live, hist, mut st, T0_MS).status == 404
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "status, stats, queries, services and check answer" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        Shared.with_mutex(live) { mut l =>
+            let mins: Vec<u32> = []
+            let bm: Vec<u32> = []
+            for _ in 0..1440 {
+                mins.push(10)
+                bm.push(1)
+            }
+            l.stats.minutes = mins
+            l.stats.blocked_minutes = bm
+            l.stats.total = 14400
+            l.stats.started = 1797900000
+            l.stats.minute_at = T0_MS / 60000
+            l.stats.cached = 7200
+            l.stats.top_blocked.insert("ads.example.com", 12)
+            l.recent.push(gauze.policy.QueryEvent { unix_ms: T0_MS - 5000, client: [192, 168, 1, 23], name: "ads.example.com", qtype: 1, outcome: .Blocked, reason: .Tag(1), profile: 0, latency_us: 40, rcode: 3 })
+            l.recent.push(gauze.policy.QueryEvent { unix_ms: T0_MS - 1000, client: [192, 168, 1, 24], name: "bbc.co.uk", qtype: 28, outcome: .Forwarded, reason: .None, profile: 2, latency_us: 9000, rcode: 0 })
+        }
+        let s = route(rq("GET", "/api/status", "", t), live, hist, mut st, T0_MS)
+        assert s.status == 200
+        // Noon UTC: 721 minutes since midnight (inclusive).
+        assert text(s).contains("\"today\":{\"queries\":7210,\"blocked\":721")
+        assert text(s).contains("\"cache_hit_rate\":0.5")
+        let st2 = route(rq("GET", "/api/stats?hours=2", "", t), live, hist, mut st, T0_MS)
+        assert st2.status == 200
+        assert text(st2).contains("\"bucket_secs\":60")
+        assert text(st2).contains("\"top_blocked\":[{\"name\":\"ads.example.com\",\"count\":12")
+        let q = route(rq("GET", "/api/queries?limit=10", "", t), live, hist, mut st, T0_MS)
+        assert q.status == 200
+        let body = text(q)
+        assert body.contains("\"newest_ms\":${T0_MS - 1000}")
+        let i1: u64 = body.find("bbc.co.uk") ?? 0
+        let i2: u64 = body.find("ads.example.com") ?? 0
+        assert i1 < i2
+        assert body.contains("\"reason_code\":\"tag:ads\"")
+        assert body.contains("\"type\":\"AAAA\"")
+        let qb = route(rq("GET", "/api/queries?blocked=1&after=${T0_MS - 9000}", "", t), live, hist, mut st, T0_MS)
+        assert !text(qb).contains("bbc.co.uk")
+        let qa = route(rq("GET", "/api/queries?after=${T0_MS - 1000}", "", t), live, hist, mut st, T0_MS)
+        assert text(qa).contains("\"queries\":[]")
+        assert route(rq("GET", "/api/services", "", t), live, hist, mut st, T0_MS).status == 200
+        let c = route(rq("GET", "/api/check?name=Example.com", "", t), live, hist, mut st, T0_MS)
+        assert c.status == 200
+        assert text(c).contains("\"profile\":\"kids\"")
+        assert route(rq("GET", "/api/check?name=", "", t), live, hist, mut st, T0_MS).status == 400
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "the static app and hashed assets" {
+    assert is_hashed_name("/app.3f9a1c.js")
+    assert !is_hashed_name("/app.js")
+    assert !is_hashed_name("/index.html")
+    let st = state()
+    let r = static_response(rq("GET", "/", "", ""), mut st)
+    assert r.status == 200
+    assert r.headers.any({ h => h.name == "cache-control" && h.value == "no-cache" })
+    let gz = std.compress.gzip.compress(std.bytes.of_str("hello hello hello"))
+    assert gunzip(gz) == std.bytes.of_str("hello hello hello")
+    assert gunzip([1, 2, 3]).is_empty()
+    // Unzipped once per path, then served from the cache.
+    assert cached_gunzip(mut st, "/app.js", gz) == std.bytes.of_str("hello hello hello")
+    assert cached_gunzip(mut st, "/app.js", [9, 9]) == std.bytes.of_str("hello hello hello")
+    assert st.gunzipped.get_view("/app.js") is .Some(_)
+}
+
+test "DHCP reservations: add, replace, list, delete, refuse bad input" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        assert route(rq("GET", "/api/dhcp/static", "", ""), live, hist, mut st, T0_MS).status == 401
+        let a = route(rq("POST", "/api/dhcp/static", "{\"mac\":\"AA-BB-CC-DD-EE-01\",\"ip\":\"192.168.1.60\",\"name\":\" TV \"}", t), live, hist, mut st, T0_MS)
+        assert a.status == 200
+        assert text(a).contains("\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.60\",\"name\":\"TV\"")
+        // Same device again replaces its reservation.
+        assert route(rq("POST", "/api/dhcp/static", "{\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.61\"}", t), live, hist, mut st, T0_MS).status == 200
+        // Another device can't take the same address.
+        assert route(rq("POST", "/api/dhcp/static", "{\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.61\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("POST", "/api/dhcp/static", "{\"mac\":\"nonsense\",\"ip\":\"192.168.1.62\"}", t), live, hist, mut st, T0_MS).status == 400
+        assert route(rq("POST", "/api/dhcp/static", "{\"mac\":\"aa:bb:cc:dd:ee:03\",\"ip\":\"192.168.1\"}", t), live, hist, mut st, T0_MS).status == 400
+        let g = route(rq("GET", "/api/dhcp/static", "", t), live, hist, mut st, T0_MS)
+        assert text(g) == "{\"statics\":[{\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.61\",\"name\":\"\"}]}"
+        assert text(route(rq("GET", "/api/settings", "", t), live, hist, mut st, T0_MS)).contains("\"statics\":[{\"mac\":\"aa:bb:cc:dd:ee:01\"")
+        assert route(rq("DELETE", "/api/dhcp/static/aa:bb:cc:dd:ee:09", "", t), live, hist, mut st, T0_MS).status == 404
+        assert route(rq("DELETE", "/api/dhcp/static/AA-BB-CC-DD-EE-01", "", t), live, hist, mut st, T0_MS).status == 200
+        assert Shared.with_mutex(live) { mut l => l.settings.dhcp.statics.len() } == 0
+        assert route(rq("PUT", "/api/dhcp/static", "{}", t), live, hist, mut st, T0_MS).status == 405
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "status carries the app's warnings" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let t = setup(live, hist, mut st)
+        assert text(route(rq("GET", "/api/status", "", t), live, hist, mut st, T0_MS)).contains("\"warnings\":[]")
+        Shared.with_mutex(live) { mut l => l.warnings.push("Takeover mode: another DHCP server is answering") }
+        assert text(route(rq("GET", "/api/status", "", t), live, hist, mut st, T0_MS)).contains("\"warnings\":[\"Takeover mode: another DHCP server is answering\"]")
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "gauze_dhcp"
+    version: "0.1.0"
+    // Optional takeover mode for routers that cannot change their DNS server.
+    caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "gauze_config", caps: [] }
+    ]
+}

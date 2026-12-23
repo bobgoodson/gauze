@@ -1,0 +1,280 @@
+/// A tiny HTTP/1.1 response reader for DNS-over-HTTPS answers and block-list downloads.
+/// Total over hostile input: bounded header size, checked numbers, never traps.
+namespace gauze.core
+
+/// The largest response head accepted.
+pub const HTTP_HEAD_MAX: u64 = 16384
+
+/// Why an HTTP response could not be read.
+pub struct HttpBad {
+    pub what: str
+}
+
+/// A parsed response head.
+pub struct HttpHead {
+    pub status: u16
+    /// Bytes up to and including the blank line.
+    pub head_len: u64
+    pub content_length: Option<u64>
+    pub chunked: bool
+    /// The server will close the connection after this response.
+    pub close: bool
+    pub location: str
+    pub content_type: str
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_ignore_case(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower_ascii(a[i]) != lower_ascii(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_view(b: [u8]) -> (u64, u64) {
+    let s: u64 = 0
+    let e: u64 = b.len()
+    while s < e && (b[s] == ' ' || b[s] == '\t') { s += 1 }
+    while e > s && (b[e - 1] == ' ' || b[e - 1] == '\t') { e -= 1 }
+    (s, e)
+}
+
+/// Parses decimal digits (no sign, at most 18 digits).
+priv fn parse_dec(b: [u8]) -> Option<u64> {
+    if b.len() == 0 || b.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Parses hexadecimal digits (at most 15 digits).
+priv fn parse_hex(b: [u8]) -> Option<u64> {
+    if b.len() == 0 || b.len() > 15 { return .None }
+    let n: u64 = 0
+    for c in b {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+priv fn find_crlf(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Reads a response head from the start of `buf`. `.None` means more bytes are needed.
+pub fn parse_http_head(buf: [u8]) -> Option<HttpHead> fails { HttpBad } {
+    let end: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i + 3 < buf.len() && i < HTTP_HEAD_MAX {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            end = i + 4
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        if buf.len() >= HTTP_HEAD_MAX { fail HttpBad { what: "response head too large" } }
+        return .None
+    }
+    let .Some(l1) = find_crlf(buf, 0) else { fail HttpBad { what: "no status line" } }
+    let line = buf[0..l1]
+    if line.len() < 12 || !eq_ignore_case(line[0..5], "http/") { fail HttpBad { what: "not an HTTP response" } }
+    // "HTTP/1.1 200 OK": the status is the three digits after the first space.
+    let sp: u64 = 0
+    while sp < line.len() && line[sp] != ' ' { sp += 1 }
+    if sp + 4 > line.len() { fail HttpBad { what: "bad status line" } }
+    let .Some(code) = parse_dec(line[(sp + 1)..(sp + 4)]) else { fail HttpBad { what: "bad status code" } }
+    let h = HttpHead {
+        status: code.to_u16()
+        head_len: end
+        content_length: .None
+        chunked: false
+        close: false
+        location: ""
+        content_type: ""
+    }
+    let at = l1 + 2
+    while at < end - 2 {
+        let .Some(e) = find_crlf(buf, at) else { break }
+        let hl = buf[at..e]
+        at = e + 2
+        let colon: u64 = 0
+        while colon < hl.len() && hl[colon] != ':' { colon += 1 }
+        if colon >= hl.len() { continue }
+        let name = hl[0..colon]
+        let rest = hl[(colon + 1)..]
+        let (vs, ve) = trim_view(rest)
+        let value = rest[vs..ve]
+        if eq_ignore_case(name, "content-length") {
+            let .Some(n) = parse_dec(value) else { fail HttpBad { what: "bad content-length" } }
+            if h.content_length is .Some(prev) && prev != n { fail HttpBad { what: "conflicting content-length" } }
+            h.content_length = .Some(n)
+        } else if eq_ignore_case(name, "transfer-encoding") {
+            // Only "chunked" (possibly last in a list) is understood.
+            if value.len() >= 7 && eq_ignore_case(value[(value.len() - 7)..], "chunked") { h.chunked = true } else { fail HttpBad { what: "unsupported transfer-encoding" } }
+        } else if eq_ignore_case(name, "connection") {
+            if eq_ignore_case(value, "close") { h.close = true }
+        } else if eq_ignore_case(name, "location") {
+            h.location = std.text.from_utf8_lossy(value)
+        } else if eq_ignore_case(name, "content-type") {
+            h.content_type = std.text.from_utf8_lossy(value)
+        }
+    }
+    if line[5] == '1' && line.len() > 7 && line[7] == '0' { h.close = true }
+    .Some(h)
+}
+
+/// Where an incremental chunked decode stands: `at` is the offset (in the receive buffer) of
+/// the next chunk header or trailer line not yet decoded.
+@derive(Copy)
+pub struct Dechunk {
+    pub at: u64
+    pub in_trailers: bool
+}
+
+/// Decodes a chunked body that starts at `from` in `buf`, appending the data to `body`
+/// (cleared first). Returns the offset just past the body (after the trailers) once complete,
+/// `.None` when more bytes are needed. Fails when the body would exceed `max` bytes.
+pub fn dechunk(buf: [u8], from: u64, max: u64, mut body: std.bytes.Bytes) -> Option<u64> fails { HttpBad } {
+    body.clear()
+    let st = Dechunk { at: from, in_trailers: false }
+    dechunk_more(buf, mut st, max, mut body)?
+}
+
+/// Continues a chunked decode from `st` (start with `Dechunk { at: <body start>, in_trailers:
+/// false }` and an empty `body`): decodes every complete chunk now in `buf` onto `body` and
+/// moves `st` past it, so each byte is decoded once however the body arrives. Returns the
+/// offset just past the body once complete, `.None` when more bytes are needed.
+pub fn dechunk_more(buf: [u8], mut st: Dechunk, max: u64, mut body: std.bytes.Bytes) -> Option<u64> fails { HttpBad } {
+    while true {
+        if st.in_trailers {
+            // Trailers end at an empty line.
+            let .Some(t) = find_crlf(buf, st.at) else {
+                if buf.len() - st.at > 8192 { fail HttpBad { what: "trailers too long" } }
+                return .None
+            }
+            if t == st.at { return .Some(t + 2) }
+            st.at = t + 2
+            continue
+        }
+        let at = st.at
+        let .Some(e) = find_crlf(buf, at) else {
+            if buf.len() - at > 1024 { fail HttpBad { what: "bad chunk header" } }
+            return .None
+        }
+        let line = buf[at..e]
+        // Chunk extensions (";name=value") are ignored.
+        let semi: u64 = 0
+        while semi < line.len() && line[semi] != ';' { semi += 1 }
+        let (hs, he) = trim_view(line[0..semi])
+        let .Some(n) = parse_hex(line[hs..he]) else { fail HttpBad { what: "bad chunk size" } }
+        let data = e + 2
+        if n == 0 {
+            st.at = data
+            st.in_trailers = true
+            continue
+        }
+        if body.len() + n > max { fail HttpBad { what: "body too large" } }
+        // Wait for the whole chunk; the header is read again then (at most 1 KB).
+        if buf.len() < data + n + 2 { return .None }
+        body.push_bytes(buf[data..(data + n)])
+        if buf[data + n] != '\r' || buf[data + n + 1] != '\n' { fail HttpBad { what: "bad chunk end" } }
+        st.at = data + n + 2
+    }
+    .None
+}
+
+/// A URL split for a GET: `https://host:port/path?query`.
+pub struct Url {
+    pub tls: bool
+    pub host: str
+    pub port: u16
+    /// Path and query, starting with `/`.
+    pub target: str
+}
+
+/// Splits an `http://` or `https://` URL. User info, fragments and non-ASCII hosts are refused.
+pub fn parse_url(url: str) -> Url fails { HttpBad } {
+    let b = std.bytes.of_str(url)
+    let tls = if b.len() >= 8 && eq_ignore_case(b[0..8], "https://") { true } else if b.len() >= 7 && eq_ignore_case(b[0..7], "http://") { false } else { fail HttpBad { what: "only http and https URLs are supported" } }
+    let start: u64 = if tls { 8 } else { 7 }
+    let end = start
+    while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
+    let auth = b[start..end]
+    if auth.len() == 0 { fail HttpBad { what: "URL has no host" } }
+    for c in auth {
+        if c == '@' || c <= ' ' || c >= 127 { fail HttpBad { what: "unsupported URL host" } }
+    }
+    let host_end = auth.len()
+    let port: u16 = if tls { 443 } else { 80 }
+    let host_start: u64 = 0
+    if auth[0] == '[' {
+        // IPv6 literal.
+        let close: u64 = 0
+        while close < auth.len() && auth[close] != ']' { close += 1 }
+        if close >= auth.len() { fail HttpBad { what: "bad IPv6 host" } }
+        host_start = 1
+        host_end = close
+        if close + 1 < auth.len() {
+            if auth[close + 1] != ':' { fail HttpBad { what: "bad host" } }
+            let .Some(p) = parse_dec(auth[(close + 2)..]) else { fail HttpBad { what: "bad port" } }
+            if p == 0 || p > 65535 { fail HttpBad { what: "bad port" } }
+            port = p.to_u16()
+        }
+    } else {
+        let colon: u64 = 0
+        while colon < auth.len() && auth[colon] != ':' { colon += 1 }
+        if colon < auth.len() {
+            let .Some(p) = parse_dec(auth[(colon + 1)..]) else { fail HttpBad { what: "bad port" } }
+            if p == 0 || p > 65535 { fail HttpBad { what: "bad port" } }
+            port = p.to_u16()
+            host_end = colon
+        }
+    }
+    let host_b = auth[host_start..host_end]
+    if host_b.len() == 0 { fail HttpBad { what: "URL has no host" } }
+    let host = std.text.from_utf8_lossy(host_b)
+    let target: str = "/"
+    if end < b.len() {
+        // Drop any fragment.
+        let fe = end
+        while fe < b.len() && b[fe] != '#' { fe += 1 }
+        let t = std.text.from_utf8_lossy(b[end..fe])
+        target = if t.starts_with("?") { "/$t" } else if t.is_empty() { "/" } else { t }
+    }
+    Url { tls, host: std.text.ascii_lower_str(host), port, target }
+}
+
+/// Resolves a redirect `location` against the URL it came from.
+pub fn join_location(base: Url, location: str) -> str {
+    if location.starts_with("https://") || location.starts_with("http://") { return location.clone() }
+    let scheme = if base.tls { "https" } else { "http" }
+    let default_port: u16 = if base.tls { 443 } else { 80 }
+    let host = if base.host.contains(":") { "[${base.host}]" } else { base.host.clone() }
+    let auth = if base.port == default_port { host } else { "$host:${base.port}" }
+    if location.starts_with("//") { return "$scheme:$location" }
+    if location.starts_with("/") { return "$scheme://$auth$location" }
+    // Relative to the base path's directory.
+    let t = base.target.clone()
+    let q = t.find("?") ?? t.len()
+    let path: str = t[0..q]
+    let slash: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { slash = i } }
+    let dir: str = path[0..(slash + 1)]
+    "$scheme://$auth$dir$location"
+}

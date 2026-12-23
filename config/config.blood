@@ -1,0 +1,1248 @@
+/// Gauze's settings: one JSON document (`gauze.json` in the data folder) that the dashboard
+/// edits and the store saves. Plain data with defaults; no host services (`caps: []`).
+///
+/// Times of day are minutes after local midnight (0..1439). Days are a 7-bit mask, Monday = 1,
+/// Tuesday = 2, ... Sunday = 64. Instants are Unix seconds.
+namespace gauze.config
+
+pub const VERSION: u64 = 1
+
+/// What happens to queries in the live view and on disk.
+@derive(Copy, std.Eq, std.Show)
+pub enum LogMode {
+    /// Nothing about individual queries is kept, in memory or on disk; only counters.
+    Off
+    /// Live view only (in memory, last few thousand queries); nothing on disk.
+    Memory
+    /// Device addresses removed before anything is kept.
+    Anonymous
+    /// Kept on disk for `log_days` days.
+    Full
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpstreamKind {
+    Plain
+    Tls
+    Https
+}
+
+/// One upstream resolver. `addr` is `ip:port`; `host` is the TLS name to verify (DoT/DoH)
+/// and `path` the DoH path.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Upstream {
+    pub name: str = ""
+    pub kind: UpstreamKind = UpstreamKind.Plain
+    pub addr: str
+    pub host: str = ""
+    pub path: str = "/dns-query"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ProfileKind {
+    Kids
+    Teen
+    Adults
+    Devices
+    Custom
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum YouTubeMode {
+    Off
+    Moderate
+    Strict
+}
+
+/// What a schedule does while it is active. A schedule whose end is earlier than its start
+/// crosses midnight and belongs to the day it starts on: "Bedtime 20:30-07:00, Sun-Thu" runs
+/// from Sunday 20:30 to Monday 07:00 and from Thursday 20:30 to Friday 07:00. Equal start and
+/// end means a whole day (24 hours from the start).
+@derive(Copy, std.Eq, std.Show)
+pub enum ScheduleAction {
+    /// Every name is blocked except Gauze's own name. Allow rules do not beat it (a parent's
+    /// explicit "off" wins).
+    InternetOff
+    /// Adds these tags to the profile's blocked tags.
+    BlockTags
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Schedule {
+    pub id: str
+    pub name: str = ""
+    pub enabled: bool = true
+    pub days: u8 = 127
+    pub start_min: u16 = 0
+    pub end_min: u16 = 0
+    pub action: ScheduleAction = ScheduleAction.InternetOff
+    pub tags: u64 = 0
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Profile {
+    pub id: str
+    pub name: str = ""
+    pub kind: ProfileKind = ProfileKind.Custom
+    /// Tags (categories, services, user lists) blocked for this profile.
+    pub block_tags: u64 = 0
+    pub safe_search: bool = false
+    pub youtube: YouTubeMode = YouTubeMode.Off
+    /// Block encrypted-DNS canaries, DoH resolver names, iCloud Private Relay, DDR.
+    pub block_bypass: bool = false
+    pub schedules: Vec<Schedule> = []
+    /// Extra names always allowed / blocked for this profile (subtree match). The block list
+    /// applies whatever `block_tags` says. An allow beats list, category, service and user
+    /// blocks; workaround names, canaries and safe search give way only to an allow naming
+    /// them exactly. Neither changes a pause or an InternetOff schedule.
+    pub allow: Vec<str> = []
+    pub block: Vec<str> = []
+    /// Unix seconds until which this profile's internet is paused; 0 = not paused.
+    pub paused_until: u64 = 0
+    /// Unix seconds until which filtering is off for this profile; 0 = filtering on.
+    pub disabled_until: u64 = 0
+}
+
+/// A device on the network. `id` is the MAC address when known (`aa:bb:cc:dd:ee:ff`),
+/// otherwise `ip:<address>`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Device {
+    pub id: str
+    pub name: str = ""
+    pub mac: str = ""
+    pub ips: Vec<str> = []
+    /// Profile id; empty means "not assigned yet" (the default profile applies).
+    pub profile: str = ""
+    /// Unix seconds the device was first seen.
+    pub first_seen: u64 = 0
+    pub icon: str = ""
+    /// True once a parent has put the device in a profile (dashboard or setup wizard).
+    /// Devices the app discovers are added with `false`, so the dashboard can ask "new
+    /// device: who is this?". Files from before this field load as `false`.
+    pub assigned: bool = false
+}
+
+/// A block list subscription.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListSub {
+    pub id: str
+    pub name: str = ""
+    pub url: str
+    pub enabled: bool = true
+    /// Tag mask its entries get (from the catalog, or `TAG_USER_BLOCK` for a user list).
+    pub tags: u64 = 0
+    /// Unix seconds of the last good download, and its entry count.
+    pub updated: u64 = 0
+    pub entries: u64 = 0
+    pub last_error: str = ""
+}
+
+/// Optional DHCP takeover (for routers that cannot change DNS).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Dhcp {
+    pub enabled: bool = false
+    pub interface: str = ""
+    pub range_start: str = ""
+    pub range_end: str = ""
+    pub netmask: str = "255.255.255.0"
+    pub router: str = ""
+    pub lease_secs: u32 = 3600
+    pub domain: str = "home"
+    /// Reservations: this device (MAC) always gets this address in takeover mode.
+    pub statics: Vec<DhcpStatic> = []
+}
+
+/// One DHCP reservation (takeover mode).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DhcpStatic {
+    /// Lower-case `aa:bb:cc:dd:ee:ff`.
+    pub mac: str
+    pub ip: str
+    /// A name for the device (optional).
+    pub name: str = ""
+}
+
+/// Most DHCP reservations kept.
+pub const MAX_DHCP_STATICS: u64 = 256
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Settings {
+    pub version: u64 = 1
+    /// Set once the setup wizard has finished.
+    pub setup_done: bool = false
+    /// Master switch: false answers everything without filtering (except Gauze's own names).
+    pub protection: bool = true
+    /// Unix seconds until which protection is paused for the whole house; 0 = not paused.
+    pub protection_paused_until: u64 = 0
+    /// House-wide: answer the encrypted-DNS canaries (`use-application-dns.net`, the iCloud
+    /// Private Relay `mask*.icloud.com` names) with NXDOMAIN and `_dns.resolver.arpa` with no
+    /// data for every profile, so browsers and phones keep using Gauze instead of their own
+    /// encrypted DNS. Applies even while protection is off or paused (it only stops devices
+    /// going round Gauze). A profile's `block_bypass` still controls resolver, VPN and proxy
+    /// names.
+    pub block_canaries: bool = true
+    /// Answer DNS clients outside the home's address ranges (private, loopback, link-local,
+    /// CGNAT, and this machine's own networks). Off by default, so a Gauze exposed to the
+    /// internet by mistake can't be used as an open resolver.
+    pub allow_public_clients: bool = false
+    pub dns_listen: Vec<str> = ["0.0.0.0:53"]
+    pub web_listen: str = "0.0.0.0:80"
+    pub upstreams: Vec<Upstream> = []
+    pub block_style: str = "nxdomain"
+    pub blocked_ttl: u32 = 60
+    pub cache_entries: u64 = 20000
+    pub log_mode: LogMode = LogMode.Memory
+    pub log_days: u64 = 7
+    /// The profile for new and unknown devices (and devices whose profile is empty or
+    /// missing). The setup wizard asks "treat new devices as Kids?" and sets it with
+    /// `Settings.set_new_devices_profile`.
+    pub default_profile: str = "adults"
+    pub profiles: Vec<Profile> = []
+    pub devices: Vec<Device> = []
+    pub lists: Vec<ListSub> = []
+    /// Global allow / block lists (subtree match), for every profile, with the same rules as
+    /// a profile's own lists.
+    pub allow: Vec<str> = []
+    pub block: Vec<str> = []
+    /// DNS rebinding protection exemptions (subtree match): public names whose answers may
+    /// point into the home network or other private ranges. Answers for every other public name
+    /// lose such addresses. Names on `allow` (global or the device's profile) are exempt too.
+    pub rebind_allow: Vec<str> = []
+    /// Local names Gauze answers itself (`gauze.home` -> this machine).
+    pub local_name: str = "gauze.home"
+    /// UTC offset of the house in minutes, kept current by the app (DST aware).
+    pub utc_offset_min: i64 = 0
+    pub timezone: str = ""
+    pub dhcp: Dhcp = Dhcp {}
+    /// The dashboard password's slow salted hash (PBKDF2-HMAC-SHA256, written by the dashboard;
+    /// empty until the setup wizard sets one).
+    pub password_hash: str = ""
+    pub weekly_report: bool = true
+}
+
+/// Monday .. Sunday bits of `Schedule.days`.
+pub const MONDAY: u8 = 1
+pub const TUESDAY: u8 = 2
+pub const WEDNESDAY: u8 = 4
+pub const THURSDAY: u8 = 8
+pub const FRIDAY: u8 = 16
+pub const SATURDAY: u8 = 32
+pub const SUNDAY: u8 = 64
+pub const EVERY_DAY: u8 = 127
+/// Sunday to Thursday: the nights before a school day.
+pub const SCHOOL_NIGHTS: u8 = 79
+
+/// Block styles the core understands: NXDOMAIN, an unspecified address (`0.0.0.0` / `::`),
+/// an empty answer, or REFUSED.
+pub const BLOCK_STYLES: [str; 4] = ["nxdomain", "null", "nodata", "refused"]
+
+/// Tags the Kids profile blocks out of the box.
+pub const KIDS_TAGS: u64 = gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS | gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM | gauze.filter.TAG_ADULT | gauze.filter.TAG_GAMBLING | gauze.filter.TAG_DATING | gauze.filter.TAG_VIOLENCE | gauze.filter.TAG_DRUGS | gauze.filter.TAG_BYPASS
+/// Tags the Teen profile blocks out of the box.
+pub const TEEN_TAGS: u64 = gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS | gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM | gauze.filter.TAG_ADULT | gauze.filter.TAG_GAMBLING | gauze.filter.TAG_DATING | gauze.filter.TAG_BYPASS
+/// Tags the Adults and Smart devices profiles block out of the box: the things nobody wants.
+pub const BASE_TAGS: u64 = gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS | gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM
+
+/// Out-of-the-box settings: Cloudflare and Quad9 over TLS, the four starter profiles, the
+/// default lists switched on.
+pub fn defaults() -> Settings {
+    let kids = Profile {
+        id: "kids"
+        name: "Kids"
+        kind: ProfileKind.Kids
+        block_tags: KIDS_TAGS
+        safe_search: true
+        youtube: YouTubeMode.Strict
+        block_bypass: true
+        schedules: [Schedule { id: "bedtime", name: "Bedtime", enabled: false, days: EVERY_DAY, start_min: 1230, end_min: 420, action: ScheduleAction.InternetOff }]
+    }
+    let teen = Profile {
+        id: "teen"
+        name: "Teen"
+        kind: ProfileKind.Teen
+        block_tags: TEEN_TAGS
+        safe_search: true
+        youtube: YouTubeMode.Moderate
+        block_bypass: true
+        schedules: [Schedule { id: "school-nights", name: "School nights", enabled: false, days: SCHOOL_NIGHTS, start_min: 1350, end_min: 390, action: ScheduleAction.InternetOff }]
+    }
+    let adults = Profile { id: "adults", name: "Adults", kind: ProfileKind.Adults, block_tags: BASE_TAGS }
+    let devices = Profile { id: "devices", name: "Smart devices", kind: ProfileKind.Devices, block_tags: BASE_TAGS }
+    Settings {
+        upstreams: [
+            Upstream { name: "Cloudflare", kind: UpstreamKind.Tls, addr: "1.1.1.1:853", host: "cloudflare-dns.com" }
+            Upstream { name: "Quad9", kind: UpstreamKind.Tls, addr: "9.9.9.9:853", host: "dns.quad9.net" }
+        ]
+        profiles: [kids, teen, adults, devices]
+        lists: default_lists()
+        log_mode: LogMode.Memory
+        default_profile: "adults"
+    }
+}
+
+/// Ids of the built-in fallback lists, used only when `gauze.filter.catalog()` is empty.
+pub const DEFAULT_LIST_IDS: [str; 5] = ["default-ads", "malware", "adult", "gambling", "social"]
+
+/// The default subscriptions: every `gauze.filter.catalog()` entry marked `default_on` (one
+/// ads+trackers list, malware and scams, and the adult / gambling / social / workaround
+/// category lists, which only block for profiles that block those tags). Falls back to a
+/// small built-in set so the defaults never depend on the catalog being filled in.
+priv fn default_lists() -> Vec<ListSub> {
+    let out: Vec<ListSub> = []
+    for c in gauze.filter.catalog() {
+        if c.default_on {
+            out.push(ListSub { id: c.id.clone(), name: c.name.clone(), url: c.url.clone(), tags: c.tags })
+        }
+    }
+    if !out.is_empty() { return out }
+    for id in DEFAULT_LIST_IDS {
+        out.push(fallback_list(id))
+    }
+    out
+}
+
+priv fn fallback_list(id: str) -> ListSub {
+    if id == "default-ads" {
+        return ListSub { id: "default-ads", name: "Ads and trackers", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt", tags: gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS }
+    }
+    if id == "malware" {
+        return ListSub { id: "malware", name: "Malware and scams", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt", tags: gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM }
+    }
+    if id == "adult" {
+        return ListSub { id: "adult", name: "Adult content", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt", tags: gauze.filter.TAG_ADULT }
+    }
+    if id == "gambling" {
+        return ListSub { id: "gambling", name: "Gambling", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/gambling.txt", tags: gauze.filter.TAG_GAMBLING }
+    }
+    ListSub { id: "social", name: "Social media", url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts", tags: gauze.filter.TAG_SOCIAL }
+}
+
+pub fn decode(text: str) -> Settings fails { std.json.Bad } {
+    std.json.decode<Settings>(text)?
+}
+
+pub fn encode(s: Settings) -> str {
+    std.json.encode_pretty<Settings>(s)
+}
+
+/// An `ip:port` pair: `ip` is 4 or 16 network-order bytes.
+@derive(std.Eq, std.Show)
+pub struct SocketText {
+    pub ip: Vec<u8>
+    pub port: u16
+}
+
+/// Parses an IPv4 (`192.168.1.2`) or IPv6 (`fd00::2`) address into 4 or 16 network-order
+/// bytes. Strict: no brackets, ports, zones or spaces.
+pub fn parse_ip(text: str) -> Option<Vec<u8>> {
+    let r = try std.sys.IpAddr.parse(text)
+    let .Ok(ip) = r else { return .None }
+    let out: Vec<u8> = []
+    match ip {
+        .V4(a) => {
+            let o = a.octets()
+            for i in 0..4 { out.push(o[i]) }
+        }
+        .V6(a) => {
+            let o = a.octets()
+            for i in 0..16 { out.push(o[i]) }
+        }
+    }
+    .Some(out)
+}
+
+/// Parses `a.b.c.d:port` or `[v6]:port` (port 1..65535).
+pub fn parse_socket(text: str) -> Option<SocketText> {
+    let n = text.len()
+    if n < 3 || n > 64 { return .None }
+    let host_start: u64 = 0
+    let host_end: u64 = 0
+    let port_start: u64 = 0
+    if text.byte(0) == '[' {
+        let close = try text.find("]:")
+        let .Ok(c) = close else { return .None }
+        host_start = 1
+        host_end = c
+        port_start = c + 2
+    } else {
+        // The last colon separates the port; a second colon means an unbracketed IPv6.
+        let colons: u64 = 0
+        let last: u64 = 0
+        for i in 0..n {
+            if text.byte(i) == ':' {
+                colons += 1
+                last = i
+            }
+        }
+        if colons != 1 { return .None }
+        host_end = last
+        port_start = last + 1
+    }
+    if host_end <= host_start || port_start >= n || n - port_start > 5 { return .None }
+    let port: u64 = 0
+    for i in port_start..n {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    if port == 0 || port > 65535 { return .None }
+    let host: view str = text[host_start..host_end]
+    let .Some(ip) = parse_ip(host.to_owned()) else { return .None }
+    if text.byte(0) == '[' && ip.len() != 16 { return .None }
+    .Some(SocketText { ip, port: port.to_u16() })
+}
+
+/// True when `name` is a DNS name Gauze can match: labels of `a-z A-Z 0-9 - _`, 1..63 bytes
+/// each, not starting or ending with `-`, at least one dot-free label, 253 bytes at most, no
+/// trailing dot.
+pub fn valid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 253 { return false }
+    let label: u64 = 0
+    for i in 0..n {
+        let c = name.byte(i)
+        if c == '.' {
+            if label == 0 || name.byte(i - 1) == '-' { return false }
+            label = 0
+        } else {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !ok { return false }
+            if c == '-' && label == 0 { return false }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    label > 0 && name.byte(n - 1) != '-'
+}
+
+/// Turns what a parent might paste ("https://user@www.Example.com/path", "*.example.com",
+/// "||example.com^", "@@||example.com^$important", "0.0.0.0 example.com", "example.com.") into
+/// a plain lower-case name, or a readable problem. International names must be given in their
+/// punycode (`xn--`) form.
+pub fn clean_name(text: str) -> Result<str, str> {
+    let t: str = text.trim()
+    if t.is_empty() { return .Err("Type a site name, like example.com.") }
+    for i in 0..t.len() {
+        if t.byte(i) >= 128 {
+            return .Err("Use the punycode form of international names (it starts with xn--).")
+        }
+    }
+    let s = std.text.ascii_lower_str(t)
+    // A hosts-file line: "0.0.0.0 example.com" -> the name after the address.
+    let toks = tokens(s)
+    if toks.len() > 1 {
+        if toks.len() == 2 && parse_ip(toks[0]).is_some() {
+            s = toks[1].clone()
+        } else {
+            return .Err("Add one name at a time.")
+        }
+    }
+    let n = s.len()
+    let a: u64 = 0
+    if n - a >= 2 && s.byte(a) == '@' && s.byte(a + 1) == '@' { a += 2 }
+    if n - a >= 2 && s.byte(a) == '|' && s.byte(a + 1) == '|' { a += 2 }
+    // Scheme: only when "://" comes before any path.
+    let end_host: u64 = a
+    while end_host < n && s.byte(end_host) != '/' { end_host += 1 }
+    if end_host + 1 < n && end_host > a && s.byte(end_host - 1) == ':' && s.byte(end_host + 1) == '/' {
+        a = end_host + 2
+    }
+    // User info: "user:pass@host".
+    let stop: u64 = a
+    while stop < n && s.byte(stop) != '/' && s.byte(stop) != '?' && s.byte(stop) != '#' { stop += 1 }
+    for i in a..stop {
+        if s.byte(i) == '@' { a = i + 1 }
+    }
+    if n - a >= 2 && s.byte(a) == '*' && s.byte(a + 1) == '.' { a += 2 }
+    if n - a >= 1 && s.byte(a) == '.' { a += 1 }
+    let b: u64 = a
+    while b < n && s.byte(b) != '/' && s.byte(b) != '^' && s.byte(b) != ':' && s.byte(b) != '?' && s.byte(b) != '#' && s.byte(b) != '$' {
+        b += 1
+    }
+    if b > a && s.byte(b - 1) == '.' { b -= 1 }
+    if b <= a { return .Err("There's no site name in \"$t\".") }
+    let part: view str = s[a..b]
+    let out = part.to_owned()
+    if !valid_name(out) { return .Err("\"$out\" isn't a valid site name.") }
+    if parse_ip(out).is_some() { return .Err("Gauze filters names, not addresses: type the site's name.") }
+    .Ok(out)
+}
+
+/// `clean_name` without the reason: a plain lower-case name, or `.None`.
+pub fn normalize_name(text: str) -> Option<str> {
+    clean_name(text).ok()
+}
+
+/// Whitespace-separated words of `s`.
+priv fn tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        let j = i
+        while j < n && s.byte(j) != ' ' && s.byte(j) != '\t' { j += 1 }
+        if j > i {
+            let w: view str = s[i..j]
+            out.push(w.to_owned())
+        }
+        i = j
+    }
+    out
+}
+
+/// Suffixes shared by many unrelated sites: allowing one would let all of them through.
+pub const SHARED_SUFFIXES: [str; 48] = [
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk", "sch.uk", "nhs.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp",
+    "co.za", "com.br", "com.cn", "com.mx", "co.in", "co.kr", "com.tw", "com.hk", "com.sg", "co.il",
+    "com.tr", "com.ar", "com.my", "co.id", "com.ph",
+    "github.io", "gitlab.io", "blogspot.com", "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com",
+    "netlify.app", "vercel.app", "pages.dev", "workers.dev", "azurewebsites.net", "cloudfront.net",
+]
+
+/// Why `name` can't go in an allow list, or `.None` when it can. Refuses invalid names,
+/// single labels (a whole top-level domain) and suffixes shared by unrelated sites (`co.uk`,
+/// `github.io`).
+pub fn allow_entry_ok(name: str) -> Option<str> {
+    if !valid_name(name) { return .Some("\"$name\" isn't a valid site name.") }
+    let lower = std.text.ascii_lower_str(name)
+    if !lower.contains(".") {
+        return .Some("\"$lower\" would allow a whole top-level domain: add the site's own name, like example.$lower.")
+    }
+    for sfx in SHARED_SUFFIXES {
+        if sfx == lower {
+            return .Some("\"$lower\" is shared by many unrelated sites: add the site's own name, like example.$lower.")
+        }
+    }
+    .None
+}
+
+/// True for profile, schedule and list ids: 1..48 bytes of `a-z 0-9 - _`.
+pub fn valid_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > 48 { return false }
+    for i in 0..n {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// A lower-case id made from a display name ("Sam's iPad" -> "sams-ipad"); "item" when
+/// nothing usable is left.
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if dash && out.len() > 0 { out.push_byte('-') }
+            dash = false
+            if out.len() < 40 { out.push_byte(c) }
+        } else if c != '\'' {
+            dash = true
+        }
+    }
+    if out.len() == 0 { return "item" }
+    out.to_str() ?? "item"
+}
+
+/// An id starting with `prefix` (slugged) that is not in `existing`: `prefix`, then
+/// `prefix-2`, `prefix-3`, ...
+pub fn new_id(prefix: str, existing: Vec<str>) -> str {
+    let base = slug(prefix)
+    if !existing.contains(base) { return base }
+    loop (k: u64 = 2) {
+        let cand = "$base-$k"
+        if !existing.contains(cand) { break cand }
+        continue(k + 1)
+    }
+}
+
+/// "8:30pm", "7am", "12pm" (noon), "12am" (midnight) for minutes after midnight.
+pub fn format_minutes(m: u16) -> str {
+    let mins = m.to_u64() % 1440
+    let h = mins / 60
+    let mm = mins % 60
+    let suffix = if h < 12 { "am" } else { "pm" }
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    if mm == 0 { return "$h12$suffix" }
+    if mm < 10 { return "$h12:0$mm$suffix" }
+    "$h12:$mm$suffix"
+}
+
+/// Plain-English days for a mask: "every day", "weekdays", "weekends", "Sun-Thu" for a run,
+/// otherwise a list ("Mon, Wed, Fri"). "no days" for an empty mask.
+pub fn days_text(mask: u8) -> str {
+    let m = mask & EVERY_DAY
+    if m == EVERY_DAY { return "every day" }
+    if m == 0 { return "no days" }
+    if m == 31 { return "weekdays" }
+    if m == 96 { return "weekends" }
+    if m == SCHOOL_NIGHTS { return "Sun\u{2013}Thu" }
+    let names: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    // A run of 3+ consecutive days (wrapping round the week) reads as "Fri-Mon".
+    let count: u64 = 0
+    for i in 0..7 {
+        if (m >> i.to_u8()) & 1 == 1 { count += 1 }
+    }
+    if count >= 3 {
+        for start in 0..7 {
+            let prev = (start + 6) % 7
+            if (m >> start.to_u8()) & 1 == 1 && (m >> prev.to_u8()) & 1 == 0 {
+                let len: u64 = 0
+                while len < 7 && (m >> ((start + len) % 7).to_u8()) & 1 == 1 { len += 1 }
+                if len == count {
+                    let last = (start + len - 1) % 7
+                    return "${names[start]}\u{2013}${names[last]}"
+                }
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for i in 0..7 {
+        if (m >> i.to_u8()) & 1 == 1 { parts.push(names[i].clone()) }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// The index of the profile with this id.
+pub fn Settings.profile_index(s: Settings, id: str) -> Option<u64> {
+    for i in 0..s.profiles.len() {
+        if s.profiles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the device with this id.
+pub fn Settings.device_index(s: Settings, id: str) -> Option<u64> {
+    for i in 0..s.devices.len() {
+        if s.devices[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the device that has address `ip` (any spelling of the same address
+/// matches: `fd00::1` and `fd00:0::1` are one address).
+pub fn Settings.device_by_ip(s: Settings, ip: str) -> Option<u64> {
+    let .Some(want) = parse_ip(ip) else { return .None }
+    for i in 0..s.devices.len() {
+        for t in s.devices[i].ips {
+            if parse_ip(t) is .Some(have) && have == want { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Makes profile `id` the one new and unknown devices get. False (and nothing changes) when
+/// there is no such profile.
+pub fn Settings.set_new_devices_profile(mut s: Settings, id: str) -> bool {
+    if s.profile_index(id).is_none() { return false }
+    s.default_profile = id.clone()
+    true
+}
+
+/// The profile index new and unknown devices get (the default profile, or 0 when it is
+/// missing).
+pub fn Settings.new_devices_index(s: Settings) -> u64 {
+    s.profile_index(s.default_profile) ?? 0
+}
+
+/// Puts device `i` in profile `id` on a parent's say-so and marks it assigned. False (and
+/// nothing changes) when either doesn't exist.
+pub fn Settings.assign_device(mut s: Settings, i: u64, id: str) -> bool {
+    if i >= s.devices.len() || s.profile_index(id).is_none() { return false }
+    s.devices[i].profile = id.clone()
+    s.devices[i].assigned = true
+    true
+}
+
+/// Indexes of devices no parent has placed yet ("new device: who is this?").
+pub fn Settings.unassigned_devices(s: Settings) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.devices.len() {
+        if !s.devices[i].assigned { out.push(i) }
+    }
+    out
+}
+
+/// The profile index a device uses: its own if it names a known profile, otherwise the
+/// default profile (or 0 when even that is missing).
+pub fn Settings.profile_of_device(s: Settings, d: Device) -> u64 {
+    if s.profile_index(d.profile) is .Some(i) { return i }
+    s.profile_index(s.default_profile) ?? 0
+}
+
+/// Limits that keep validation, compiling and the dashboard quick.
+pub const MAX_PROFILES: u64 = 64
+pub const MAX_DEVICES: u64 = 1000
+pub const MAX_SCHEDULES: u64 = 32
+pub const MAX_NAMES: u64 = 10000
+pub const MAX_LISTS: u64 = 100
+pub const MAX_UPSTREAMS: u64 = 16
+pub const MAX_LISTEN: u64 = 16
+pub const MAX_IPS: u64 = 16
+/// Longest display name, URL and other free text.
+pub const MAX_TEXT: u64 = 100
+pub const MAX_URL: u64 = 2048
+
+/// Checks a settings document for mistakes a hand edit or the API could introduce (unknown
+/// profile ids on devices, bad addresses, overlapping DHCP range, too many entries...).
+/// Returns readable problems; empty means valid. O(n log n) in the size of the document.
+pub fn validate(s: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    check_profiles(s, mut out)
+    check_devices(s, mut out)
+    check_network(s, mut out)
+    check_lists(s, mut out)
+    check_names("the allow list", s.allow, true, mut out)
+    check_names("the rebinding exemptions", s.rebind_allow, true, mut out)
+    check_names("the block list", s.block, false, mut out)
+    if !valid_name(s.local_name) {
+        out.push("Gauze's own name \"${short(s.local_name)}\" is not a valid name (try gauze.home).")
+    }
+    if s.log_mode == LogMode.Full && s.log_days == 0 {
+        out.push("The query log keeps 0 days: choose at least 1 day, or a different log mode.")
+    }
+    if s.log_days > 366 {
+        out.push("The query log can keep at most 366 days.")
+    }
+    if !valid_block_style(s.block_style) {
+        out.push("Unknown block style \"${short(s.block_style)}\" (use nxdomain, null, nodata or refused).")
+    }
+    if s.blocked_ttl > 86400 {
+        out.push("Blocked answers can be remembered for at most a day (86400 seconds).")
+    }
+    if s.cache_entries > 10000000 {
+        out.push("The cache can hold at most 10 million answers.")
+    }
+    if s.utc_offset_min < -720 || s.utc_offset_min > 840 {
+        out.push("The time zone offset (${s.utc_offset_min} minutes) is outside -12:00 .. +14:00.")
+    }
+    if s.timezone.len() > MAX_TEXT { out.push("The time zone name is too long.") }
+    if s.password_hash.len() > 1024 { out.push("The password hash is too long.") }
+    out
+}
+
+/// At most 60 bytes of `t` for a message (cut at a character boundary).
+priv fn short(t: str) -> str {
+    if t.len() <= 60 { return t.clone() }
+    let cut = t.floor_char_boundary(57)
+    let head: view str = t[0..cut]
+    "${head}..."
+}
+
+/// True for a block style the core understands (see `BLOCK_STYLES`).
+pub fn valid_block_style(style: str) -> bool {
+    for b in BLOCK_STYLES {
+        if b == style { return true }
+    }
+    false
+}
+
+/// Things worth telling a parent that don't stop the settings being used: a file from a
+/// newer Gauze, or one address listed on two devices (the first device in the list gets it;
+/// this happens briefly when the router hands an address to a new device).
+pub fn warnings(s: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.version > VERSION {
+        out.push("This settings file was written by a newer Gauze (version ${s.version}); some settings may be ignored.")
+    }
+    let seen: Vec<AddrSeen> = []
+    for d in s.devices {
+        for t in d.ips {
+            if parse_ip(t) is .Some(a) { seen.push(AddrSeen { key: a, text: t.clone() }) }
+        }
+    }
+    seen.sort_by { a, b => bytes_order(a.key, b.key) }
+    for i in 1..seen.len() {
+        if seen[i].key == seen[i - 1].key && (i < 2 || seen[i - 2].key != seen[i].key) {
+            out.push("The address ${short(seen[i].text)} belongs to more than one device.")
+        }
+    }
+    out
+}
+
+priv struct AddrSeen {
+    key: Vec<u8>
+    text: str
+}
+
+priv fn bytes_order(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Each value that appears more than once in `ids`, once, in sorted order.
+pub fn duplicates(ids: Vec<str>) -> Vec<str> {
+    let v = ids.clone()
+    v.sort()
+    let out: Vec<str> = []
+    for i in 1..v.len() {
+        if v[i] == v[i - 1] && (i < 2 || v[i - 2] != v[i]) { out.push(v[i].clone()) }
+    }
+    out
+}
+
+/// The sorted profile ids, for binary search.
+priv fn sorted_profile_ids(s: Settings) -> Vec<str> {
+    let ids: Vec<str> = []
+    for p in s.profiles { ids.push(p.id.clone()) }
+    ids.sort()
+    ids
+}
+
+priv fn has_id(sorted: Vec<str>, id: str) -> bool {
+    let r = try sorted.binary_search(id)
+    r.is_ok()
+}
+
+priv fn check_profiles(s: Settings, mut out: Vec<str>) {
+    if s.profiles.is_empty() {
+        out.push("There are no profiles: add at least one.")
+        return
+    }
+    if s.profiles.len() > MAX_PROFILES {
+        out.push("There are ${s.profiles.len()} profiles; Gauze allows at most $MAX_PROFILES.")
+    }
+    let ids: Vec<str> = []
+    for p in s.profiles {
+        let label = if p.name.is_empty() { short(p.id) } else { short(p.name) }
+        if !valid_id(p.id) {
+            out.push("Profile id \"${short(p.id)}\" should be 1-48 lower-case letters, digits, - or _.")
+        }
+        ids.push(p.id.clone())
+        if p.name.trim().is_empty() {
+            out.push("Profile \"${short(p.id)}\" needs a name.")
+        }
+        if p.name.len() > MAX_TEXT {
+            out.push("$label: the name is too long (at most $MAX_TEXT letters).")
+        }
+        if p.schedules.len() > MAX_SCHEDULES {
+            out.push("$label has ${p.schedules.len()} schedules; at most $MAX_SCHEDULES are allowed.")
+        }
+        let sched_ids: Vec<str> = []
+        for sc in p.schedules {
+            let what = if sc.name.is_empty() { short(sc.id) } else { short(sc.name) }
+            if !valid_id(sc.id) {
+                out.push("$label: schedule id \"${short(sc.id)}\" should be 1-48 lower-case letters, digits, - or _.")
+            }
+            sched_ids.push(sc.id.clone())
+            if sc.name.len() > MAX_TEXT {
+                out.push("$label: a schedule name is too long.")
+            }
+            if sc.start_min > 1439 || sc.end_min > 1439 {
+                out.push("$label: the $what schedule has a time outside the day (minutes must be 0-1439).")
+            }
+            if (sc.days & EVERY_DAY) == 0 {
+                out.push("$label: the $what schedule has no days chosen.")
+            }
+            if sc.days > EVERY_DAY {
+                out.push("$label: the $what schedule has an unknown day bit.")
+            }
+            if sc.action == ScheduleAction.BlockTags && sc.tags == 0 {
+                out.push("$label: the $what schedule blocks nothing: choose what it should block.")
+            }
+        }
+        for dup in duplicates(sched_ids) {
+            out.push("$label: two schedules share the id \"${short(dup)}\".")
+        }
+        check_names("the allow list for $label", p.allow, true, mut out)
+        check_names("the block list for $label", p.block, false, mut out)
+    }
+    for dup in duplicates(ids) {
+        out.push("Two profiles share the id \"${short(dup)}\".")
+    }
+    if !has_id(sorted_profile_ids(s), s.default_profile) {
+        out.push("The default profile \"${short(s.default_profile)}\" doesn't exist: new devices need one.")
+    }
+}
+
+priv fn check_devices(s: Settings, mut out: Vec<str>) {
+    if s.devices.len() > MAX_DEVICES {
+        out.push("There are ${s.devices.len()} devices; Gauze remembers at most $MAX_DEVICES.")
+    }
+    let profiles = sorted_profile_ids(s)
+    let ids: Vec<str> = []
+    for d in s.devices {
+        let label = if d.name.is_empty() { short(d.id) } else { short(d.name) }
+        if d.id.is_empty() || d.id.len() > MAX_TEXT {
+            out.push("A device has an empty or overlong id.")
+        } else {
+            ids.push(d.id.clone())
+        }
+        if d.name.len() > MAX_TEXT || d.mac.len() > 64 || d.icon.len() > 64 {
+            out.push("$label: the name, hardware address or icon is too long.")
+        }
+        if !d.profile.is_empty() && !has_id(profiles, d.profile) {
+            out.push("$label uses a profile that doesn't exist (\"${short(d.profile)}\").")
+        }
+        if d.ips.len() > MAX_IPS {
+            out.push("$label has ${d.ips.len()} addresses; at most $MAX_IPS are kept.")
+        }
+        for t in d.ips {
+            if parse_ip(t).is_none() {
+                out.push("$label has an address that isn't an IP address (\"${short(t)}\").")
+            }
+        }
+    }
+    for dup in duplicates(ids) {
+        out.push("Two devices share the id \"${short(dup)}\".")
+    }
+}
+
+priv fn check_network(s: Settings, mut out: Vec<str>) {
+    if s.dns_listen.len() > MAX_LISTEN {
+        out.push("Gauze can listen on at most $MAX_LISTEN DNS addresses.")
+    }
+    if s.upstreams.len() > MAX_UPSTREAMS {
+        out.push("Gauze can use at most $MAX_UPSTREAMS upstream resolvers.")
+    }
+    if s.dns_listen.is_empty() {
+        out.push("Gauze isn't listening for DNS anywhere: add an address such as 0.0.0.0:53.")
+    }
+    for a in s.dns_listen {
+        if parse_socket(a).is_none() {
+            out.push("DNS listen address \"${short(a)}\" should look like 0.0.0.0:53 or [::]:53.")
+        }
+    }
+    if parse_socket(s.web_listen).is_none() {
+        out.push("Dashboard address \"${short(s.web_listen)}\" should look like 0.0.0.0:80.")
+    }
+    if s.upstreams.is_empty() {
+        out.push("There are no upstream resolvers: Gauze can't look anything up.")
+    }
+    for u in s.upstreams {
+        let label = if u.name.is_empty() { short(u.addr) } else { short(u.name) }
+        if parse_socket(u.addr).is_none() {
+            out.push("Upstream $label: address \"${short(u.addr)}\" should look like 1.1.1.1:853.")
+        }
+        if u.path.len() > 256 {
+            out.push("Upstream $label: the DoH path is too long.")
+        }
+        if u.kind != UpstreamKind.Plain && !valid_name(u.host) {
+            out.push("Upstream $label: encrypted DNS needs the server's name (like cloudflare-dns.com).")
+        }
+        if u.kind == UpstreamKind.Https && !u.path.starts_with("/") {
+            out.push("Upstream $label: the DoH path should start with / (like /dns-query).")
+        }
+    }
+    check_dhcp(s.dhcp, mut out)
+}
+
+priv fn v4_bits(text: str) -> Option<u64> {
+    let .Some(ip) = parse_ip(text) else { return .None }
+    if ip.len() != 4 { return .None }
+    .Some((ip[0].to_u64() << 24) | (ip[1].to_u64() << 16) | (ip[2].to_u64() << 8) | ip[3].to_u64())
+}
+
+/// True for a lower-case `aa:bb:cc:dd:ee:ff` MAC address.
+pub fn valid_mac(m: str) -> bool {
+    if m.len() != 17 { return false }
+    for i in 0..17 {
+        let c = m.byte(i)
+        if i % 3 == 2 {
+            if c != ':' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_dhcp_statics(d: Dhcp, mut out: Vec<str>) {
+    if d.statics.len() > MAX_DHCP_STATICS {
+        out.push("DHCP: there are ${d.statics.len()} reservations; Gauze allows at most $MAX_DHCP_STATICS.")
+        return
+    }
+    let macs: Vec<str> = []
+    let ips: Vec<u64> = []
+    for r in d.statics {
+        if !valid_mac(r.mac) {
+            out.push("DHCP: the reservation's device address \"${short(r.mac)}\" should look like aa:bb:cc:dd:ee:ff.")
+            return
+        }
+        let .Some(ip) = v4_bits(r.ip) else {
+            out.push("DHCP: the reservation for ${r.mac} has an address (\"${short(r.ip)}\") that isn't an IPv4 address.")
+            return
+        }
+        if r.name.len() > 64 {
+            out.push("DHCP: the reservation name for ${r.mac} is too long.")
+            return
+        }
+        if macs.contains(r.mac) {
+            out.push("DHCP: ${r.mac} has more than one reservation.")
+            return
+        }
+        if ips.contains(ip) {
+            out.push("DHCP: ${r.ip} is reserved more than once.")
+            return
+        }
+        macs.push(r.mac.clone())
+        ips.push(ip)
+        if d.enabled {
+            let mask = v4_bits(d.netmask) ?? 0
+            let start = v4_bits(d.range_start) ?? 0
+            if mask != 0 && start != 0 {
+                if (ip & mask) != (start & mask) || (ip & ~mask & 0xffff_ffff) == 0 || (ip | (~mask & 0xffff_ffff)) == ip {
+                    out.push("DHCP: the reserved address ${r.ip} isn't a usable address on the network Gauze hands out.")
+                    return
+                }
+            }
+            if v4_bits(d.router) is .Some(rt) && rt == ip {
+                out.push("DHCP: ${r.ip} is the router's address and can't be reserved for a device.")
+                return
+            }
+        }
+    }
+}
+
+priv fn check_dhcp(d: Dhcp, mut out: Vec<str>) {
+    check_dhcp_statics(d, mut out)
+    if !d.enabled { return }
+    let .Some(start) = v4_bits(d.range_start) else {
+        out.push("DHCP: the first address of the range (\"${d.range_start}\") isn't an IPv4 address.")
+        return
+    }
+    let .Some(end) = v4_bits(d.range_end) else {
+        out.push("DHCP: the last address of the range (\"${d.range_end}\") isn't an IPv4 address.")
+        return
+    }
+    let .Some(mask) = v4_bits(d.netmask) else {
+        out.push("DHCP: the netmask (\"${d.netmask}\") isn't an IPv4 address.")
+        return
+    }
+    // A netmask is ones then zeros: its inverse plus one is a power of two.
+    let host = (~mask) & 0xffff_ffff
+    if (host & (host + 1)) != 0 || host < 3 {
+        out.push("DHCP: the netmask ${d.netmask} isn't a usable netmask.")
+        return
+    }
+    if start > end {
+        out.push("DHCP: the range starts after it ends.")
+        return
+    }
+    if (start & mask) != (end & mask) {
+        out.push("DHCP: the range ${d.range_start} - ${d.range_end} doesn't fit inside one network (netmask ${d.netmask}).")
+        return
+    }
+    if (start & host) == 0 || (end & host) == host {
+        out.push("DHCP: the range includes the network or broadcast address.")
+    }
+    match v4_bits(d.router) {
+        .Some(r) => {
+            if (r & mask) != (start & mask) {
+                out.push("DHCP: the router ${d.router} isn't on the same network as the range.")
+            } else if r >= start && r <= end {
+                out.push("DHCP: the router's address ${d.router} is inside the range it hands out.")
+            }
+        }
+        .None => out.push("DHCP: the router's address (\"${d.router}\") isn't an IPv4 address.")
+    }
+    if d.lease_secs < 120 {
+        out.push("DHCP: leases shorter than 2 minutes would flood the network.")
+    }
+}
+
+priv fn check_lists(s: Settings, mut out: Vec<str>) {
+    if s.lists.len() > MAX_LISTS {
+        out.push("There are ${s.lists.len()} lists; Gauze allows at most $MAX_LISTS.")
+    }
+    let ids: Vec<str> = []
+    for l in s.lists {
+        if !valid_id(l.id) {
+            out.push("List id \"${short(l.id)}\" should be 1-48 lower-case letters, digits, - or _.")
+        }
+        ids.push(l.id.clone())
+        if !l.url.starts_with("https://") && !l.url.starts_with("http://") {
+            out.push("List \"${short(l.id)}\": the address should start with https://.")
+        }
+        if l.url.len() > MAX_URL || l.name.len() > MAX_TEXT * 2 || l.last_error.len() > 1000 {
+            out.push("List \"${short(l.id)}\": its address, name or last error is too long.")
+        }
+    }
+    for dup in duplicates(ids) {
+        out.push("Two lists share the id \"${short(dup)}\".")
+    }
+}
+
+/// Checks an allow (`allow` true) or block list: count, then each name. Allow lists also
+/// refuse whole top-level domains and shared suffixes (`allow_entry_ok`).
+priv fn check_names(what: str, names: Vec<str>, allow: bool, mut out: Vec<str>) {
+    if names.len() > MAX_NAMES {
+        out.push("In $what: there are ${names.len()} names; at most $MAX_NAMES are allowed.")
+        return
+    }
+    let bad: u64 = 0
+    for n in names {
+        let problem: Option<str> = if allow {
+            allow_entry_ok(n)
+        } else if valid_name(n) {
+            .None
+        } else {
+            .Some("\"${short(n)}\" isn't a valid site name.")
+        }
+        if problem is .Some(p) {
+            bad += 1
+            // Say what's wrong with the first few; count the rest.
+            if bad <= 5 { out.push("In $what: $p") }
+        }
+    }
+    if bad > 5 { out.push("In $what: ${bad - 5} more names have problems.") }
+}
+
+// ---- JSON for the enums ----
+//
+// Written by hand (not derived) so a settings file from a newer Gauze with a variant this
+// version doesn't know still loads: the unknown value falls back to the safest known one
+// (and names match case-insensitively, for hand edits).
+
+/// The index of the JSON string at `at` in `names` (ASCII case-insensitive), or
+/// `names.len()` for an unknown name.
+priv fn json_enum_index(bytes: [u8], mut at: u64, names: [str], what: str) -> u64 fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start >= bytes.len() || bytes[start] != '"' {
+        fail std.json.Bad { at: start, field: .None, expected: what.clone(), found: .Other }
+    }
+    let t = std.json.get_str(bytes, mut at)?
+    let lower = std.text.ascii_lower_str(t)
+    for i in 0..names.len() {
+        if std.text.ascii_lower_str(names[i]) == lower { return i }
+    }
+    names.len()
+}
+
+impl std.Json for LogMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Off => std.json.put_str(mut out, mut at, "Off"),
+            .Memory => std.json.put_str(mut out, mut at, "Memory"),
+            .Anonymous => std.json.put_str(mut out, mut at, "Anonymous"),
+            .Full => std.json.put_str(mut out, mut at, "Full"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> LogMode fails { std.json.Bad } {
+        LogMode.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> LogMode fails { std.json.Bad } {
+        let names: [str; 4] = ["Off", "Memory", "Anonymous", "Full"]
+        match json_enum_index(bytes, mut at, names, "LogMode")? {
+            0 => .Off,
+            1 => .Memory,
+            2 => .Anonymous,
+            3 => .Full,
+            _ => .Memory,
+        }
+    }
+    fn absent() -> LogMode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "LogMode", found: .End }
+    }
+}
+
+impl std.Json for UpstreamKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Plain => std.json.put_str(mut out, mut at, "Plain"),
+            .Tls => std.json.put_str(mut out, mut at, "Tls"),
+            .Https => std.json.put_str(mut out, mut at, "Https"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> UpstreamKind fails { std.json.Bad } {
+        UpstreamKind.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> UpstreamKind fails { std.json.Bad } {
+        let names: [str; 3] = ["Plain", "Tls", "Https"]
+        match json_enum_index(bytes, mut at, names, "UpstreamKind")? {
+            0 => .Plain,
+            1 => .Tls,
+            2 => .Https,
+            _ => .Tls,
+        }
+    }
+    fn absent() -> UpstreamKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "UpstreamKind", found: .End }
+    }
+}
+
+impl std.Json for ProfileKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Kids => std.json.put_str(mut out, mut at, "Kids"),
+            .Teen => std.json.put_str(mut out, mut at, "Teen"),
+            .Adults => std.json.put_str(mut out, mut at, "Adults"),
+            .Devices => std.json.put_str(mut out, mut at, "Devices"),
+            .Custom => std.json.put_str(mut out, mut at, "Custom"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ProfileKind fails { std.json.Bad } {
+        ProfileKind.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ProfileKind fails { std.json.Bad } {
+        let names: [str; 5] = ["Kids", "Teen", "Adults", "Devices", "Custom"]
+        match json_enum_index(bytes, mut at, names, "ProfileKind")? {
+            0 => .Kids,
+            1 => .Teen,
+            2 => .Adults,
+            3 => .Devices,
+            4 => .Custom,
+            _ => .Custom,
+        }
+    }
+    fn absent() -> ProfileKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ProfileKind", found: .End }
+    }
+}
+
+impl std.Json for YouTubeMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Off => std.json.put_str(mut out, mut at, "Off"),
+            .Moderate => std.json.put_str(mut out, mut at, "Moderate"),
+            .Strict => std.json.put_str(mut out, mut at, "Strict"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> YouTubeMode fails { std.json.Bad } {
+        YouTubeMode.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> YouTubeMode fails { std.json.Bad } {
+        let names: [str; 3] = ["Off", "Moderate", "Strict"]
+        match json_enum_index(bytes, mut at, names, "YouTubeMode")? {
+            0 => .Off,
+            1 => .Moderate,
+            2 => .Strict,
+            _ => .Strict,
+        }
+    }
+    fn absent() -> YouTubeMode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "YouTubeMode", found: .End }
+    }
+}
+
+impl std.Json for ScheduleAction {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .InternetOff => std.json.put_str(mut out, mut at, "InternetOff"),
+            .BlockTags => std.json.put_str(mut out, mut at, "BlockTags"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ScheduleAction fails { std.json.Bad } {
+        ScheduleAction.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ScheduleAction fails { std.json.Bad } {
+        let names: [str; 2] = ["InternetOff", "BlockTags"]
+        match json_enum_index(bytes, mut at, names, "ScheduleAction")? {
+            0 => .InternetOff,
+            1 => .BlockTags,
+            _ => .InternetOff,
+        }
+    }
+    fn absent() -> ScheduleAction fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ScheduleAction", found: .End }
+    }
+}

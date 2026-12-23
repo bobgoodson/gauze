@@ -1,0 +1,104 @@
+namespace gauze
+
+test "the launchd plist keeps Gauze alive and logs to /Library/Logs" {
+    let p = launchd_plist("/usr/local/bin/gauze", "/Library/Application Support/Gauze")
+    assert p.starts_with("<?xml")
+    assert p.contains("<string>dev.gauze</string>")
+    assert p.contains("<key>KeepAlive</key>\n    <true/>")
+    assert p.contains("<key>RunAtLoad</key>\n    <true/>")
+    assert p.contains("<key>ThrottleInterval</key>\n    <integer>1</integer>")
+    assert p.contains("<string>/usr/local/bin/gauze</string>")
+    assert p.contains("<string>/Library/Application Support/Gauze</string>")
+    assert p.contains("/Library/Logs/Gauze.log")
+}
+
+test "the plist escapes odd paths" {
+    let p = launchd_plist("/opt/a&b/<gauze>", "/d")
+    assert p.contains("/opt/a&amp;b/&lt;gauze&gt;")
+    assert !p.contains("a&b")
+}
+
+test "the systemd unit restarts fast and runs with least privilege" {
+    let u = systemd_unit("/usr/local/bin/gauze")
+    assert u.contains("ExecStart=/usr/local/bin/gauze run --data /var/lib/gauze")
+    assert u.contains("Restart=always")
+    assert u.contains("RestartSec=1")
+    assert u.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE")
+    assert u.contains("DynamicUser=yes")
+    assert u.contains("StateDirectory=gauze")
+    assert u.contains("ProtectSystem=strict")
+    assert u.contains("WantedBy=multi-user.target")
+}
+
+test "install steps write the file before starting it" {
+    let mac = install_steps(true, "/usr/local/bin/gauze", "")
+    assert mac.len() == 8
+    assert describe_step(mac[1]) == "write /Library/LaunchDaemons/dev.gauze.plist"
+    // The log (it holds the setup code) exists as root-only before the service first writes.
+    assert describe_step(mac[4]) == "run   touch /Library/Logs/Gauze.log"
+    assert describe_step(mac[5]) == "run   chown root:wheel /Library/Logs/Gauze.log"
+    assert describe_step(mac[6]) == "run   chmod 600 /Library/Logs/Gauze.log"
+    assert describe_step(mac[7]) == "run   launchctl bootstrap system /Library/LaunchDaemons/dev.gauze.plist"
+    let linux = install_steps(false, "/usr/local/bin/gauze", "")
+    assert describe_step(linux[0]) == "write /etc/systemd/system/gauze.service"
+    assert describe_step(linux[2]) == "run   systemctl enable --now gauze.service"
+    let un = uninstall_steps(true)
+    assert describe_step(un[1]) == "remove /Library/LaunchDaemons/dev.gauze.plist"
+    assert uninstall_steps(false).len() == 3
+}
+
+test "the packaged service files match what install writes" {
+    provide { std.sys.SystemFs } {
+        let plist = std.sys.Fs.read_text("packaging/dev.gauze.plist")?
+        assert plist == launchd_plist(DEFAULT_BIN, MAC_DATA_DIR)
+        let unit = std.sys.Fs.read_text("packaging/gauze.service")?
+        assert unit == systemd_unit(DEFAULT_BIN)
+    }
+}
+
+test "the systemd unit keeps state and logs private" {
+    let u = systemd_unit(DEFAULT_BIN)
+    assert u.contains("StateDirectoryMode=0700")
+    assert u.contains("LogsDirectory=gauze")
+    assert u.contains("LogsDirectoryMode=0700")
+    assert u.contains("UMask=0077")
+}
+
+test "plist_logs finds the service's log files" {
+    let logs = plist_logs(launchd_plist(DEFAULT_BIN, MAC_DATA_DIR))
+    assert logs == ["/Library/Logs/Gauze.log"]
+    assert plist_logs("").is_empty()
+    assert plist_logs("<key>StandardOutPath</key><string>relative.log</string>").is_empty()
+    let two = plist_logs("<key>StandardOutPath</key><string>/a.log</string><key>StandardErrorPath</key>\n  <string> /b.log </string>")
+    assert two == ["/a.log", "/b.log"]
+}
+
+test "tighten_tree makes a loose data folder private, leaves links alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("gauze-perms")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let dir = std.path.join(root, "data")
+        std.sys.Fs.create_dir_mode(dir, 493)?
+        std.sys.Fs.create_dir_mode(std.path.join(dir, "days"), 493)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "gauze.json"), "{}")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "setup-code.txt"), "123456")?
+        std.sys.Fs.write_atomic(std.path.join(std.path.join(dir, "days"), "2026-12-23.json"), "{}")?
+        let outside = std.path.join(root, "outside.txt")
+        std.sys.Fs.write_atomic(outside, "not ours")?
+        let linked = try { std.sys.Fs.symlink(outside, std.path.join(dir, "link"))?; true } catch { std.sys.IoError { .. } => false }
+        assert (std.sys.Fs.stat(std.path.join(dir, "gauze.json"))?.mode.to_u64() & 511) == 420
+        let n = tighten_tree(dir)
+        assert n == 5
+        assert (std.sys.Fs.stat(dir)?.mode.to_u64() & 511) == 448
+        assert (std.sys.Fs.stat(std.path.join(dir, "days"))?.mode.to_u64() & 511) == 448
+        assert (std.sys.Fs.stat(std.path.join(dir, "gauze.json"))?.mode.to_u64() & 511) == 384
+        assert (std.sys.Fs.stat(std.path.join(dir, "setup-code.txt"))?.mode.to_u64() & 511) == 384
+        assert (std.sys.Fs.stat(std.path.join(std.path.join(dir, "days"), "2026-12-23.json"))?.mode.to_u64() & 511) == 384
+        if linked { assert (std.sys.Fs.stat(outside)?.mode.to_u64() & 511) == 420 }
+        // Already private: nothing to do.
+        assert tighten_tree(dir) == 0
+        // Missing folder: nothing happens.
+        assert tighten_tree(std.path.join(root, "nope")) == 0
+    }
+}

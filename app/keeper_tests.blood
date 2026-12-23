@@ -1,0 +1,216 @@
+namespace gauze
+
+test "local_date follows the house's offset across midnight" {
+    // 2026-12-23 23:30 UTC
+    let t: u64 = 1798068600
+    assert local_date(t, 0) == "2026-12-23"
+    assert local_date(t, 60) == "2026-12-24"
+    assert local_date(t, -480) == "2026-12-23"
+    assert local_date(0, -60) == "1969-12-31"
+    assert local_date(std.u64.MAX, 0) == "9999-12-31"
+    assert local_midnight(t, 0) == 1797984000
+    assert local_midnight(t, 60) == 1798066800
+    assert local_midnight(30, -60) == 0
+}
+
+test "overrides apply to the session but never reach the disk" {
+    let disk = gauze.config.defaults()
+    let o = Overrides { dns: ["127.0.0.1:5353"], web: "127.0.0.1:8053", dhcp: true, no_filter: true }
+    let running = disk.clone()
+    apply_overrides(mut running, o)
+    assert running.dns_listen == ["127.0.0.1:5353"]
+    assert running.web_listen == "127.0.0.1:8053"
+    assert running.dhcp.enabled
+    assert !running.protection
+    running.password_hash = "set in the dashboard"
+    let saved = for_disk(running, disk, o)
+    assert saved.dns_listen == disk.dns_listen
+    assert saved.web_listen == disk.web_listen
+    assert saved.dhcp.enabled == disk.dhcp.enabled
+    assert saved.protection == disk.protection
+    assert saved.password_hash == "set in the dashboard"
+    // A parent who changes an overridden field in the dashboard keeps the change.
+    running.web_listen = "0.0.0.0:8080"
+    assert for_disk(running, disk, o).web_listen == "0.0.0.0:8080"
+    // No overrides: saved as running.
+    assert for_disk(running, disk, Overrides {}) == running
+}
+
+test "or_slots and active_slots" {
+    let a = or_slots("1000", "0100")
+    assert a.len() == 144
+    assert a.starts_with("1100")
+    assert or_slots("", "junk").contains("1") == false
+    let c = gauze.core.ClientStats.new(6000)
+    // slot_at = 10; mark slots 9 and 10.
+    c.slots[9] = 2
+    c.slots[10] = 1
+    let s = active_slots(c, 9)
+    assert s.len() == 144
+    assert s.starts_with("11")
+    assert !s[2..].contains("1")
+    // A day that started after the last write shows nothing.
+    assert !active_slots(c, 11).contains("1")
+}
+
+test "day_now is carry plus the change since the baseline" {
+    let s = gauze.config.defaults()
+    s.devices = [gauze.config.Device { id: "a4:5e:60:00:00:01", name: "iPad", mac: "a4:5e:60:00:00:01", ips: ["192.168.1.20"], profile: "kids" }]
+    let l = gauze.core.Live.new(move s, 6000)
+    l.stats.total = 100
+    l.stats.blocked = 10
+    l.stats.by_tag[0] = 7
+    l.stats.top_blocked.insert("ads.example", 5)
+    let c = gauze.core.ClientStats.new(6000)
+    c.queries = 40
+    c.blocked = 4
+    l.clients.insert("192.168.1.20", c)
+    let base = baseline_of(l)
+    l.stats.total = 130
+    l.stats.blocked = 15
+    l.stats.by_tag[0] = 9
+    l.stats.bypass = 2
+    l.stats.top_blocked.insert("ads.example", 8)
+    l.stats.top_blocked.insert("new.example", 1)
+    let c2 = gauze.core.ClientStats.new(6000)
+    c2.queries = 50
+    c2.blocked = 6
+    c2.slots[10] = 1
+    l.clients.insert("192.168.1.20", c2)
+    let c3 = gauze.core.ClientStats.new(6000)
+    c3.queries = 3
+    l.clients.insert("192.168.1.99", c3)
+    let carry = empty_day("2026-12-23")
+    carry.total = 1000
+    carry.by_tag = [1, 1]
+    carry.devices = [gauze.store.DeviceDay { id: "a4:5e:60:00:00:01", queries: 5, blocked: 1, active: "1", bypass: 0 }]
+    let d = day_now(l, base, carry, 0)
+    assert d.date == "2026-12-23"
+    assert d.total == 1030
+    assert d.blocked == 5
+    assert d.bypass_attempts == 2
+    assert d.by_tag[0] == 3
+    assert d.by_tag[1] == 1
+    assert d.devices.len() == 2
+    assert d.devices[0].id == "a4:5e:60:00:00:01"
+    assert d.devices[0].queries == 15
+    assert d.devices[0].blocked == 3
+    assert d.devices[0].active.starts_with("1")
+    assert d.devices[1].id == "ip:192.168.1.99"
+    assert d.top_blocked == ["ads.example", "new.example"]
+}
+
+test "day_now keeps no names when logging is off" {
+    let s = gauze.config.defaults()
+    s.log_mode = gauze.config.LogMode.Off
+    let l = gauze.core.Live.new(move s, 0)
+    let base = baseline_of(l)
+    l.stats.top_blocked.insert("ads.example", 8)
+    assert day_now(l, base, empty_day("2026-12-23"), 0).top_blocked.is_empty()
+}
+
+test "lists are due when never fetched, a day old, or forced" {
+    let s = gauze.config.defaults()
+    s.lists = [
+        gauze.config.ListSub { id: "a", name: "A", url: "https://x/a", tags: 1, updated: 0 },
+        gauze.config.ListSub { id: "b", name: "B", url: "https://x/b", tags: 1, updated: 1000 },
+        gauze.config.ListSub { id: "c", name: "C", url: "https://x/c", tags: 1, updated: 1000, enabled: false },
+        gauze.config.ListSub { id: "d", name: "D", url: "", tags: 1 },
+    ]
+    assert due_lists(s, 2000, false) == ["a"]
+    assert due_lists(s, 1000 + LIST_REFRESH_SECS, false) == ["a", "b"]
+    assert due_lists(s, 2000, true) == ["a", "b"]
+}
+
+test "record_fetches updates subscriptions and bumps the revision" {
+    let s = gauze.config.defaults()
+    s.lists = [gauze.config.ListSub { id: "a", name: "A", url: "https://x/a", tags: 1, updated: 5, entries: 3 }]
+    let l = gauze.core.Live.new(move s, 0)
+    let rev = l.settings_rev
+    record_fetches(mut l, [Fetched { id: "a", ok: true, entries: 42, error: "" }], 99)
+    assert l.settings.lists[0].updated == 99
+    assert l.settings.lists[0].entries == 42
+    record_fetches(mut l, [Fetched { id: "a", ok: false, entries: 0, error: "timed out" }], 200)
+    assert l.settings.lists[0].updated == 99
+    assert l.settings.lists[0].entries == 42
+    assert l.settings.lists[0].last_error == "timed out"
+    assert l.settings_rev == rev + 2
+}
+
+test "an error page is not a block list" {
+    assert count_rules(std.bytes.of_str("<html><body>Sign in to the Wi-Fi</body></html>").view_of(), gauze.filter.Format.Auto) == 0
+    assert count_rules(std.bytes.of_str("||ads.example^\n||track.example^\n").view_of(), gauze.filter.Format.Adblock) == 2
+}
+
+test "the index holds cached lists, services, bypass names and the family's block list" {
+    let s = gauze.config.defaults()
+    s.block = ["Homework-Distraction.example", "not a name"]
+    let lists: Vec<ListText> = [
+        ListText { id: "custom-ads", tags: gauze.filter.TAG_ADS, text: std.bytes.of_str("0.0.0.0 ads.example\n0.0.0.0 track.example\n") },
+        ListText { id: "custom-adult", tags: gauze.filter.TAG_ADULT, text: std.bytes.of_str("||adult.example^\n") },
+        ListText { id: "empty", tags: gauze.filter.TAG_ADS, text: [] },
+    ]
+    let a = assemble(s, lists)
+    assert a.per_list.len() == 3
+    assert a.per_list[0].1 == 2
+    assert a.per_list[2].1 == 0
+    assert a.builtin > 0
+    let ix = a.index
+    assert ix.lookup(std.bytes.of_str("ads.example").view_of()).block == gauze.filter.TAG_ADS
+    assert ix.lookup(std.bytes.of_str("www.adult.example").view_of()).block == gauze.filter.TAG_ADULT
+    assert ix.lookup(std.bytes.of_str("dns.google").view_of()).block & gauze.filter.TAG_BYPASS != 0
+    assert ix.lookup(std.bytes.of_str("cdn.homework-distraction.example").view_of()).block == gauze.filter.TAG_USER_BLOCK
+    assert ix.lookup(std.bytes.of_str("example.org").view_of()).block == 0
+    let svc = gauze.filter.services()
+    assert !svc.is_empty()
+    let first = svc[0].domains[0].clone()
+    assert ix.lookup(std.bytes.of_str(first).view_of()).block & gauze.filter.service_bit(0) != 0
+}
+
+test "index_key changes with enabled lists, their updates and the block list" {
+    let s = gauze.config.defaults()
+    let k0 = index_key(s)
+    s.block.push("x.example")
+    let k1 = index_key(s)
+    assert k1 != k0
+    if s.lists.len() > 0 {
+        s.lists[0].updated += 1
+        assert index_key(s) != k1
+    }
+}
+
+test "check_lines explains each profile" {
+    let s = gauze.config.defaults()
+    let lists: Vec<ListText> = [ListText { id: "x", tags: gauze.filter.TAG_ADULT, text: std.bytes.of_str("||adult.example^\n") }]
+    let lines = check_lines(s, lists, "adult.example", 1766448000, [])
+    assert lines[0] == "adult.example"
+    assert lines.len() == s.profiles.len() + 1
+    let kids = lines[1].clone()
+    assert kids.contains("Kids")
+    assert !kids.contains(": allowed")
+    let none = check_lines(s, [ListText { id: "y", tags: 1, text: [] }], "example.org", 1766448000, [])
+    assert none[1].contains("allowed")
+    assert none[none.len() - 1].contains("not downloaded yet")
+}
+
+test "privileged ports need root" {
+    let s = gauze.config.defaults()
+    assert lowest_port(["0.0.0.0:53", "[::]:5353"]) == 53
+    assert lowest_port(["bad"]) == 65536
+    assert privileged_problem(s, true) == ""
+    assert privileged_problem(s, false).contains("sudo gauze install")
+    s.dns_listen = ["127.0.0.1:5353"]
+    s.web_listen = "127.0.0.1:8053"
+    assert privileged_problem(s, false) == ""
+}
+
+test "saved days convert to the dashboard's shape" {
+    let d = empty_day("2026-12-23")
+    d.total = 9
+    d.devices = [gauze.store.DeviceDay { id: "x", queries: 1, blocked: 0, active: "1", bypass: 0 }]
+    let w = web_days([d])
+    assert w.len() == 1
+    assert w[0].date == "2026-12-23"
+    assert w[0].total == 9
+    assert w[0].devices[0].id == "x"
+}

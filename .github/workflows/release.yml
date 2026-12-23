@@ -1,0 +1,88 @@
+# Builds the Gauze release binaries on GitHub's own Linux and macOS runners, as a check on (or a
+# stand-in for) packaging/build-all.sh on a Mac. Manual trigger only: it uploads the binaries and
+# SHA256SUMS as a workflow artifact and creates no release. Attach them to a release by hand.
+name: release-binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: Blood compiler version
+        default: "0.0.19"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: gauze-linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - asset: gauze-linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - asset: gauze-macos-arm64
+            runner: macos-15
+            target: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build tools (clang, lld, musl)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev file
+
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: ${{ inputs.blood_version }}
+        run: |
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood --version
+          blood check
+
+      - name: Build
+        env:
+          # Any x86-64 and Armv8.0 (Raspberry Pi 4) rather than Blood's AVX2 / Armv8.2 defaults.
+          BLOOD_CPU: ${{ matrix.target != '' && 'generic' || '' }}
+        run: |
+          mkdir -p dist
+          if [ -n "${{ matrix.target }}" ]; then
+            blood build --release gauze.main --target "${{ matrix.target }}" -o "dist/${{ matrix.asset }}"
+            strip --strip-all "dist/${{ matrix.asset }}"
+          else
+            blood build --release gauze.main -o "dist/${{ matrix.asset }}"
+            codesign -v "dist/${{ matrix.asset }}"
+          fi
+          file "dist/${{ matrix.asset }}"
+          ls -l "dist/${{ matrix.asset }}"
+
+      - name: Smoke test (native architecture)
+        run: ./dist/${{ matrix.asset }} version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  sums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum gauze-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gauze-release
+          path: dist/

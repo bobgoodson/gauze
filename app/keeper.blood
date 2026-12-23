@@ -1,0 +1,402 @@
+/// The housekeeping loop: everything Gauze does in the background once a second, outside the
+/// DNS path. Holds the `Live` lock only to copy or swap small things; disk and network work
+/// happen with the lock released.
+namespace gauze
+
+/// What the command line changed for this session. These values are never saved: before
+/// settings go to disk, the saved values come back (`for_disk`).
+@derive(std.Eq, std.Show)
+pub struct Overrides {
+    pub dns: Vec<str> = []
+    pub web: str = ""
+    pub dhcp: bool = false
+    pub no_filter: bool = false
+}
+
+/// Applies the session overrides to settings that will run (not be saved).
+pub fn apply_overrides(mut s: gauze.config.Settings, o: Overrides) {
+    if !o.dns.is_empty() { s.dns_listen = o.dns.clone() }
+    if !o.web.is_empty() { s.web_listen = o.web.clone() }
+    if o.dhcp { s.dhcp.enabled = true }
+    if o.no_filter { s.protection = false }
+}
+
+/// The settings to write to disk: the running settings, except that a field the command line
+/// overrode goes back to its saved value (`disk`) unless the parent changed it since.
+pub fn for_disk(running: gauze.config.Settings, disk: gauze.config.Settings, o: Overrides) -> gauze.config.Settings {
+    let s = running.clone()
+    if !o.dns.is_empty() && s.dns_listen == o.dns { s.dns_listen = disk.dns_listen.clone() }
+    if !o.web.is_empty() && s.web_listen == o.web { s.web_listen = disk.web_listen.clone() }
+    if o.dhcp && s.dhcp.enabled { s.dhcp.enabled = disk.dhcp.enabled }
+    if o.no_filter && !s.protection { s.protection = disk.protection }
+    s
+}
+
+/// The local calendar date (`YYYY-MM-DD`) at Unix second `unix` in a house `offset_min` minutes
+/// east of UTC.
+pub fn local_date(unix: u64, offset_min: i64) -> str {
+    let secs = std.num.min(unix, 253402300799).to_i64() + std.num.clamp(offset_min, -1440, 1440) * 60
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+/// Unix second of local midnight starting the day that contains `unix`.
+pub fn local_midnight(unix: u64, offset_min: i64) -> u64 {
+    let off = std.num.clamp(offset_min, -1440, 1440) * 60
+    let secs = std.num.min(unix, 253402300799).to_i64() + off
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let m = days * 86400 - off
+    if m < 0 { 0 } else { m.to_u64() }
+}
+
+/// Counter values at the start of the day (or of this run), so a day's numbers are differences
+/// and the DNS core never has to reset anything.
+pub struct Baseline {
+    pub total: u64
+    pub blocked: u64
+    pub bypass: u64
+    pub by_tag: Vec<u64>
+    /// client address -> (queries, blocked)
+    pub clients: Map<str, (u64, u64)>
+    pub top: Map<str, u64>
+}
+
+/// Today's counters as they stand now.
+pub fn baseline_of(l: gauze.core.Live) -> Baseline {
+    let clients: Map<str, (u64, u64)> = Map.new()
+    l.clients.for_each { ip, c => clients.insert(ip.clone(), (c.queries, c.blocked)) }
+    Baseline {
+        total: l.stats.total
+        blocked: l.stats.blocked
+        bypass: l.stats.bypass
+        by_tag: l.stats.by_tag.clone()
+        clients
+        top: l.stats.top_blocked.clone()
+    }
+}
+
+priv fn minus(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+/// An empty day.
+pub fn empty_day(date: str) -> gauze.store.Day {
+    gauze.store.Day { date: date.clone(), total: 0, blocked: 0, by_tag: [], devices: [], bypass_attempts: 0, top_blocked: [] }
+}
+
+/// The day so far: `carry` (counts from an earlier run today, read back from disk) plus what
+/// happened since `base`. `midnight` is the Unix second the day started (for activity slots).
+pub fn day_now(l: gauze.core.Live, base: Baseline, carry: gauze.store.Day, midnight: u64) -> gauze.store.Day {
+    let d = empty_day(carry.date)
+    d.total = carry.total + minus(l.stats.total, base.total)
+    d.blocked = carry.blocked + minus(l.stats.blocked, base.blocked)
+    d.bypass_attempts = carry.bypass_attempts + minus(l.stats.bypass, base.bypass)
+    let n = std.num.max(l.stats.by_tag.len(), carry.by_tag.len())
+    for i in 0..n {
+        let now_v = l.stats.by_tag.get_cloned(i) ?? 0
+        let base_v = base.by_tag.get_cloned(i) ?? 0
+        let carry_v = carry.by_tag.get_cloned(i) ?? 0
+        d.by_tag.push(carry_v + minus(now_v, base_v))
+    }
+    // Devices: carry first, then add each client's change, merged by device id.
+    for c in carry.devices {
+        d.devices.push(gauze.store.DeviceDay { id: c.id.clone(), queries: c.queries, blocked: c.blocked, active: c.active.clone(), bypass: c.bypass })
+    }
+    let first_slot = midnight / 600
+    l.clients.for_each { ip, c =>
+        let b = base.clients.lookup(ip) ?? (0, 0)
+        let q = minus(c.queries, b.0)
+        let bl = minus(c.blocked, b.1)
+        let active = active_slots(c, first_slot)
+        if q > 0 || active.contains("1") {
+            let id = device_id_for(l.settings, ip)
+            merge_device(mut d.devices, id, q, bl, active)
+        }
+    }
+    // Top blocked names, only when the log mode keeps names.
+    if l.settings.log_mode != gauze.config.LogMode.Off {
+        let ranked: Vec<(u64, str)> = []
+        l.stats.top_blocked.for_each { name, count =>
+            let was = base.top.lookup(name) ?? 0
+            if count > was { ranked.push((count - was, name.clone())) }
+        }
+        ranked.sort_by { a, b => b.0.cmp(a.0) }
+        for t in carry.top_blocked {
+            if d.top_blocked.len() < 20 { d.top_blocked.push(t.clone()) }
+        }
+        for r in ranked {
+            if d.top_blocked.len() >= 20 { break }
+            if !d.top_blocked.contains(r.1) { d.top_blocked.push(r.1.clone()) }
+        }
+    }
+    d
+}
+
+/// The 144-character activity string ("1" for a 10-minute slot with any query) of a client for
+/// the day whose first absolute slot is `first_slot`.
+pub fn active_slots(c: gauze.core.ClientStats, first_slot: u64) -> str {
+    let s = ""
+    let ring = c.slots.len()
+    for k in 0..144 {
+        let abs = first_slot + k
+        let on = ring > 0 && abs <= c.slot_at && abs + ring > c.slot_at && (c.slots.get_cloned(abs % ring) ?? 0) > 0
+        s.push(if on { "1" } else { "0" })
+    }
+    s
+}
+
+priv fn merge_device(mut ds: Vec<gauze.store.DeviceDay>, id: str, q: u64, bl: u64, active: str) {
+    for i in 0..ds.len() {
+        if ds[i].id == id {
+            ds[i].queries += q
+            ds[i].blocked += bl
+            ds[i].active = or_slots(ds[i].active, active)
+            return
+        }
+    }
+    ds.push(gauze.store.DeviceDay { id: id.clone(), queries: q, blocked: bl, active: active.clone(), bypass: 0 })
+}
+
+/// OR of two activity strings (shorter or damaged strings count as "0").
+pub fn or_slots(a: str, b: str) -> str {
+    let s = ""
+    for i in 0..144 {
+        let x = i < a.len() && a.byte(i) == '1'
+        let y = i < b.len() && b.byte(i) == '1'
+        s.push(if x || y { "1" } else { "0" })
+    }
+    s
+}
+
+/// Prints a line to the log (standard error; launchd and systemd keep it).
+pub fn note(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gauze: $line")
+}
+
+/// The housekeeping state.
+pub struct Keeper {
+    pub dir: str
+    pub overrides: Overrides
+    /// The settings as last read from or written to disk (for `for_disk`).
+    pub disk: gauze.config.Settings
+    pub saved_rev: u64
+    pub save_error: str
+    pub date: str
+    pub midnight: u64
+    pub base: Baseline
+    pub carry: gauze.store.Day
+    pub ticks: u64
+    /// The last 7 saved days, oldest first, plus today when it is rolled (for the weekly report).
+    pub history: Vec<gauze.store.Day>
+}
+
+/// Runs housekeeping until the process stops. Never fails: problems are logged and retried.
+///
+/// `fresh` (no settings on disk yet) saves the starting settings at once, so the data folder
+/// holds a complete `gauze.json` from the first second.
+pub fn keep_house(dir: str, live: view Shared<Mutex<gauze.core.Live>>, hist: view Shared<Mutex<gauze.web.History>>, o: Overrides, disk: gauze.config.Settings, fresh: bool) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let now = unix_now()
+    let (rev, offset) = Shared.with_mutex(live) { mut l => (l.settings_rev, l.settings.utc_offset_min) }
+    let date = local_date(now, offset)
+    let carry = load_today(dir, date)
+    let base = Shared.with_mutex(live) { mut l => baseline_of(l) }
+    let k = Keeper {
+        dir: dir.clone()
+        overrides: o.clone()
+        disk: disk.clone()
+        saved_rev: if fresh { 0 } else { rev }
+        save_error: ""
+        date
+        midnight: local_midnight(now, offset)
+        base
+        carry
+        ticks: 0
+        history: gauze.store.load_days(dir, 7)
+    }
+    loop {
+        let days_before = k.history.len()
+        let date_before = k.date.clone()
+        tick(mut k, live)
+        if k.date != date_before || k.history.len() != days_before {
+            let w = web_days(k.history)
+            Shared.with_mutex(hist) { mut h => h.days = w }
+        }
+        if k.ticks == std.u64.MAX { break }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// A day file written earlier today (Gauze restarted): its counts carry over.
+priv fn load_today(dir: str, date: str) -> gauze.store.Day needs { std.sys.Fs } {
+    for d in gauze.store.load_days(dir, 1) {
+        if d.date == date {
+            return gauze.store.Day { date: d.date.clone(), total: d.total, blocked: d.blocked, by_tag: d.by_tag.clone(), devices: day_devices(d), bypass_attempts: d.bypass_attempts, top_blocked: d.top_blocked.clone() }
+        }
+    }
+    empty_day(date)
+}
+
+priv fn day_devices(d: gauze.store.Day) -> Vec<gauze.store.DeviceDay> {
+    let out: Vec<gauze.store.DeviceDay> = []
+    for x in d.devices {
+        out.push(gauze.store.DeviceDay { id: x.id.clone(), queries: x.queries, blocked: x.blocked, active: x.active.clone(), bypass: x.bypass })
+    }
+    out
+}
+
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1000000000).to_u64() }
+}
+
+/// One housekeeping round.
+pub fn tick(mut k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    k.ticks += 1
+    tend_setup(k.dir, live)
+    forget_if_asked(k, live)
+    save_if_changed(mut k, live)
+    drain_log(k, live)
+    roll_day(mut k, live)
+    if k.ticks % 60 == 1 { follow_zone(live) }
+    if k.ticks % 300 == 2 { follow_gateway(live) }
+    if k.ticks % 60 == 5 { follow_addrs(live) }
+    if k.ticks % 60 == 10 { find_devices(k, live) }
+    if k.ticks % 300 == 0 { save_today(k, live) }
+}
+
+/// After the dashboard's "Forget history": deletes the query log on disk.
+priv fn forget_if_asked(k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Stdio } {
+    let asked = Shared.with_mutex(live) { mut l =>
+        let a = l.forget_requested
+        l.forget_requested = false
+        a
+    }
+    if asked {
+        gauze.store.clear_log(k.dir)
+        note("history forgotten from the dashboard: query log deleted")
+    }
+}
+
+/// Saves settings when `settings_rev` moved. Turning the disk log off deletes it.
+priv fn save_if_changed(mut k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Stdio } {
+    let (rev, snap) = Shared.with_mutex(live) { mut l =>
+        if l.settings_rev == k.saved_rev { (l.settings_rev, Option<gauze.config.Settings>.None) } else { (l.settings_rev, Option.Some(l.settings.clone())) }
+    }
+    let .Some(running) = snap else { return }
+    let s = for_disk(running, k.disk, k.overrides)
+    let failed = try { gauze.store.save_settings(k.dir, s)?; "" } catch { gauze.store.StoreError { what } => what }
+    if failed.is_empty() {
+        k.saved_rev = rev
+        k.save_error = ""
+        if s.log_mode != gauze.config.LogMode.Full && !gauze.store.log_files(k.dir).is_empty() {
+            gauze.store.clear_log(k.dir)
+            note("query log deleted (logging to disk is off)")
+        }
+        k.disk = s
+    } else if failed != k.save_error {
+        note("could not save settings: $failed (will keep trying)")
+        k.save_error = failed
+    }
+}
+
+/// In `LogMode.Full`, moves waiting query events to today's log file.
+priv fn drain_log(k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (events, full, keep, offset) = Shared.with_mutex(live) { mut l =>
+        let full = l.settings.log_mode == gauze.config.LogMode.Full
+        let ev = std.mem.take(mut l.pending_log)
+        (ev, full, l.settings.log_days, l.settings.utc_offset_min)
+    }
+    if !full || events.is_empty() { return }
+    let today = local_date(unix_now(), offset)
+    let failed = try { gauze.store.append_log(k.dir, events, today, keep)?; "" } catch { gauze.store.StoreError { what } => what }
+    if !failed.is_empty() { note("query log: $failed") }
+}
+
+/// At local midnight: saves the finished day and starts a new one.
+priv fn roll_day(mut k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = unix_now()
+    let offset = Shared.with_mutex(live) { mut l => l.settings.utc_offset_min }
+    let today = local_date(now, offset)
+    if today == k.date { return }
+    let (day, base) = Shared.with_mutex(live) { mut l => (day_now(l, k.base, k.carry, k.midnight), baseline_of(l)) }
+    let failed = try { gauze.store.save_day(k.dir, day)?; "" } catch { gauze.store.StoreError { what } => what }
+    if !failed.is_empty() { note("daily summary: $failed") }
+    k.history.push(day)
+    if k.history.len() > 7 {
+        k.history.reverse()
+        k.history.truncate(7)
+        k.history.reverse()
+    }
+    k.base = base
+    k.carry = empty_day(today)
+    k.date = today
+    k.midnight = local_midnight(now, offset)
+    note("new day ${k.date}: yesterday's summary saved")
+}
+
+/// Saves today so far, so a restart keeps the day's counts.
+priv fn save_today(k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Stdio } {
+    let day = Shared.with_mutex(live) { mut l => day_now(l, k.base, k.carry, k.midnight) }
+    let failed = try { gauze.store.save_day(k.dir, day)?; "" } catch { gauze.store.StoreError { what } => what }
+    if !failed.is_empty() { note("daily summary: $failed") }
+}
+
+/// Keeps `settings.utc_offset_min` equal to this machine's time zone (daylight saving moves it).
+priv fn follow_zone(live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Clock, std.sys.Stdio } {
+    let secs = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    let minutes = secs / 60
+    let problems = Shared.with_mutex(live) { mut l =>
+        if l.settings.utc_offset_min == minutes {
+            Vec<str>.new()
+        } else {
+            let s = l.settings.clone()
+            s.utc_offset_min = minutes
+            l.apply_settings(s)
+        }
+    }
+    if !problems.is_empty() { note("could not update the time zone: ${std.text.join(problems, "; ")}") }
+}
+
+/// Every minute: matches client addresses to devices (ARP table, DHCP leases).
+priv fn find_devices(k: Keeper, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let neigh = read_neighbours()
+    let (clients, dhcp_on, self_ips) = Shared.with_mutex(live) { mut l =>
+        let ips: Vec<str> = []
+        for ip in l.clients.keys_view() { ips.push(ip.clone()) }
+        let mine: Vec<str> = []
+        for a in l.self_addrs { mine.push(gauze.store.addr_text(a)) }
+        (ips, l.settings.dhcp.enabled, mine)
+    }
+    if clients.is_empty() { return }
+    let leases = if dhcp_on { gauze.store.load_leases(k.dir) } else { [] }
+    let now = unix_now()
+    let problems = Shared.with_mutex(live) { mut l =>
+        match move discover(l.settings, clients, neigh, leases, self_ips, now) {
+            .Some(s) => l.apply_settings(s),
+            .None => [],
+        }
+    }
+    if !problems.is_empty() { note("could not add new devices: ${std.text.join(problems, "; ")}") }
+}
+
+/// Keeps `Live.self_addrs` current (the network may come up after Gauze, and IPv6 prefixes
+/// change), so home devices on a new prefix aren't refused.
+priv fn follow_addrs(live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let addrs = lan_addrs()
+    let changed = Shared.with_mutex(live) { mut l => update_self_addrs(mut l, addrs) }
+    if changed {
+        let shown: Vec<str> = []
+        for a in addrs { shown.push(gauze.store.addr_text(a)) }
+        note("this computer's addresses are now ${std.text.join(shown, ", ")}")
+    }
+}
+
+/// Keeps `Live.gateway` (the router, where private names go) current; the network can change.
+priv fn follow_gateway(live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Process } {
+    let g = read_gateway()
+    if g.is_empty() { return }
+    Shared.with_mutex(live) { mut l =>
+        if l.gateway != g { l.gateway = g.clone() }
+    }
+}

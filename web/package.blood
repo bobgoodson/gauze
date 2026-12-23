@@ -1,0 +1,15 @@
+Package {
+    name: "gauze_web"
+    version: "0.1.0"
+    // Like the DNS core, the dashboard has no filesystem access: its pages are compiled in.
+    caps: [.Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "gauze_dns", caps: [] }
+        Dep { name: "gauze_filter", caps: [] }
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_policy", caps: [] }
+        Dep { name: "gauze_core", caps: [.Net, .Clock, .Random, .Scheduler] }
+        // getpeername only (peer/package.blood), for per-address sign-in limits.
+        Dep { name: "gauze_peer", caps: [], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,285 @@
+/// Listeners: per listen address, `ServerConfig.workers` UDP worker threads sharing one socket,
+/// and one DNS-over-TCP task serving up to `tcp_max` connections.
+namespace gauze.core
+
+/// Runs the DNS server on every address in `live.settings.dns_listen` (UDP and TCP) until the
+/// process stops. `trust` is the TLS root store for DoT/DoH upstreams (loaded by the app, which
+/// may read files; this package cannot).
+///
+/// An address that cannot be bound is skipped and noted in `Live.listen_errors`; `serve` fails
+/// (with the first error) only when no address could be served at all.
+pub fn serve(cfg: ServerConfig, live: view Shared<Mutex<Live>>, trust: gauze.tls.TrustStore) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, gauze.peer.PeerSys } fails { std.sys.IoError } {
+    let (listen, cap): (Vec<str>, u64) = Shared.with_mutex(live) { l => (l.settings.dns_listen.clone(), l.settings.cache_entries) }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for s in listen {
+        let a: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
+        match a {
+            .Some(x) => addrs.push(x),
+            .None => note_listen_error(live, "$s: not an address"),
+        }
+    }
+    if addrs.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "no DNS listen address") }
+    let cache = Shared.new_mutex(Cache.new(cap)?)
+    defer Shared.release_mutex(move cache)
+    let first = serve_from(cfg, addrs, 0, live, cache, trust)
+    if first is .Some(e) { fail e }
+}
+
+priv fn note_listen_error(live: view Shared<Mutex<Live>>, what: str) {
+    Shared.with_mutex(live) { mut l =>
+        if l.listen_errors.len() < 32 { l.listen_errors.push(what.clone()) }
+    }
+}
+
+/// Serves `addrs[i..]` side by side; returns an error only if every one of them failed.
+priv fn serve_from(cfg: ServerConfig, addrs: [std.sys.SocketAddr], i: u64, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, trust: gauze.tls.TrustStore) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, gauze.peer.PeerSys } {
+    if i >= addrs.len() { return .None }
+    if i + 1 == addrs.len() { return serve_one(cfg, addrs[i], live, cache, trust) }
+    let a = addrs[i]
+    scope {
+        let t: std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError> = fork { serve_one(cfg, a, live, cache, trust) }
+        let rest = serve_from(cfg, addrs, i + 1, live, cache, trust)
+        let mine = std.tasks.Task.join_ok(move t)
+        // Only report failure when all failed: if any address served, the server ran.
+        if mine is .Some(e) && rest.is_some() { .Some(e) } else { .None }
+    }
+}
+
+/// Binds `addr` (UDP and TCP) and serves it until the process stops. Returns the bind error.
+priv fn serve_one(cfg: ServerConfig, addr: std.sys.SocketAddr, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, trust: gauze.tls.TrustStore) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, gauze.peer.PeerSys } {
+    let udp = try { std.sys.bind_udp(addr)? } catch {
+        e => {
+            note_listen_error(live, "${addr.text()} (UDP): ${std.text.show(e)}")
+            return .Some(e)
+        }
+    }
+    let tcp: Option<std.os.Fd> = try {
+        let l = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let nb: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(l, true)?; .None } catch { e => .Some(e) }
+        if nb is .Some(e) {
+            std.sys.Net.close_quiet(move l)
+            fail e
+        }
+        .Some(l)
+    } catch {
+        e => {
+            note_listen_error(live, "${addr.text()} (TCP): ${std.text.show(e)}")
+            .None
+        }
+    }
+    let workers = if cfg.workers == 0 { 1 } else { cfg.workers }
+    match move tcp {
+        .Some(lfd) => {
+            scope {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { tcp_loop(cfg, lfd, live, cache, trust) }
+                udp_workers(cfg, udp, workers, live, cache, trust)
+                std.tasks.Task.join_ok(move t)
+            }
+            std.sys.Net.close_quiet(move lfd)
+        }
+        .None => udp_workers(cfg, udp, workers, live, cache, trust),
+    }
+    std.sys.Net.close_quiet(move udp)
+    .None
+}
+
+/// Runs `n` UDP workers on `fd` (n - 1 forked, one on this thread).
+priv fn udp_workers(cfg: ServerConfig, fd: std.os.Fd, n: u64, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, trust: gauze.tls.TrustStore) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if n <= 1 {
+        udp_worker(cfg, fd, live, cache, trust)
+        return
+    }
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { udp_worker(cfg, fd, live, cache, trust) }
+        udp_workers(cfg, fd, n - 1, live, cache, trust)
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+/// One UDP worker: receive, answer, send, forever.
+priv fn udp_worker(cfg: ServerConfig, fd: std.os.Fd, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, trust: gauze.tls.TrustStore) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let w = Worker.new(trust, cfg)
+    let rx = std.bytes.Bytes.with_capacity(DNS_MAX)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        rx.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut rx, DNS_MAX)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(info) = got else {
+            // A failing socket must not spin a core.
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        handle(live, cache, mut w, rx, info.addr, Transport.Udp, mut out)
+        if out.len() >= 3 {
+            let _ = try std.sys.Net.send_to(fd, info.addr, out)
+        }
+    }
+    w.close()
+}
+
+/// Answers stop being made for a connection while this many bytes of earlier answers wait.
+pub const TCP_TX_PAUSE: u64 = 131072
+
+/// Closes the connection (of client `only`, if given) whose last complete query is oldest.
+priv fn evict_quietest(mut conns: Vec<TcpClient>, only: Option<Vec<u8>>) needs { std.sys.Net } {
+    let best: u64 = std.u64.MAX
+    let at: u64 = std.u64.MAX
+    for k in 0..conns.len() {
+        let ok = if only is .Some(b) { addr_bytes(conns[k].peer) == b } else { true }
+        if ok && conns[k].last_ns < best {
+            best = conns[k].last_ns
+            at = k
+        }
+    }
+    if at == std.u64.MAX { return }
+    let c = try { conns.swap_remove(at)? } catch { std.NotFound { .. } => return }
+    let TcpClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// One accepted DNS-over-TCP client.
+priv linear struct TcpClient {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64
+    last_ns: u64
+    /// The client's address (`getpeername`).
+    peer: std.sys.SocketAddr
+}
+
+/// The DNS-over-TCP side of one listen address: up to `tcp_max` connections, several
+/// length-prefixed queries per connection, closed after `tcp_idle_ms` of quiet. One task
+/// polls every connection (non-blocking sockets, short sleeps when nothing happens).
+priv fn tcp_loop(cfg: ServerConfig, lfd: std.os.Fd, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, trust: gauze.tls.TrustStore) needs { std.sys.Net, std.sys.Clock, std.sys.Random, gauze.peer.PeerSys } {
+    let w = Worker.new(trust, cfg)
+    let conns: Vec<TcpClient> = Vec.new_linear()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let step: u64 = 50
+    let idle_ns = cfg.tcp_idle_ms * 1_000_000
+    while true {
+        let busy = false
+        // New connections (a bounded number per pass).
+        let accepted: u64 = 0
+        while accepted < 16 {
+            let a: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(fd) = move a else { break }
+            accepted += 1
+            busy = true
+            // A connection we can't place on a device is closed: answering it under some
+            // default profile could hand a child an adult's filtering.
+            let .Some(peer) = gauze.peer.peer_addr(fd.borrow().raw_fd()) else {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            // One device gets at most `tcp_per_client` connections (its own quietest one makes
+            // room), and when the table is full the quietest connection overall goes.
+            let pb = addr_bytes(peer)
+            let mine: u64 = 0
+            for k in 0..conns.len() { if addr_bytes(conns[k].peer) == pb { mine += 1 } }
+            if mine >= cfg.tcp_per_client {
+                evict_quietest(mut conns, .Some(pb))
+            } else if conns.len() >= cfg.tcp_max {
+                evict_quietest(mut conns, .None)
+            }
+            conns.push_linear(TcpClient { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, last_ns: std.sys.Clock.now(), peer })
+        }
+        let now = std.sys.Clock.now()
+        let i: u64 = 0
+        while i < conns.len() {
+            let (keep, did) = tcp_step(mut conns[i], live, cache, mut w, mut out, now, idle_ns)
+            if did { busy = true }
+            if keep {
+                i += 1
+            } else {
+                let c = try { conns.swap_remove(i)? } catch { std.NotFound { .. } => break }
+                let TcpClient { fd, .. } = move c
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        if busy {
+            step = 50
+        } else {
+            std.sys.Clock.sleep(std.time.nanos(step * 1000))
+            step = if conns.is_empty() { 2000 } else if step >= 1000 { 1000 } else { step * 2 }
+        }
+    }
+    conns.drain_with { move c =>
+        let TcpClient { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+    w.close()
+}
+
+/// Moves one connection along: flushes pending output, reads, answers complete queries.
+/// Returns (keep it open, did anything).
+priv fn tcp_step(mut c: TcpClient, live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, mut out: std.bytes.Bytes, now: u64, idle_ns: u64) -> (bool, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let did = false
+    // Flush what is waiting first; nothing more is read or answered until it has gone, so a
+    // client that doesn't read its answers can't make us buffer without bound.
+    if c.sent < c.tx.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(c.fd, c.tx, c.sent)?) } catch {
+            e => if e.kind == std.sys.IoKind.WouldBlock { .Some(0) } else { .None },
+        }
+        // The client went away: drop the connection now, not at the idle timeout.
+        let .Some(k) = n else { return (false, true) }
+        if k > 0 {
+            c.sent += k
+            did = true
+        }
+        if c.sent >= c.tx.len() {
+            c.tx.clear()
+            c.sent = 0
+        } else {
+            return (now < c.last_ns || now - c.last_ns < idle_ns, did)
+        }
+    }
+    // Read only when no complete query is waiting (pipelined queries are answered first).
+    if !gauze.dns.frame_ready(c.rx) {
+        let r: Option<u64> = try { .Some(std.sys.Net.recv_upto(c.fd, mut c.rx, 16384)?) } catch {
+            e => if e.kind == std.sys.IoKind.WouldBlock { .Some(std.u64.MAX) } else { .None },
+        }
+        match r {
+            .None => return (false, true),
+            .Some(n) => {
+                if n == 0 { return (false, true) }
+                if n != std.u64.MAX { did = true }
+            }
+        }
+    }
+    // Answer complete queries until about `TCP_TX_PAUSE` bytes of answers are waiting.
+    while c.rx.len() >= 2 && c.tx.len() < TCP_TX_PAUSE {
+        let len = (c.rx.byte(0).to_u64() << 8) | c.rx.byte(1).to_u64()
+        if len == 0 { return (false, true) }
+        if c.rx.len() < len + 2 { break }
+        let q = std.bytes.Bytes.with_capacity(len)
+        q.push_bytes(c.rx.view_range(2, len + 2))
+        c.rx.consume(len + 2)
+        handle(live, cache, mut w, q, c.peer, Transport.Tcp, mut out)
+        if out.len() > 0 && out.len() <= 65535 {
+            c.tx.push_u16_be(out.len().to_u16())
+            c.tx.push_bytes(out)
+        }
+        // Only a complete query counts as activity: trickled bytes don't keep a connection.
+        c.last_ns = std.sys.Clock.now()
+        did = true
+    }
+    // A client that never completes a query only gets one maximum-size query's worth of buffer.
+    if c.rx.len() > 65537 { return (false, true) }
+    if c.tx.len() > 0 && c.sent == 0 {
+        let sent: Option<u64> = try { .Some(std.sys.Net.send_from(c.fd, c.tx, 0)?) } catch {
+            e => if e.kind == std.sys.IoKind.WouldBlock { .Some(0) } else { .None },
+        }
+        let .Some(n) = sent else { return (false, true) }
+        c.sent = n
+        if c.sent >= c.tx.len() {
+            c.tx.clear()
+            c.sent = 0
+        }
+    }
+    (now < c.last_ns || now - c.last_ns < idle_ns, did)
+}

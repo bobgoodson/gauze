@@ -1,0 +1,130 @@
+# Gauze CI: on Linux x86-64 and arm64, check and test the workspace, build the static release
+# binary for that machine, and run it end to end (integration test, smoke test, privacy probe) on
+# loopback high ports. A separate job cross-builds both Linux binaries through the musl route used
+# on a Mac (packaging/build-all.sh) and uploads them with SHA256SUMS. Required check for PRs.
+name: ci
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  linux:
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools (clang, lld, musl, dig)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld musl-dev dnsutils file lsof >/dev/null
+          clang --version | head -n 1
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL -o install.sh "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          # The repo's scripts look for ~/.local/blood-0.0.19 first.
+          mkdir -p "$HOME/.local"
+          ln -sfn "$HOME/.blood/bin" "$HOME/.local/blood-${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: blood check
+        run: blood --version && blood check
+
+      - name: blood test
+        run: blood test
+
+      - name: Build static release binary
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist
+          blood build --release gauze.main --target "${{ matrix.arch }}-unknown-linux-musl" -o dist/gauze
+          strip --strip-all dist/gauze
+          file dist/gauze
+          ls -l dist/gauze
+          ./dist/gauze version
+
+      - name: Integration test
+        run: sh tests/integration/run.sh --bin "$PWD/dist/gauze"
+
+      - name: Smoke test
+        run: GAUZE_BIN="$PWD/dist/gauze" sh tests/smoke.sh
+
+      - name: Privacy probe
+        run: sh tests/privacy_probe.sh
+
+      - name: Website's install.sh matches the real one
+        run: cmp packaging/install.sh site/install.sh
+
+      - name: Name the asset
+        run: |
+          case "${{ matrix.arch }}" in x86_64) a=gauze-linux-x86_64 ;; aarch64) a=gauze-linux-arm64 ;; esac
+          mv dist/gauze "dist/$a"
+          (cd dist && sha256sum "$a" > "$a.sha256" && cat "$a.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: dist/
+
+  cross:
+    name: cross-build (musl, both arches)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file >/dev/null
+          echo "GAUZE_LLVM=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL -o install.sh "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          mkdir -p "$HOME/.local"
+          ln -sfn "$HOME/.blood/bin" "$HOME/.local/blood-${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: packaging/build-all.sh (Linux targets)
+        env:
+          GAUZE_TARGETS: linux-x86_64 linux-arm64
+          GAUZE_TOOLCHAINS: ${{ runner.temp }}/gauze-toolchains
+        run: |
+          sh packaging/build-all.sh dist
+          cat dist/SHA256SUMS
+          ./dist/gauze-linux-x86_64 version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross-linux
+          path: dist/

@@ -1,0 +1,8 @@
+Package {
+    name: "gauze_config"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "gauze_filter", caps: [] }
+    ]
+}

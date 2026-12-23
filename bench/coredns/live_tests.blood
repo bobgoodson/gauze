@@ -1,0 +1,54 @@
+namespace gauze.benchdns
+
+// Live checks against Cloudflare over DoT and DoH, and a real HTTPS download. They need the
+// internet, so they do nothing unless GAUZE_LIVE=1.
+
+priv fn live_wanted() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("GAUZE_LIVE") == .Some("1")
+}
+
+priv fn live_ask(kind: gauze.config.UpstreamKind, addr: str) -> (u8, u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, gauze.tls.Error, gauze.dns.Bad } {
+    let s = gauze.config.defaults()
+    s.upstreams = [gauze.config.Upstream { name: "cf", kind, addr: addr.clone(), host: "cloudflare-dns.com" }]
+    s.lists = []
+    let live = Shared.new_mutex(gauze.core.Live.new(move s, 0))
+    defer Shared.release_mutex(move live)
+    let cache = Shared.new_mutex(gauze.core.Cache.new(100)?)
+    defer Shared.release_mutex(move cache)
+    let trust = gauze.tls.TrustStore.from_source(std.sys.TlsRoots.system_roots()?)?
+    let w = gauze.core.Worker.new(trust, gauze.core.ServerConfig {})
+    defer gauze.core.Worker.close(move w)
+    let q = std.bytes.Bytes.new()
+    gauze.core.build_query(0x2222, "example.com", gauze.dns.TYPE_A, false, false, mut q)?
+    let out = std.bytes.Bytes.new()
+    let client = std.sys.SocketAddr.localhost(40000)
+    gauze.core.handle(live, cache, mut w, q, client, gauze.core.Transport.Udp, mut out)
+    let a = gauze.dns.parse_answer(out)?
+    // The connection is reused for a second name.
+    gauze.core.build_query(0x3333, "example.org", gauze.dns.TYPE_A, false, false, mut q)?
+    gauze.core.handle(live, cache, mut w, q, client, gauze.core.Transport.Udp, mut out)
+    let b = gauze.dns.parse_answer(out)?
+    (a.rcode, a.answers.len(), b.answers.len())
+}
+
+test "live: DoT and DoH to Cloudflare answer (GAUZE_LIVE=1)" {
+    provide { std.sys.Host } {
+        if live_wanted() {
+            let (r1, a1, b1) = live_ask(gauze.config.UpstreamKind.Tls, "1.1.1.1:853")?
+            assert r1 == 0 && a1 > 0 && b1 > 0
+            let (r2, a2, b2) = live_ask(gauze.config.UpstreamKind.Https, "1.1.1.1:443")?
+            assert r2 == 0 && a2 > 0 && b2 > 0
+        }
+    }
+}
+
+test "live: https_get downloads a list over TLS (GAUZE_LIVE=1)" {
+    provide { std.sys.Host } {
+        if live_wanted() {
+            let trust = gauze.tls.TrustStore.from_source(std.sys.TlsRoots.system_roots()?)?
+            let ups = [gauze.config.Upstream { name: "cf", kind: gauze.config.UpstreamKind.Plain, addr: "1.1.1.1" }]
+            let body = gauze.core.https_get("https://raw.githubusercontent.com/StevenBlack/hosts/master/readme.md", trust, 4_000_000, ups)?
+            assert body.len() > 1000
+        }
+    }
+}

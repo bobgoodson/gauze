@@ -1,0 +1,187 @@
+/// Block lists: downloading them (every 24 hours, or when a parent changes them), keeping the
+/// last good copy on disk, and building a fresh filter index off the lock before swapping it in.
+namespace gauze
+
+/// How often lists are refreshed.
+pub const LIST_REFRESH_SECS: u64 = 86400
+/// After a failed download, wait this long before trying again (unless a parent asks).
+pub const LIST_RETRY_SECS: u64 = 3600
+/// The biggest list Gauze will download.
+pub const LIST_MAX_BYTES: u64 = 268435456
+
+pub struct FetchError {
+    pub what: str
+}
+
+/// Downloads `url` with Gauze's own HTTPS client (`gauze.core.https_get`, resolving the host
+/// through the configured upstreams). If that fails and the system has `curl`, it is tried once
+/// as a fallback (different TLS stack, system proxies), so a list host quirk doesn't leave the
+/// house unprotected.
+pub fn fetch(url: str, trust: gauze.tls.TrustStore, upstreams: Vec<gauze.config.Upstream>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { FetchError } {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        fail FetchError { what: "only http and https addresses can be downloaded" }
+    }
+    let first = try { Result<Vec<u8>, str>.Ok(gauze.core.https_get(url, trust, LIST_MAX_BYTES, upstreams.view_of())?) } catch {
+        gauze.core.FetchError { what } => .Err(what),
+    }
+    match move first {
+        .Ok(body) => body,
+        .Err(why) => {
+            note("download of $url failed ($why); trying curl")
+            let cmd = command_of("curl", ["-fsSL", "--max-time", "120", "--max-filesize", "$LIST_MAX_BYTES", "--proto", "=https,http", "--max-redirs", "5", "-A", "Gauze/$VERSION", url.clone()])
+            let out = try { std.sys.Process.run(cmd)? } catch {
+                std.sys.IoError { .. } => fail FetchError { what: why },
+                std.sys.Nonzero { .. } => fail FetchError { what: why },
+            }
+            std.bytes.of_str(out.stdout)
+        },
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = s.trim().lines()
+    if lines.is_empty() { return "no details" }
+    let l = lines[0].trim()
+    if l.len() > 200 {
+        let cut: str = l[0..l.floor_char_boundary(200)]
+        cut.clone()
+    } else {
+        l.clone()
+    }
+}
+
+/// Counts the rules in a downloaded list without keeping it (a sanity check: a captive-portal
+/// page or an error page must never replace a good list).
+pub fn count_rules(text: [u8], format: gauze.filter.Format) -> u64 {
+    let b = gauze.filter.Builder.new()
+    let st = b.add_text(text, format, gauze.filter.TAG_ADS)
+    st.rules
+}
+
+/// Which enabled lists are due for download at `now`: all of them when `forced`, else those
+/// last updated more than a day ago (or never).
+pub fn due_lists(s: gauze.config.Settings, now: u64, forced: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.lists {
+        if !l.enabled || l.url.is_empty() { continue }
+        if forced || l.updated == 0 || now >= l.updated + LIST_REFRESH_SECS {
+            out.push(l.id.clone())
+        }
+    }
+    out
+}
+
+/// The result of one list download.
+pub struct Fetched {
+    pub id: str
+    pub ok: bool
+    pub entries: u64
+    pub error: str
+}
+
+/// Records download results in the list subscriptions (and bumps `settings_rev` so they are
+/// saved and shown).
+pub fn record_fetches(mut l: gauze.core.Live, results: Vec<Fetched>, now: u64) {
+    for r in results {
+        for i in 0..l.settings.lists.len() {
+            if l.settings.lists[i].id == r.id {
+                if r.ok {
+                    l.settings.lists[i].updated = now
+                    l.settings.lists[i].entries = r.entries
+                    l.settings.lists[i].last_error = ""
+                } else {
+                    l.settings.lists[i].last_error = r.error.clone()
+                }
+            }
+        }
+    }
+    l.settings_rev += 1
+}
+
+/// Runs the list loop until the process stops: downloads when due, rebuilds the index whenever
+/// the enabled lists or the global block list change, and swaps it in under the lock.
+pub fn keep_lists(dir: str, live: view Shared<Mutex<gauze.core.Live>>, trust: gauze.tls.TrustStore, no_filter: bool) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let last_key = "-"
+    let last_attempt: u64 = 0
+    let first = true
+    loop {
+        let now = unix_now()
+        let (s, dirty) = Shared.with_mutex(live) { mut l =>
+            let d = l.lists_dirty
+            l.lists_dirty = false
+            (l.settings.clone(), d)
+        }
+        if !no_filter {
+            let ids = due_lists(s, now, dirty)
+            // First start with an empty cache: download at once. Otherwise wait an hour after a
+            // failure unless a parent asked.
+            if !ids.is_empty() && (dirty || first || now >= last_attempt + LIST_RETRY_SECS) {
+                last_attempt = now
+                let results = download(dir, s, ids, trust)
+                Shared.with_mutex(live) { mut l => record_fetches(mut l, results, now) }
+            }
+        }
+        first = false
+        let s2 = Shared.with_mutex(live) { mut l => l.settings.clone() }
+        let key = if no_filter { "off" } else { index_key(s2) }
+        if key != last_key {
+            rebuild(dir, live, s2, no_filter)
+            last_key = key
+        }
+        if last_key == "never" { break }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+}
+
+/// Downloads lists `ids`, keeping each good one in the cache.
+pub fn download(dir: str, s: gauze.config.Settings, ids: Vec<str>, trust: gauze.tls.TrustStore) -> Vec<Fetched> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out: Vec<Fetched> = []
+    for l in s.lists {
+        if !ids.contains(l.id) { continue }
+        let r = try {
+            let body = fetch(l.url, trust, s.upstreams)?
+            let n = count_rules(body.view_of(), format_for(l.id))
+            if n == 0 {
+                Fetched { id: l.id.clone(), ok: false, entries: 0, error: "the download did not look like a block list (kept the previous copy)" }
+            } else {
+                let saved = try { gauze.store.save_list(dir, l.id, body.view_of())?; "" } catch { gauze.store.StoreError { what } => what }
+                if saved.is_empty() {
+                    Fetched { id: l.id.clone(), ok: true, entries: n, error: "" }
+                } else {
+                    Fetched { id: l.id.clone(), ok: false, entries: 0, error: "could not save it: $saved" }
+                }
+            }
+        } catch {
+            FetchError { what } => Fetched { id: l.id.clone(), ok: false, entries: 0, error: what },
+        }
+        if r.ok {
+            note("list ${l.id}: ${r.entries} rules")
+        } else {
+            note("list ${l.id}: ${r.error}")
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// Builds the index from the cached lists (lock released), then swaps it in.
+pub fn rebuild(dir: str, live: view Shared<Mutex<gauze.core.Live>>, s: gauze.config.Settings, no_filter: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let lists = if no_filter { [] } else { cached_lists(dir, s) }
+    let missing: Vec<str> = []
+    for l in lists {
+        if l.text.is_empty() { missing.push(l.id.clone()) }
+    }
+    let asm = if no_filter { Assembled { index: gauze.filter.Index.empty(), per_list: [], builtin: 0 } } else { assemble(s, lists) }
+    let entries = asm.index.entries
+    let ms = (std.sys.Clock.now() - t0) / 1000000
+    let old = Shared.with_mutex(live) { mut l => std.mem.replace(mut l.index, move asm.index) }
+    let _ = old
+    if no_filter {
+        note("filtering is off for this session (--no-filter)")
+    } else if missing.is_empty() {
+        note("filter ready: $entries names in $ms ms")
+    } else {
+        note("filter ready: $entries names in $ms ms (not downloaded yet: ${std.text.join(missing, ", ")})")
+    }
+}

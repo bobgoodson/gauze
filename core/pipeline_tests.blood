@@ -1,0 +1,1212 @@
+namespace gauze.core
+
+// A fake upstream for SimNet: a forwarding `std.sys.Net` layer that, before every receive the
+// code under test makes, lets the fake resolvers answer whatever reached their sockets. SimNet
+// is single-threaded and deterministic, so this stands in for a resolver on another machine.
+
+@derive(Copy, Eq)
+priv enum FakeMode {
+    /// Answer A/AAAA with `addr` / `::1`, other types with no data.
+    Answer
+    /// Never answer.
+    Silent
+    /// NXDOMAIN with an SOA (negative caching).
+    NxDomain
+    /// Over UDP: an empty answer with TC set. Over TCP: the full answer.
+    Truncate
+    /// First a correct answer with the wrong ID (a spoof), then the real one.
+    Spoof
+    /// Only wrong-ID answers, a fresh one on every receive the code under test makes.
+    Flood
+    /// `CNAME edge.cdn.test` followed by `addrs` as the target's records.
+    Cname
+}
+
+priv struct FakeUp {
+    udp: i32
+    tcp: i32
+    mode: FakeMode
+    addr: [u8; 4]
+    /// When not empty, the A / AAAA records given (4- or 16-byte values) instead of `addr`.
+    addrs: Vec<Vec<u8>>
+    /// The CNAME target in `Cname` mode, and records added after the chain (any owner).
+    cname: str
+    extra: Vec<gauze.dns.Record>
+    /// Flood mode: where to keep sending the wrong answer, and the answer.
+    flood: Option<(std.sys.SocketAddr, Vec<u8>)>
+    ttl: u32
+    /// Queries seen (UDP and TCP).
+    seen: u64
+    /// Names asked, in order.
+    names: Vec<str>
+}
+
+priv struct FakeState {
+    ups: Vec<FakeUp>
+    /// Accepted TCP connections: (fake index, raw fd).
+    conns: Vec<(u64, i32)>
+}
+
+priv layer FakeNet(move st: Shared<Mutex<FakeState>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fake_pump(st)
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fake_pump(st)
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+priv fn fake_port(i: u64) -> u16 { (5301 + i).to_u16() }
+
+priv fn fake_addr(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(fake_port(i)) }
+
+priv fn nonblock(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    if r is .Err(e) { fail e }
+}
+
+/// Binds `n` fake resolvers on 127.0.0.1:5301.. (UDP and TCP).
+priv fn fake_new(n: u64) -> Shared<Mutex<FakeState>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let ups: Vec<FakeUp> = []
+    for i in 0..n {
+        let u = std.os.into_raw(std.sys.bind_udp(fake_addr(i))?)
+        nonblock(u)?
+        let l = std.os.into_raw(std.sys.Net.listen(fake_addr(i), std.sys.ListenOptions {})?)
+        nonblock(l)?
+        ups.push(FakeUp { udp: u, tcp: l, mode: FakeMode.Answer, addr: [198, 51, 100, (i + 1).to_u8()], addrs: [], cname: "edge.cdn.test", extra: [], flood: .None, ttl: 300, seen: 0, names: [] })
+    }
+    Shared.new_mutex(FakeState { ups, conns: [] })
+}
+
+priv fn fake_set(st: view Shared<Mutex<FakeState>>, i: u64, mode: FakeMode) {
+    Shared.with_mutex(st) { mut s => s.ups[i].mode = mode }
+}
+
+priv const FAKE_V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+
+priv fn fake_set_addrs(st: view Shared<Mutex<FakeState>>, i: u64, addrs: Vec<Vec<u8>>) {
+    Shared.with_mutex(st) { mut s => s.ups[i].addrs = addrs.clone() }
+}
+
+priv fn fake_set_cname(st: view Shared<Mutex<FakeState>>, i: u64, target: str, extra: Vec<gauze.dns.Record>) {
+    Shared.with_mutex(st) { mut s =>
+        s.ups[i].mode = FakeMode.Cname
+        s.ups[i].cname = target.clone()
+        s.ups[i].extra = extra.clone()
+    }
+}
+
+priv fn fake_set_ttl(st: view Shared<Mutex<FakeState>>, i: u64, ttl: u32) {
+    Shared.with_mutex(st) { mut s => s.ups[i].ttl = ttl }
+}
+
+priv fn fake_seen(st: view Shared<Mutex<FakeState>>, i: u64) -> u64 {
+    Shared.with_mutex(st) { s => s.ups[i].seen }
+}
+
+priv fn fake_names(st: view Shared<Mutex<FakeState>>, i: u64) -> Vec<str> {
+    Shared.with_mutex(st) { s => s.ups[i].names.clone() }
+}
+
+/// The answer a fake gives to `q` (`tcp` true when asked over TCP).
+priv fn fake_answer(up: FakeUp, q: gauze.dns.Query, tcp: bool, mut out: std.bytes.Bytes) {
+    out.clear()
+    match up.mode {
+        FakeMode.Silent => (),
+        FakeMode.NxDomain => gauze.dns.write_blocked(q, gauze.dns.BlockStyle.NxDomain, up.ttl, mut out),
+        FakeMode.Truncate if !tcp => {
+            gauze.dns.write_rcode(q, gauze.dns.RCODE_NOERROR, mut out)
+            out.set(2, out.byte(2) | 0x02)
+        }
+        FakeMode.Cname => {
+            let recs: Vec<gauze.dns.Record> = []
+            for a in up.addrs {
+                let t: u16 = if a.len() == 4 { gauze.dns.TYPE_A } else { gauze.dns.TYPE_AAAA }
+                if t == q.question.qtype {
+                    recs.push(gauze.dns.Record { name: up.cname.clone(), rtype: t, class: 1, ttl: up.ttl, rdata: a.clone(), target: "" })
+                }
+            }
+            for r in up.extra { recs.push(r.clone()) }
+            gauze.dns.write_cname(q, up.cname, recs, up.ttl, mut out)
+            if out.len() >= 4 { out.set(2, out.byte(2) & 0xfb) }
+        }
+        _ => {
+            let a: Vec<Vec<u8>> = if up.addrs.is_empty() { [std.slice.to_vec(up.addr), std.slice.to_vec(FAKE_V6)] } else { up.addrs.clone() }
+            gauze.dns.write_addrs(q, a, up.ttl, mut out)
+            // write_addrs answers as an authority would; a resolver sets RA.
+            if out.len() >= 4 { out.set(3, out.byte(3) | 0x80) }
+        }
+    }
+}
+
+/// Lets every fake answer what is waiting for it. Uses raw fds borrowed for the moment.
+priv fn fake_pump(st: view Shared<Mutex<FakeState>>) needs { std.sys.Net } {
+    let ups: Vec<FakeUp> = Shared.with_mutex(st) { s => s.ups.clone() }
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..ups.len() {
+        let up = ups[i]
+        let fd = std.os.from_raw(up.udp)
+        while true {
+            rx.clear()
+            let got: Option<std.sys.DatagramInfo> = try { .Some(std.sys.Net.recv_from(fd, mut rx, 65535)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(info) = got else { break }
+            let parsed: Option<gauze.dns.Query> = try { .Some(gauze.dns.parse_query(rx)?) } catch { gauze.dns.Bad { .. } => .None }
+            let .Some(q) = parsed else { continue }
+            fake_note(st, i, q.question.name)
+            fake_answer(up, q, false, mut out)
+            if out.len() == 0 { continue }
+            if up.mode == FakeMode.Flood {
+                gauze.dns.set_id(mut out, q.id ^ 0x5555)
+                let bad: Vec<u8> = std.slice.to_vec(out)
+                Shared.with_mutex(st) { mut s => s.ups[i].flood = .Some((info.addr, bad.clone())) }
+                continue
+            }
+            if up.mode == FakeMode.Spoof {
+                let bad = std.bytes.Bytes.new()
+                bad.push_bytes(out)
+                gauze.dns.set_id(mut bad, q.id ^ 0x5555)
+                let _ = try std.sys.Net.send_to(fd, info.addr, bad)
+            }
+            let _ = try std.sys.Net.send_to(fd, info.addr, out)
+        }
+        let fl: Option<(std.sys.SocketAddr, Vec<u8>)> = Shared.with_mutex(st) { s => s.ups[i].flood.clone() }
+        if fl is .Some((to, bad)) { let _ = try std.sys.Net.send_to(fd, to, bad) }
+        let _ = std.os.into_raw(move fd)
+        // TCP: accept, then answer complete frames.
+        let l = std.os.from_raw(up.tcp)
+        while true {
+            let a: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(c) = move a else { break }
+            let raw = std.os.into_raw(move c)
+            Shared.with_mutex(st) { mut s => s.conns.push((i, raw)) }
+        }
+        let _ = std.os.into_raw(move l)
+    }
+    let conns: Vec<(u64, i32)> = Shared.with_mutex(st) { s => s.conns.clone() }
+    for (i, raw) in conns {
+        let up = ups[i]
+        let c = std.os.from_raw(raw)
+        rx.clear()
+        let _ = try std.sys.Net.recv_upto(c, mut rx, 65535)
+        if rx.len() >= 2 {
+            let n = (rx.byte(0).to_u64() << 8) | rx.byte(1).to_u64()
+            if rx.len() >= n + 2 {
+                let parsed: Option<gauze.dns.Query> = try { .Some(gauze.dns.parse_query(rx.view_range(2, n + 2))?) } catch { gauze.dns.Bad { .. } => .None }
+                if parsed is .Some(q) {
+                    fake_note(st, i, q.question.name)
+                    fake_answer(up, q, true, mut out)
+                    let framed = std.bytes.Bytes.new()
+                    gauze.dns.push_framed(out, mut framed)
+                    let _ = try std.sys.Net.send(c, framed)
+                }
+            }
+        }
+        let _ = std.os.into_raw(move c)
+    }
+}
+
+priv fn fake_note(st: view Shared<Mutex<FakeState>>, i: u64, name: str) {
+    Shared.with_mutex(st) { mut s =>
+        s.ups[i].seen += 1
+        s.ups[i].names.push(name.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test fixtures
+
+priv fn plain_up(i: u64) -> gauze.config.Upstream {
+    gauze.config.Upstream { name: "fake$i", kind: gauze.config.UpstreamKind.Plain, addr: "127.0.0.1:${fake_port(i)}" }
+}
+
+/// Settings with `n` fake plain upstreams, a global block list entry and a kids device.
+priv fn test_settings(n: u64) -> gauze.config.Settings {
+    let s = gauze.config.defaults()
+    let ups: Vec<gauze.config.Upstream> = []
+    for i in 0..n { ups.push(plain_up(i)) }
+    s.upstreams = ups
+    s.block = ["blocked.test"]
+    s.devices = [gauze.config.Device { id: "ip:10.0.0.7", name: "Tablet", ips: ["10.0.0.7"], profile: "kids" }]
+    s.lists = []
+    s
+}
+
+priv fn live_new(move s: gauze.config.Settings) -> Shared<Mutex<Live>> {
+    let l = Live.new(move s, 1_800_000_000)
+    l.self_addrs = [[192, 168, 1, 5]]
+    l.policy = gauze.policy.compile(l.settings, l.self_addrs)
+    Shared.new_mutex(l)
+}
+
+priv fn test_cfg() -> ServerConfig { ServerConfig { upstream_timeout_ms: 300, workers: 16, misses_per_client: 4 } }
+
+priv fn client() -> std.sys.SocketAddr { std.sys.SocketAddr.parse("192.168.1.20:40000") ?? std.sys.SocketAddr.localhost(1) }
+
+priv fn kid() -> std.sys.SocketAddr { std.sys.SocketAddr.parse("10.0.0.7:40000") ?? std.sys.SocketAddr.localhost(1) }
+
+/// Asks `name`/`qtype` through `handle` and parses the answer.
+priv fn ask(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, from: std.sys.SocketAddr, name: str, qtype: u16) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { gauze.dns.Bad } {
+    let q = std.bytes.Bytes.new()
+    build_query(0x1234, name, qtype, false, false, mut q)?
+    let out = std.bytes.Bytes.new()
+    handle(live, cache, mut w, q, from, Transport.Udp, mut out)
+    let a = gauze.dns.parse_answer(out)?
+    a
+}
+
+priv fn first_addr(a: gauze.dns.Answer) -> Vec<u8> {
+    for r in a.answers {
+        if r.rtype == gauze.dns.TYPE_A || r.rtype == gauze.dns.TYPE_AAAA { return r.rdata.clone() }
+    }
+    []
+}
+
+priv fn first_ttl(a: gauze.dns.Answer) -> u32 {
+    for r in a.answers {
+        if r.rtype == gauze.dns.TYPE_A || r.rtype == gauze.dns.TYPE_AAAA { return r.ttl }
+    }
+    0
+}
+
+priv fn stats_of(live: view Shared<Mutex<Live>>) -> Stats {
+    Shared.with_mutex(live) { l => l.stats.clone() }
+}
+
+priv fn recent_of(live: view Shared<Mutex<Live>>) -> Vec<gauze.policy.QueryEvent> {
+    Shared.with_mutex(live) { l => l.recent.clone() }
+}
+
+priv fn set_log_mode(live: view Shared<Mutex<Live>>, mode: gauze.config.LogMode) {
+    Shared.with_mutex(live) { mut l =>
+        let s = l.settings.clone()
+        s.log_mode = mode
+        let _ = l.apply_settings(move s)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+
+test "a blocked name is answered NXDOMAIN locally and counted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "ads.blocked.test", gauze.dns.TYPE_A)?
+            assert a.rcode == gauze.dns.RCODE_NXDOMAIN
+            assert a.id == 0x1234
+        }
+        assert fake_seen(fake, 0) == 0
+        let st = stats_of(live)
+        assert st.total == 1 && st.blocked == 1
+        let ev = recent_of(live)
+        assert ev.len() == 1
+        assert ev[0].outcome == gauze.policy.Outcome.Blocked && ev[0].name == "ads.blocked.test"
+        assert ev[0].client == [192, 168, 1, 20]
+    }
+}
+
+test "Gauze's own name answers with this machine's address" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let a = ask(live, cache, mut w, client(), "gauze.home", gauze.dns.TYPE_A)?
+        assert a.rcode == 0
+        assert first_addr(a) == [192, 168, 1, 5]
+        let b = ask(live, cache, mut w, client(), "localhost", gauze.dns.TYPE_A)?
+        assert first_addr(b) == [127, 0, 0, 1]
+    }
+}
+
+test "forwarded answers are cached and their TTL counts down" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "example.com", gauze.dns.TYPE_A)?
+            assert a.rcode == 0
+            assert first_addr(a) == [198, 51, 100, 1]
+            assert first_ttl(a) == 300
+            std.sim.ClockCtrl.advance(100_000_000_000)
+            let b = ask(live, cache, mut w, client(), "example.com", gauze.dns.TYPE_A)?
+            assert first_addr(b) == [198, 51, 100, 1]
+            assert first_ttl(b) == 200
+            // Another type is another cache entry.
+            let c = ask(live, cache, mut w, client(), "example.com", gauze.dns.TYPE_AAAA)?
+            assert first_addr(c).len() == 16
+        }
+        assert fake_seen(fake, 0) == 2
+        let st = stats_of(live)
+        assert st.total == 3 && st.cached == 1 && st.upstream_ok == 2
+        let ev = recent_of(live)
+        assert ev[1].outcome == gauze.policy.Outcome.Cached
+        assert ev[0].outcome == gauze.policy.Outcome.Forwarded
+    }
+}
+
+test "a silent upstream fails over, and is skipped for 30 s after failing three different names" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(2)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.Silent)
+        let live = live_new(test_settings(2))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "one.test", gauze.dns.TYPE_A)?
+            assert a.rcode == 0
+            assert first_addr(a) == [198, 51, 100, 2]
+            // One name timing out again (say its own servers are dead) doesn't count twice.
+            let a2 = ask(live, cache, mut w, client(), "one.test", gauze.dns.TYPE_AAAA)?
+            assert a2.rcode == 0
+            let b = ask(live, cache, mut w, client(), "two.test", gauze.dns.TYPE_A)?
+            assert first_addr(b) == [198, 51, 100, 2]
+            assert fake_seen(fake, 0) == 3
+            let health: str = Shared.with_mutex(live) { l => l.upstream_health.get_cloned_str("fake0") ?? "?" }
+            assert health == "timed out"
+            // The third different name takes it out: the fourth query skips it.
+            let c = ask(live, cache, mut w, client(), "three.test", gauze.dns.TYPE_A)?
+            assert first_addr(c) == [198, 51, 100, 2]
+            assert fake_seen(fake, 0) == 4
+            let t0 = std.sys.Clock.now()
+            let d = ask(live, cache, mut w, client(), "four.test", gauze.dns.TYPE_A)?
+            assert first_addr(d) == [198, 51, 100, 2]
+            assert fake_seen(fake, 0) == 4
+            assert std.sys.Clock.now() - t0 < 100_000_000
+            // After 30 s it is tried again (and answers now).
+            fake_set(fake, 0, FakeMode.Answer)
+            std.sim.ClockCtrl.advance(31_000_000_000)
+            let e = ask(live, cache, mut w, client(), "five.test", gauze.dns.TYPE_A)?
+            assert first_addr(e) == [198, 51, 100, 1]
+            let healed: str = Shared.with_mutex(live) { l => l.upstream_health.get_cloned_str("fake0") ?? "?" }
+            assert healed == ""
+        }
+    }
+}
+
+test "an expired answer is served stale when every upstream fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_ttl(fake, 0, 60)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "stale.test", gauze.dns.TYPE_A)?
+            assert first_ttl(a) == 60
+            fake_set(fake, 0, FakeMode.Silent)
+            std.sim.ClockCtrl.advance(600_000_000_000)
+            let b = ask(live, cache, mut w, client(), "stale.test", gauze.dns.TYPE_A)?
+            assert b.rcode == 0
+            assert first_addr(b) == [198, 51, 100, 1]
+            assert first_ttl(b) == STALE_TTL
+            // A name never seen fails.
+            let c = ask(live, cache, mut w, client(), "never.test", gauze.dns.TYPE_A)?
+            assert c.rcode == gauze.dns.RCODE_SERVFAIL
+        }
+        let st = stats_of(live)
+        assert st.stale == 1 && st.failed == 1
+    }
+}
+
+test "a truncated UDP answer is retried over TCP" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.Truncate)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "big.test", gauze.dns.TYPE_A)?
+            assert a.rcode == 0 && !a.truncated
+            assert first_addr(a) == [198, 51, 100, 1]
+        }
+        assert fake_seen(fake, 0) == 2
+    }
+}
+
+test "an answer with the wrong ID is ignored" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.Spoof)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "spoof.test", gauze.dns.TYPE_A)?
+            assert a.rcode == 0 && first_addr(a) == [198, 51, 100, 1]
+        }
+    }
+}
+
+test "private names go to the router, never to the public upstreams" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(2)?
+        defer Shared.release_mutex(move fake)
+        let s = test_settings(1)
+        let live = live_new(move s)
+        defer Shared.release_mutex(move live)
+        // fake1 plays the router.
+        Shared.with_mutex(live) { mut l => l.gateway = "127.0.0.1:${fake_port(1)}" }
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "printer.local", gauze.dns.TYPE_A)?
+            assert first_addr(a) == [198, 51, 100, 2]
+            let b = ask(live, cache, mut w, client(), "nas", gauze.dns.TYPE_A)?
+            assert first_addr(b) == [198, 51, 100, 2]
+            let c = ask(live, cache, mut w, client(), "20.1.168.192.in-addr.arpa", gauze.dns.TYPE_PTR)?
+            assert c.rcode == 0
+            let d = ask(live, cache, mut w, client(), "public.example", gauze.dns.TYPE_A)?
+            assert first_addr(d) == [198, 51, 100, 1]
+        }
+        assert fake_names(fake, 0) == ["public.example"]
+        assert fake_names(fake, 1) == ["printer.local", "nas", "20.1.168.192.in-addr.arpa"]
+        // Without a router such names do not exist.
+        Shared.with_mutex(live) { mut l =>
+            l.gateway = ""
+            l.settings_rev += 1
+        }
+        provide { FakeNet(fake.share()) } {
+            let e = ask(live, cache, mut w, client(), "scanner.local", gauze.dns.TYPE_A)?
+            assert e.rcode == gauze.dns.RCODE_NXDOMAIN
+        }
+        assert fake_seen(fake, 0) == 1
+    }
+}
+
+test "safe search rewrites to a CNAME with the target's addresses" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, kid(), "www.google.com", gauze.dns.TYPE_A)?
+            assert a.rcode == 0
+            assert a.answers.len() == 2
+            assert a.answers[0].rtype == gauze.dns.TYPE_CNAME && a.answers[0].target == "forcesafesearch.google.com"
+            assert first_addr(a) == [198, 51, 100, 1]
+            // An adult's query is not rewritten.
+            let b = ask(live, cache, mut w, client(), "www.google.com", gauze.dns.TYPE_A)?
+            assert b.answers.len() == 1 && b.answers[0].rtype == gauze.dns.TYPE_A
+        }
+        assert fake_names(fake, 0) == ["forcesafesearch.google.com", "www.google.com"]
+        let ev = recent_of(live)
+        assert ev[0].outcome == gauze.policy.Outcome.Rewritten
+    }
+}
+
+test "negative answers are cached" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.NxDomain)
+        fake_set_ttl(fake, 0, 120)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "nope.test", gauze.dns.TYPE_A)?
+            assert a.rcode == gauze.dns.RCODE_NXDOMAIN
+            let b = ask(live, cache, mut w, client(), "nope.test", gauze.dns.TYPE_A)?
+            assert b.rcode == gauze.dns.RCODE_NXDOMAIN
+        }
+        assert fake_seen(fake, 0) == 1
+    }
+}
+
+test "log mode Off keeps counters but no names or events" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        set_log_mode(live, gauze.config.LogMode.Off)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let _ = ask(live, cache, mut w, client(), "x.blocked.test", gauze.dns.TYPE_A)?
+        let (n_recent, n_pending, n_top, total, clients, top_names) = Shared.with_mutex(live) { l =>
+            let c = l.clients.get_cloned_str("192.168.1.20")
+            let tn: u64 = if c is .Some(cs) { cs.top.len() } else { 99 }
+            (l.recent.len(), l.pending_log.len(), l.stats.top_blocked.len(), l.stats.total, l.clients.len(), tn)
+        }
+        assert n_recent == 0 && n_pending == 0 && n_top == 0
+        assert total == 1 && clients == 1 && top_names == 0
+    }
+}
+
+test "log mode Anonymous strips the client address" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        set_log_mode(live, gauze.config.LogMode.Anonymous)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let _ = ask(live, cache, mut w, client(), "x.blocked.test", gauze.dns.TYPE_A)?
+        let (ev, clients, pending) = Shared.with_mutex(live) { l => (l.recent.clone(), l.clients.len(), l.pending_log.len()) }
+        assert ev.len() == 1 && ev[0].client.is_empty() && ev[0].name == "x.blocked.test"
+        assert clients == 0 && pending == 0
+    }
+}
+
+test "log mode Full also queues events for the disk log" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        set_log_mode(live, gauze.config.LogMode.Full)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let _ = ask(live, cache, mut w, client(), "x.blocked.test", gauze.dns.TYPE_A)?
+        let _ = ask(live, cache, mut w, client(), "gauze.home", gauze.dns.TYPE_A)?
+        let (pending, recent) = Shared.with_mutex(live) { l => (l.pending_log.clone(), l.recent.len()) }
+        assert pending.len() == 2 && recent == 2
+        assert pending[0].client == [192, 168, 1, 20]
+        assert pending[1].outcome == gauze.policy.Outcome.Local
+        // Switching back to Memory forgets the queue.
+        set_log_mode(live, gauze.config.LogMode.Memory)
+        let after: u64 = Shared.with_mutex(live) { l => l.pending_log.len() }
+        assert after == 0
+    }
+}
+
+test "garbage gets FORMERR, responses get nothing, other classes are refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let out = std.bytes.Bytes.new()
+        let junk: Vec<u8> = [0xab, 0xcd, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
+        handle(live, cache, mut w, junk, client(), Transport.Udp, mut out)
+        assert out.len() == 12
+        assert out.byte(0) == 0xab && (out.byte(3) & 0x0f) == gauze.dns.RCODE_FORMERR
+        let resp: Vec<u8> = [0xab, 0xcd, 0x81, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        handle(live, cache, mut w, resp, client(), Transport.Udp, mut out)
+        assert out.len() == 0
+        let tiny: Vec<u8> = [1, 2, 3]
+        handle(live, cache, mut w, tiny, client(), Transport.Udp, mut out)
+        assert out.len() == 0
+        // ANY gets the RFC 8482 answer, not a forward.
+        let a = ask(live, cache, mut w, client(), "example.com", gauze.dns.TYPE_ANY)?
+        assert a.rcode == 0 && a.answers.len() == 1 && a.answers[0].rtype == gauze.dns.TYPE_HINFO
+        let bad: u64 = Shared.with_mutex(live) { l => l.stats.bad }
+        assert bad == 2
+    }
+}
+
+test "upstream answers are relayed with the client's ID and letter case" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let q = std.bytes.Bytes.new()
+            build_query(0x4321, "ExAmple.COM", gauze.dns.TYPE_A, false, false, mut q)?
+            let out = std.bytes.Bytes.new()
+            handle(live, cache, mut w, q, client(), Transport.Udp, mut out)
+            assert gauze.dns.id_of(out) == 0x4321
+            assert gauze.dns.name_at(out, 12)? == "example.com"
+            // Bytes 13.. hold the question name as the client wrote it.
+            assert out.byte(13) == 'E' && out.byte(15) == 'A'
+            // A second ask is answered from the cache with the new case.
+            build_query(0x1111, "example.Com", gauze.dns.TYPE_A, false, false, mut q)?
+            handle(live, cache, mut w, q, client(), Transport.Udp, mut out)
+            assert gauze.dns.id_of(out) == 0x1111
+            assert out.byte(21) == 'C'
+        }
+        assert fake_seen(fake, 0) == 1
+    }
+}
+
+priv fn rebind_count_of(live: view Shared<Mutex<Live>>) -> u64 {
+    Shared.with_mutex(live) { l => l.stats.rebind_blocked }
+}
+
+priv fn all_addrs(a: gauze.dns.Answer) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for r in a.answers {
+        if r.rtype == gauze.dns.TYPE_A || r.rtype == gauze.dns.TYPE_AAAA { v.push(r.rdata.clone()) }
+    }
+    v
+}
+
+test "a public name pointing into the home network answers no data (rebinding)" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_addrs(fake, 0, [[192, 168, 1, 1], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]])
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "evil.example", gauze.dns.TYPE_A)?
+            assert a.rcode == 0 && all_addrs(a).is_empty() && a.authority == 1
+            assert (gauze.dns.flags_of(gauze_answer_bytes(live, cache, mut w, "evil.example")?) & gauze.dns.FLAG_AA) == 0
+            let b = ask(live, cache, mut w, client(), "evil.example", gauze.dns.TYPE_AAAA)?
+            assert b.rcode == 0 && all_addrs(b).is_empty()
+        }
+        // The stripped answer is cached: two upstream questions for three asks.
+        assert fake_seen(fake, 0) == 2
+        assert rebind_count_of(live) == 2
+    }
+}
+
+priv fn gauze_answer_bytes(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, name: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { gauze.dns.Bad } {
+    let q = std.bytes.Bytes.new()
+    build_query(0x1234, name, gauze.dns.TYPE_A, false, false, mut q)?
+    let out = std.bytes.Bytes.new()
+    handle(live, cache, mut w, q, client(), Transport.Udp, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "rebinding protection keeps the public addresses and the CNAME chain" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(2)?
+        defer Shared.release_mutex(move fake)
+        fake_set_addrs(fake, 0, [[10, 1, 2, 3], [198, 51, 100, 9], [127, 0, 0, 1]])
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "mixed.example", gauze.dns.TYPE_A)?
+            assert all_addrs(a) == [[198, 51, 100, 9]]
+            fake_set(fake, 0, FakeMode.Cname)
+            fake_set_addrs(fake, 0, [[100, 64, 0, 1], [203, 0, 113, 7]])
+            let b = ask(live, cache, mut w, client(), "www.cdn-user.example", gauze.dns.TYPE_A)?
+            assert b.answers.len() == 2
+            assert b.answers[0].rtype == gauze.dns.TYPE_CNAME && b.answers[0].target == "edge.cdn.test"
+            assert all_addrs(b) == [[203, 0, 113, 7]]
+            // Mapped IPv4 and link-local IPv6 go too; a public IPv6 stays.
+            fake_set(fake, 0, FakeMode.Answer)
+            fake_set_addrs(fake, 0, [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 0, 1], [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], std.slice.to_vec(FAKE_V6)])
+            let c = ask(live, cache, mut w, client(), "v6.example", gauze.dns.TYPE_AAAA)?
+            assert all_addrs(c) == [std.slice.to_vec(FAKE_V6)]
+        }
+        assert rebind_count_of(live) == 3
+    }
+}
+
+test "rebinding exemptions: rebind_allow, the allow lists, plex.direct and the router" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(2)?
+        defer Shared.release_mutex(move fake)
+        fake_set_addrs(fake, 0, [[192, 168, 1, 40]])
+        fake_set_addrs(fake, 1, [[192, 168, 1, 50]])
+        let s = test_settings(1)
+        s.rebind_allow = ["NAS.example.net"]
+        s.allow = ["home-vpn.example"]
+        for i in 0..s.profiles.len() {
+            if s.profiles[i].id == "kids" { s.profiles[i].allow = ["school-lan.example"] }
+        }
+        let live = live_new(move s)
+        defer Shared.release_mutex(move live)
+        Shared.with_mutex(live) { mut l => l.gateway = "127.0.0.1:${fake_port(1)}" }
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let lan: Vec<Vec<u8>> = [[192, 168, 1, 40]]
+            assert all_addrs(ask(live, cache, mut w, client(), "box.nas.example.net", gauze.dns.TYPE_A)?) == lan
+            assert all_addrs(ask(live, cache, mut w, client(), "home-vpn.example", gauze.dns.TYPE_A)?) == lan
+            assert all_addrs(ask(live, cache, mut w, client(), "1-2-3-4.abc.plex.direct", gauze.dns.TYPE_A)?) == lan
+            // A profile's own allow list: exempt for that profile only, whoever asks first.
+            assert all_addrs(ask(live, cache, mut w, client(), "school-lan.example", gauze.dns.TYPE_A)?).is_empty()
+            assert all_addrs(ask(live, cache, mut w, kid(), "school-lan.example", gauze.dns.TYPE_A)?) == lan
+            assert all_addrs(ask(live, cache, mut w, client(), "school-lan.example", gauze.dns.TYPE_A)?).is_empty()
+            // Names under an exempt one's sibling are not exempt.
+            assert all_addrs(ask(live, cache, mut w, client(), "notnas.example.net", gauze.dns.TYPE_A)?).is_empty()
+            // Private names go to the router and keep their LAN addresses.
+            let r: Vec<Vec<u8>> = [[192, 168, 1, 50]]
+            assert all_addrs(ask(live, cache, mut w, client(), "printer.local", gauze.dns.TYPE_A)?) == r
+        }
+        assert rebind_count_of(live) == 2
+    }
+}
+
+priv fn rcode_for(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, from: std.sys.SocketAddr, transport: Transport) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { gauze.dns.Bad } {
+    let q = std.bytes.Bytes.new()
+    build_query(0x1234, "x.blocked.test", gauze.dns.TYPE_A, false, false, mut q)?
+    let out = std.bytes.Bytes.new()
+    handle(live, cache, mut w, q, from, transport, mut out)
+    gauze.dns.rcode_of(out)
+}
+
+/// The raw reply `handle` gives a blocked-name query from `from`.
+priv fn reply_for(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, from: std.sys.SocketAddr, transport: Transport) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { gauze.dns.Bad } {
+    let q = std.bytes.Bytes.new()
+    build_query(0x1234, "x.blocked.test", gauze.dns.TYPE_A, false, false, mut q)?
+    let out = std.bytes.Bytes.new()
+    handle(live, cache, mut w, q, from, transport, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// An empty answer with TC set (header and question only).
+priv fn is_slip(r: [u8]) -> bool {
+    r.len() > 12 && gauze.dns.is_truncated(r) && gauze.dns.rcode_of(r) == 0 && r[6] == 0 && r[7] == 0
+}
+
+test "a client over its UDP rate gets TC or silence until its bucket refills" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        Shared.with_mutex(live) { mut l => l.gateway = "192.168.1.1:53" }
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, rate_qps: 10, rate_burst: 20 })
+        defer Worker.close(move w)
+        for _ in 0..20 { assert rcode_for(live, cache, mut w, client(), Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN }
+        // Over the limit: every other query gets an empty truncated answer, the rest nothing.
+        let a = reply_for(live, cache, mut w, client(), Transport.Udp)?
+        let b = reply_for(live, cache, mut w, client(), Transport.Udp)?
+        assert is_slip(a) && b.is_empty()
+        // Another device is not affected, nor is TCP, the router or this machine.
+        assert rcode_for(live, cache, mut w, kid(), Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+        assert rcode_for(live, cache, mut w, client(), Transport.Tcp)? == gauze.dns.RCODE_NXDOMAIN
+        let router = std.sys.SocketAddr.parse("192.168.1.1:5353")?
+        let me = std.sys.SocketAddr.parse("192.168.1.5:5353")?
+        for _ in 0..50 {
+            assert rcode_for(live, cache, mut w, router, Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+            assert rcode_for(live, cache, mut w, me, Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+            assert rcode_for(live, cache, mut w, std.sys.SocketAddr.localhost(5000), Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+        }
+        // Half a second refills 5 queries.
+        std.sim.ClockCtrl.advance(500_000_000)
+        for _ in 0..5 { assert rcode_for(live, cache, mut w, client(), Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN }
+        let c = reply_for(live, cache, mut w, client(), Transport.Udp)?
+        assert is_slip(c) || c.is_empty()
+        let (limited, total) = Shared.with_mutex(live) { l => (l.stats.rate_limited, l.stats.total) }
+        assert limited == 3
+        assert total == 20 + 1 + 1 + 150 + 5
+    }
+}
+
+test "rate limit 0 means no limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { rate_qps: 0, rate_burst: 1 })
+        defer Worker.close(move w)
+        for _ in 0..100 { assert rcode_for(live, cache, mut w, client(), Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN }
+    }
+}
+
+test "safe-search rewrites keep only the target's own chain" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_addrs(fake, 0, [[198, 51, 100, 77]])
+        // The upstream slips in an unrelated record (cache poisoning attempt).
+        fake_set_cname(fake, 0, "edge.cdn.test", [gauze.dns.Record { name: "bank.example", rtype: gauze.dns.TYPE_A, class: 1, ttl: 300, rdata: [6, 6, 6, 6], target: "" }])
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, kid(), "www.google.com", gauze.dns.TYPE_A)?
+            assert a.rcode == 0
+            assert a.answers[0].rtype == gauze.dns.TYPE_CNAME && a.answers[0].target == "forcesafesearch.google.com"
+            assert all_addrs(a) == [[198, 51, 100, 77]]
+            for r in a.answers { assert r.name != "bank.example" }
+            assert a.answers.len() == 3
+        }
+    }
+}
+
+test "a name that CNAMEs to a blocked name is blocked (CNAME cloaking)" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_addrs(fake, 0, [[198, 51, 100, 8]])
+        fake_set_cname(fake, 0, "t.tracker.blocked.test", [])
+        let s = test_settings(1)
+        s.allow = ["shop.example"]
+        for i in 0..s.profiles.len() {
+            if s.profiles[i].id == "kids" { s.profiles[i].block = ["games.test"] }
+        }
+        let live = live_new(move s)
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "metrics.news.example", gauze.dns.TYPE_A)?
+            assert a.rcode == gauze.dns.RCODE_NXDOMAIN
+            // From the cache too.
+            let b = ask(live, cache, mut w, client(), "metrics.news.example", gauze.dns.TYPE_A)?
+            assert b.rcode == gauze.dns.RCODE_NXDOMAIN
+            // An allow rule for the name itself wins.
+            let c = ask(live, cache, mut w, client(), "shop.example", gauze.dns.TYPE_A)?
+            assert c.rcode == 0 && all_addrs(c) == [[198, 51, 100, 8]]
+            // A block for one profile only: the adult's cached answer is re-checked for the kid.
+            fake_set_cname(fake, 0, "cdn.games.test", [])
+            let d = ask(live, cache, mut w, client(), "play.example", gauze.dns.TYPE_A)?
+            assert d.rcode == 0 && all_addrs(d) == [[198, 51, 100, 8]]
+            let e = ask(live, cache, mut w, kid(), "play.example", gauze.dns.TYPE_A)?
+            assert e.rcode == gauze.dns.RCODE_NXDOMAIN
+        }
+        assert fake_seen(fake, 0) == 3
+        let st = stats_of(live)
+        assert st.blocked == 3
+        let ev = recent_of(live)
+        assert ev[0].outcome == gauze.policy.Outcome.Blocked && ev[0].name == "metrics.news.example"
+        assert ev[0].reason == gauze.policy.Reason.UserBlock
+        assert ev[4].outcome == gauze.policy.Outcome.Blocked && ev[4].name == "play.example"
+    }
+}
+
+test "clients outside the home are refused unless allowed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        Shared.with_mutex(live) { mut l => l.self_addrs = [[192, 168, 1, 5], [0x2a, 0x00, 0x23, 0xc7, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 5]] }
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, rate_qps: 10, rate_burst: 5 })
+        defer Worker.close(move w)
+        let outsider = std.sys.SocketAddr.parse("203.0.113.9:4000")?
+        let neighbour_v6 = std.sys.SocketAddr.parse("[2a00:23c7:1234:5678::99]:4000")?
+        let far_v6 = std.sys.SocketAddr.parse("[2a00:23c7:1234:9999::99]:4000")?
+        assert rcode_for(live, cache, mut w, outsider, Transport.Udp)? == gauze.dns.RCODE_REFUSED
+        assert rcode_for(live, cache, mut w, outsider, Transport.Tcp)? == gauze.dns.RCODE_REFUSED
+        assert rcode_for(live, cache, mut w, far_v6, Transport.Udp)? == gauze.dns.RCODE_REFUSED
+        assert rcode_for(live, cache, mut w, neighbour_v6, Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+        // Over the rate, not even REFUSED goes back.
+        for _ in 0..10 { let _ = rcode_for(live, cache, mut w, outsider, Transport.Udp)? }
+        let q = std.bytes.Bytes.new()
+        build_query(1, "x.blocked.test", 1, false, false, mut q)?
+        let out = std.bytes.Bytes.new()
+        handle(live, cache, mut w, q, outsider, Transport.Udp, mut out)
+        assert out.len() == 0
+        let (refused, total) = Shared.with_mutex(live) { l => (l.stats.refused_public, l.stats.total) }
+        assert refused == 14 && total == 1
+        // The setting opens it up.
+        Shared.with_mutex(live) { mut l =>
+            let s = l.settings.clone()
+            s.allow_public_clients = true
+            let _ = l.apply_settings(move s)
+        }
+        assert rcode_for(live, cache, mut w, std.sys.SocketAddr.parse("198.18.0.1:4000")?, Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN
+    }
+}
+
+// ---- review findings, fixed ----
+
+test "REVIEW spoofing a kid's address can't lock the kid out: TC or silence on UDP, TCP still answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, rate_qps: 10, rate_burst: 20 })
+        defer Worker.close(move w)
+        let spoof = std.sys.SocketAddr.parse("10.0.0.7:1")?
+        for _ in 0..25 { let _ = reply_for(live, cache, mut w, spoof, Transport.Udp)? }
+        // Never REFUSED: an empty truncated answer (or nothing), so the kid's device moves to TCP.
+        let r1 = reply_for(live, cache, mut w, kid(), Transport.Udp)?
+        let r2 = reply_for(live, cache, mut w, kid(), Transport.Udp)?
+        assert (is_slip(r1) && r2.is_empty()) || (r1.is_empty() && is_slip(r2))
+        assert rcode_for(live, cache, mut w, kid(), Transport.Tcp)? == gauze.dns.RCODE_NXDOMAIN
+    }
+}
+
+test "REVIEW 4096 spoofed addresses don't reset a limited client's bucket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, rate_qps: 10, rate_burst: 20 })
+        defer Worker.close(move w)
+        for _ in 0..20 { let _ = rcode_for(live, cache, mut w, client(), Transport.Udp)? }
+        let over = reply_for(live, cache, mut w, client(), Transport.Udp)?
+        assert is_slip(over)
+        let answered: u64 = 0
+        for i in 0..5000u64 {
+            let a = std.sys.SocketAddr.parse("10.9.${i / 256}.${i % 256}:9")?
+            if rcode_for(live, cache, mut w, a, Transport.Udp)? == gauze.dns.RCODE_NXDOMAIN { answered += 1 }
+        }
+        // The client is still limited; the flood beyond the table shared one bucket.
+        let r = reply_for(live, cache, mut w, client(), Transport.Udp)?
+        assert r.is_empty() || is_slip(r)
+        assert answered < RATE_CLIENTS_MAX + 20
+        let (n, nr) = Shared.with_mutex(live) { l => (l.clients.len(), l.rate.len()) }
+        assert n <= CLIENTS_MAX && nr <= RATE_CLIENTS_MAX
+    }
+}
+
+test "REVIEW silent upstreams: a miss is bounded by the query deadline, and once all are down misses fail fast" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(2)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.Silent)
+        fake_set(fake, 1, FakeMode.Silent)
+        let live = live_new(test_settings(2))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig {})
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            // Two tries of 1.2 s, inside the 3 s query deadline.
+            for n in ["a.test", "b.test", "c.test"] {
+                let t0 = std.sys.Clock.now()
+                let a = ask(live, cache, mut w, client(), n, gauze.dns.TYPE_A)?
+                let dt = std.sys.Clock.now() - t0
+                assert a.rcode == gauze.dns.RCODE_SERVFAIL
+                assert dt >= 2_400_000_000 && dt <= 3_100_000_000
+            }
+            // Both are down now. One query probes; the ones after it fail at once.
+            let t1 = std.sys.Clock.now()
+            let _ = ask(live, cache, mut w, client(), "d.test", gauze.dns.TYPE_A)?
+            let t2 = std.sys.Clock.now()
+            assert t2 - t1 >= 2_400_000_000
+            let e = ask(live, cache, mut w, client(), "e.test", gauze.dns.TYPE_A)?
+            assert e.rcode == gauze.dns.RCODE_SERVFAIL
+            assert std.sys.Clock.now() - t2 < 50_000_000
+            // The next probe finds the first one back.
+            fake_set(fake, 0, FakeMode.Answer)
+            std.sim.ClockCtrl.advance(3_000_000_000)
+            let f = ask(live, cache, mut w, client(), "f.test", gauze.dns.TYPE_A)?
+            assert first_addr(f) == [198, 51, 100, 1]
+            let g = ask(live, cache, mut w, client(), "g.test", gauze.dns.TYPE_A)?
+            assert first_addr(g) == [198, 51, 100, 1]
+        }
+        let shed: u64 = Shared.with_mutex(live) { l => l.stats.shed }
+        assert shed == 1
+    }
+}
+
+test "REVIEW a client at its miss cap is answered stale or SERVFAIL without waiting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_ttl(fake, 0, 60)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let _ = ask(live, cache, mut w, client(), "old.test", gauze.dns.TYPE_A)?
+            std.sim.ClockCtrl.advance(120_000_000_000)
+            // This client is already at its miss cap elsewhere.
+            Shared.with_mutex(live) { mut l => for _ in 0..4 { let _ = miss_begin(mut l, "192.168.1.20", test_cfg()) } }
+            let a = ask(live, cache, mut w, client(), "old.test", gauze.dns.TYPE_A)?
+            assert a.rcode == 0 && first_ttl(a) == STALE_TTL
+            let b = ask(live, cache, mut w, client(), "new.test", gauze.dns.TYPE_A)?
+            assert b.rcode == gauze.dns.RCODE_SERVFAIL
+            // Another device isn't held back.
+            let c = ask(live, cache, mut w, kid(), "new.test", gauze.dns.TYPE_A)?
+            assert c.rcode == 0
+            // The house-wide cap (workers - 4 = 12 by default).
+            Shared.with_mutex(live) { mut l =>
+                for i in 0..20u64 { let _ = miss_begin(mut l, "10.1.1.${i}", test_cfg()) }
+                assert l.misses_total == 4 + 12 - 4
+            }
+        }
+        assert fake_seen(fake, 0) == 2
+        let shed: u64 = Shared.with_mutex(live) { l => l.stats.shed }
+        assert shed == 2
+    }
+}
+
+test "REVIEW miss counters return to zero" {
+    let l = Live.new(gauze.config.defaults(), 0)
+    let cfg = ServerConfig { workers: 6, misses_per_client: 2 }
+    assert miss_begin(mut l, "a", cfg) && miss_begin(mut l, "a", cfg) && !miss_begin(mut l, "a", cfg)
+    assert !miss_begin(mut l, "b", cfg)
+    miss_end(mut l, "a")
+    assert miss_begin(mut l, "b", cfg)
+    miss_end(mut l, "a")
+    miss_end(mut l, "b")
+    assert l.misses_total == 0 && l.misses.is_empty()
+}
+
+test "REVIEW a stream of wrong answers can't hold a worker past the deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set(fake, 0, FakeMode.Flood)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        // Time moves 1 ms per clock read (no sleeps happen while packets keep coming).
+        std.sim.ClockCtrl.set_step(1_000_000)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "flood.test", gauze.dns.TYPE_A)?
+            assert a.rcode == gauze.dns.RCODE_SERVFAIL
+        }
+        std.sim.ClockCtrl.set_step(0)
+    }
+}
+
+test "REVIEW profile allow-listed names are cached normally when nothing was stripped" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let s = test_settings(1)
+        for i in 0..s.profiles.len() {
+            if s.profiles[i].id == "kids" { s.profiles[i].allow = ["school.example"] }
+        }
+        let live = live_new(move s)
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            for _ in 0..5 { let _ = ask(live, cache, mut w, kid(), "www.school.example", gauze.dns.TYPE_A)? }
+        }
+        assert fake_seen(fake, 0) == 1
+    }
+}
+
+test "REVIEW log mode Off: long-expired names leave memory, rate buckets are forgotten" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let _ = ask(live, cache, mut w, client(), "secret.example", gauze.dns.TYPE_A)?
+        }
+        let buckets: u64 = Shared.with_mutex(live) { l => l.rate.len() }
+        assert buckets == 1
+        set_log_mode(live, gauze.config.LogMode.Off)
+        let after: u64 = Shared.with_mutex(live) { l => l.rate.len() }
+        assert after == 0
+        // Past expiry plus the 24 h stale window: the next lookup's sweep removes it.
+        std.sim.ClockCtrl.advance(200_000_000_000_000)
+        provide { FakeNet(fake.share()) } {
+            let _ = ask(live, cache, mut w, client(), "other.example", gauze.dns.TYPE_A)?
+        }
+        let n: u64 = Shared.with_mutex(cache) { c => c.len() }
+        assert n == 1
+    }
+}
+
+test "REVIEW TTLs sent to clients are capped at max_ttl" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let fake = fake_new(1)?
+        defer Shared.release_mutex(move fake)
+        fake_set_ttl(fake, 0, 604800)
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, max_ttl: 3600 })
+        defer Worker.close(move w)
+        provide { FakeNet(fake.share()) } {
+            let a = ask(live, cache, mut w, client(), "long.example", gauze.dns.TYPE_A)?
+            assert first_ttl(a) == 3600
+            std.sim.ClockCtrl.advance(10_000_000_000)
+            let b = ask(live, cache, mut w, client(), "long.example", gauze.dns.TYPE_A)?
+            assert first_ttl(b) == 3590
+        }
+    }
+}
+
+test "REVIEW outsiders and rate-limited clients get no FORMERR, NOTIMP or version replies" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), ServerConfig { upstream_timeout_ms: 300, rate_qps: 10, rate_burst: 2 })
+        defer Worker.close(move w)
+        let junk: Vec<u8> = [0xab, 0xcd, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
+        let outsider = std.sys.SocketAddr.parse("203.0.113.9:4000")?
+        let out = std.bytes.Bytes.new()
+        handle(live, cache, mut w, junk, outsider, Transport.Udp, mut out)
+        assert out.len() == 12 && (out.byte(3) & 0x0f) == gauze.dns.RCODE_REFUSED
+        // A home client gets FORMERR while under its rate, then nothing / TC-less silence.
+        handle(live, cache, mut w, junk, client(), Transport.Udp, mut out)
+        assert (out.byte(3) & 0x0f) == gauze.dns.RCODE_FORMERR
+        handle(live, cache, mut w, junk, client(), Transport.Udp, mut out)
+        handle(live, cache, mut w, junk, client(), Transport.Udp, mut out)
+        assert out.len() == 0
+        // Over the rate, a well-formed query that would get a short reply gets none either.
+        let v = std.bytes.Bytes.new()
+        build_query(9, "x.test", gauze.dns.TYPE_A, false, false, mut v)?
+        handle(live, cache, mut w, v, client(), Transport.Udp, mut out)
+        assert out.len() == 0 || is_slip(std.bytes.Bytes.into_vec(move out))
+    }
+}

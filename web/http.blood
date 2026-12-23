@@ -1,0 +1,404 @@
+/// A deliberately small HTTP/1.1 reader and writer for the dashboard: request line and headers
+/// with strict limits, `Content-Length` bodies only, keep-alive, and responses with the security
+/// headers every page needs. Pure functions over bytes, so hostile input is easy to test.
+namespace gauze.web
+
+/// Largest request head (request line plus headers) accepted.
+pub const MAX_HEAD: u64 = 8192
+/// Most header lines accepted in one request.
+pub const MAX_HEADERS: u64 = 64
+
+/// One header. `name` is lower-cased; `value` has surrounding spaces removed.
+@derive(std.Eq, std.Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// A parsed request. `path` is the raw path (no query string, not percent-decoded); `query` is
+/// the raw text after `?` (may be empty). `client` is the peer's address, without the port.
+@derive(std.Show)
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub client: str = ""
+    /// HTTP/1.0 without `Connection: keep-alive`, or `Connection: close`.
+    pub close: bool = false
+    /// An HTTP/1.0 request (which may leave out `Host`).
+    pub http10: bool = false
+}
+
+/// The outcome of reading a request head from the start of a buffer.
+pub enum Head {
+    /// More bytes needed (no blank line yet, and still under the limit).
+    Incomplete
+    /// The request is unacceptable; answer `status` with `message` and close.
+    Bad { status: u16, message: str }
+    /// A whole head: the request (without its body), the head's length in bytes and the body
+    /// length promised by `Content-Length`.
+    Done { req: Request, head_len: u64, body_len: u64 }
+}
+
+/// A response. `headers` are extra headers (the writer adds Content-Type, Content-Length,
+/// Connection, Date-free security headers).
+pub struct Response {
+    pub status: u16
+    pub content_type: str = "application/json; charset=utf-8"
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+/// The value of the first header called `name` (lower-case), or `.None`.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if h.name == name {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// The raw value of query parameter `key` (percent-decoded, `+` as space), or `.None`.
+pub fn Request.param(r: Request, key: str) -> Option<str> {
+    query_param(r.query, key)
+}
+
+/// Finds `key` in a query string `a=1&b=2`; the value is percent-decoded (`+` is a space).
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for part in query.split("&") {
+        let eq = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let k = percent_decode(part[0..eq], true)
+        if k == key {
+            if eq >= part.len() {
+                return .Some("")
+            }
+            return .Some(percent_decode(part[eq + 1..], true))
+        }
+    }
+    .None
+}
+
+/// Percent-decodes `s`; invalid escapes are kept as written, invalid UTF-8 is replaced.
+/// `plus_space` turns `+` into a space (query strings).
+pub fn percent_decode(s: str, plus_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let c = s.byte(i)
+        if c == '%' && i + 2 < n {
+            let hi = std.enc.hex_nibble(s.byte(i + 1))
+            let lo = std.enc.hex_nibble(s.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(h * 16 + l)
+                continue(i + 3)
+            }
+            out.push_byte(c)
+            continue(i + 1)
+        }
+        if c == '+' && plus_space {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        continue(i + 1)
+    }
+    out.into_str_lossy()
+}
+
+/// Is `c` allowed in a header name (an RFC 9110 token character)?
+priv fn is_tchar(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// Is `c` allowed in a header value (visible ASCII, space, tab, or obs-text)?
+priv fn is_value_char(c: u8) -> bool {
+    c == '\t' || (c >= 32 && c != 127)
+}
+
+/// Finds the end of the head: the index just past the first empty line (`\r\n\r\n` or `\n\n`),
+/// or `.None`.
+priv fn head_end(buf: [u8], limit: u64) -> Option<u64> {
+    let n = if buf.len() < limit { buf.len() } else { limit }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break .None
+        }
+        if buf[i] == '\n' {
+            if i + 1 < buf.len() && buf[i + 1] == '\n' {
+                break .Some(i + 2)
+            }
+            if i + 2 < buf.len() && buf[i + 1] == '\r' && buf[i + 2] == '\n' {
+                break .Some(i + 3)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Reads a request head from the start of `buf`. Never traps on any input.
+pub fn parse_head(buf: [u8], max_body: u64) -> Head {
+    let end_opt = head_end(buf, MAX_HEAD)
+    let .Some(end) = end_opt else {
+        if buf.len() >= MAX_HEAD {
+            return .Bad { status: 431, message: "Request headers are too large." }
+        }
+        // A client that starts with an empty line (allowed once by RFC 9112) is fine; anything
+        // else simply needs more bytes.
+        return .Incomplete
+    }
+    let text = std.text.from_utf8_lossy(buf[0..end])
+    let lines = text.split("\n")
+    let first: str = ""
+    let first_at = loop (i: u64 = 0) {
+        if i >= lines.len() {
+            break lines.len()
+        }
+        let l = lines[i].trim_end()
+        if !l.is_empty() {
+            first = l
+            break i
+        }
+        if i >= 1 {
+            break lines.len()
+        }
+        continue(i + 1)
+    }
+    if first.is_empty() {
+        return .Bad { status: 400, message: "Empty request." }
+    }
+    let parts = first.split(" ")
+    if parts.len() != 3 {
+        return .Bad { status: 400, message: "Malformed request line." }
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || method.len() > 16 {
+        return .Bad { status: 400, message: "Malformed method." }
+    }
+    for i in 0..method.len() {
+        if !std.text.is_ascii_upper(method.byte(i)) {
+            return .Bad { status: 400, message: "Malformed method." }
+        }
+    }
+    let http10 = version == "HTTP/1.0"
+    if version != "HTTP/1.1" && !http10 {
+        return .Bad { status: 505, message: "Only HTTP/1.1 is supported." }
+    }
+    if target.is_empty() || target.byte(0) != '/' {
+        return .Bad { status: 400, message: "Malformed request target." }
+    }
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        if c <= 32 || c >= 127 {
+            return .Bad { status: 400, message: "Malformed request target." }
+        }
+    }
+    let q = try { target.find("?")? } catch { std.NotFound {} => target.len() }
+    let path: str = target[0..q].clone()
+    let query: str = if q < target.len() { target[q + 1..].clone() } else { "" }
+    let headers: Vec<Header> = []
+    let content_length: Option<u64> = .None
+    let close = http10
+    let hosts: u64 = 0
+    for i in first_at + 1..lines.len() {
+        let raw = lines[i]
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() {
+            break
+        }
+        let c0 = line.byte(0)
+        if c0 == ' ' || c0 == '\t' {
+            return .Bad { status: 400, message: "Folded headers are not supported." }
+        }
+        let colon = try { line.find(":")? } catch { std.NotFound {} => 0 }
+        if colon == 0 {
+            return .Bad { status: 400, message: "Malformed header." }
+        }
+        for k in 0..colon {
+            if !is_tchar(line.byte(k)) {
+                return .Bad { status: 400, message: "Malformed header name." }
+            }
+        }
+        for k in colon + 1..line.len() {
+            if !is_value_char(line.byte(k)) {
+                return .Bad { status: 400, message: "Malformed header value." }
+            }
+        }
+        if headers.len() >= MAX_HEADERS {
+            return .Bad { status: 431, message: "Too many headers." }
+        }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..].clone().trim()
+        if name == "transfer-encoding" {
+            return .Bad { status: 501, message: "Chunked uploads are not supported." }
+        }
+        if name == "content-length" {
+            let n = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return .Bad { status: 400, message: "Malformed Content-Length." },
+                std.Overflow {} => return .Bad { status: 413, message: "The request is too large." },
+            }
+            for k in 0..value.len() {
+                if !std.text.is_ascii_digit(value.byte(k)) {
+                    return .Bad { status: 400, message: "Malformed Content-Length." }
+                }
+            }
+            if content_length is .Some(prev) && prev != n {
+                return .Bad { status: 400, message: "Conflicting Content-Length." }
+            }
+            content_length = .Some(n)
+        }
+        if name == "host" {
+            hosts += 1
+        }
+        if name == "connection" {
+            let v = std.text.ascii_lower_str(value)
+            if v.contains("close") {
+                close = true
+            } else if v.contains("keep-alive") {
+                close = false
+            }
+        }
+        headers.push(Header { name, value })
+    }
+    if hosts > 1 || (hosts == 0 && !http10) {
+        return .Bad { status: 400, message: "Exactly one Host header is needed." }
+    }
+    let body_len = content_length ?? 0
+    if body_len > max_body {
+        return .Bad { status: 413, message: "The request is too large." }
+    }
+    .Done { req: Request { method, path, query, headers, body: [], close, http10 }, head_len: end, body_len }
+}
+
+/// The reason phrase for the statuses Gauze sends.
+pub fn status_text(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        421 => "Misdirected Request",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+/// The Content-Security-Policy every response carries.
+pub const CSP: str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// Writes `resp` as an HTTP/1.1 response into `out`. `head_only` leaves the body out (HEAD)
+/// while keeping its Content-Length; `close` adds `Connection: close`.
+pub fn write_response(resp: Response, head_only: bool, close: bool, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(" ")
+    out.push_str(status_text(resp.status))
+    out.push_str("\r\n")
+    if !resp.content_type.is_empty() {
+        out.push_str("Content-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\n")
+    out.push_str("Content-Security-Policy: ")
+    out.push_str(CSP)
+    out.push_str("\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n")
+    let has_cache = false
+    for h in resp.headers {
+        if h.name == "cache-control" {
+            has_cache = true
+        }
+        out.push_str(display_name(h.name))
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !has_cache {
+        out.push_str("Cache-Control: no-store\r\n")
+    }
+    if close {
+        out.push_str("Connection: close\r\n")
+    } else {
+        out.push_str("Connection: keep-alive\r\n")
+    }
+    out.push_str("\r\n")
+    if !head_only {
+        out.push_bytes(resp.body)
+    }
+}
+
+/// `content-type` -> `Content-Type`.
+priv fn display_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let up = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if up {
+            out.push_byte(std.text.ascii_upper(c))
+        } else {
+            out.push_byte(c)
+        }
+        up = c == '-'
+    }
+    out.into_str_lossy()
+}
+
+/// A JSON response with `body` (already JSON text).
+pub fn json_response(status: u16, body: str) -> Response {
+    Response { status, body: std.bytes.of_str(body) }
+}
+
+/// The error body `{"error": message}` with `status`.
+pub fn error_response(status: u16, message: str) -> Response {
+    json_response(status, error_json(message, ""))
+}
+
+/// `{"error": message}` (plus `"field"` when not empty).
+pub fn error_json(message: str, field: str) -> str {
+    let out = "{\"error\":"
+    out.push(json_str(message))
+    if !field.is_empty() {
+        out.push(",\"field\":")
+        out.push(json_str(field))
+    }
+    out.push("}")
+    out
+}
+
+/// `s` as a JSON string literal.
+pub fn json_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Adds header `name: value` to `r`.
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    let out = r
+    out.headers.push(Header { name: name.clone(), value: value.clone() })
+    out
+}

@@ -1,0 +1,96 @@
+name: Something isn't working
+description: Gauze misbehaves, crashes, won't install or blocks the wrong thing.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. If a website or app simply stopped working, the shorter
+        **"A site broke"** form is quicker. Found a security problem? Please don't post it here:
+        use **Security › Report a vulnerability** instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Gauze version
+      description: The output of `gauze version`.
+      placeholder: gauze 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: What Gauze runs on
+      options:
+        - Raspberry Pi 5
+        - Raspberry Pi 4
+        - Other Raspberry Pi
+        - Linux PC or server (x86-64)
+        - Other Linux (arm64)
+        - Mac (Apple silicon)
+        - Docker
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: Raspberry Pi OS Bookworm (64-bit) / Ubuntu 24.04 / macOS 15.2
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed it
+      options:
+        - The one-line install script
+        - Downloaded a release binary
+        - Docker
+        - Built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How your house uses Gauze
+      options:
+        - Router's DNS setting points at Gauze
+        - Takeover mode (Gauze hands out addresses)
+        - Only some devices point at Gauze
+        - Not set up yet
+    validations:
+      required: true
+  - type: input
+    id: router
+    attributes:
+      label: Router make and model
+      placeholder: BT Smart Hub 2 / Virgin Media Hub 5 / Netgear Orbi RBR750
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Step by step, as exactly as you can.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to happen
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `sudo gauze status`
+      description: |
+        **Before pasting, remove anything personal**: the "Setup code" line if there is one,
+        your public IP address, and device or network names you'd rather not share. Never paste
+        your dashboard password or session cookies.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Anything else (logs, screenshots)
+      description: |
+        Linux: `journalctl -u gauze --since "1 hour ago"`. macOS: `/Library/Logs/Gauze.log`.
+        Logs can contain the setup code and device names: please check before pasting.

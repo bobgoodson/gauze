@@ -1,0 +1,32 @@
+# Code owners. With branch protection's "Require review from Code Owners" (scripts/protect-main.sh),
+# a pull request touching an owned path can't merge without Bob's approval, whatever any bot
+# decides. The LAST matching line wins, so the order below matters.
+
+# Everything is Bob's by default (named explicitly for the sensitive parts).
+*                               @bobgoodson
+/core/                          @bobgoodson
+/web/*.blood                    @bobgoodson
+/dns/                           @bobgoodson
+/peer/                          @bobgoodson
+/store/                         @bobgoodson
+/vendor/                        @bobgoodson
+/tests/privacy_probe.sh         @bobgoodson
+/workspace.blood                @bobgoodson
+**/package.blood                @bobgoodson
+/.github/                       @bobgoodson
+/.opencode/                     @bobgoodson
+/scripts/                       @bobgoodson
+/SECURITY.md                    @bobgoodson
+/AGENTS.md                      @bobgoodson
+
+# The low-risk paths the maintainer bot may merge on its own. A line with no owner un-owns the
+# path; scripts/maintainer/risk.py then checks, line by line, that a change really is low risk
+# (wording only, docs without commands or outside links, added domains only).
+/docs/**/*.md
+/web/ui/app.js
+/web/ui/index.html
+/web/assets.blood
+/filter/tables.blood
+
+# Back to Bob (after the docs line above on purpose).
+/docs/MAINTAINER.md             @bobgoodson

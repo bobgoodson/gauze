@@ -1,0 +1,895 @@
+/// Family endpoints: profiles, devices, services, pause/resume, allow/block and the house-wide
+/// switch. Every change is made to a copy of the settings inside the `Live` lock and applied with
+/// `Live.apply_settings`, which validates it and recompiles the policy.
+namespace gauze.web
+
+@derive(std.Json)
+pub struct ScheduleJ {
+    pub id: str
+    pub name: str
+    pub enabled: bool
+    pub days: u64
+    pub start_min: u64
+    pub end_min: u64
+    pub action: str
+    pub categories: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ProfileJ {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub categories: Vec<str>
+    pub services: Vec<str>
+    pub safe_search: bool
+    pub youtube: str
+    pub block_bypass: bool
+    pub schedules: Vec<ScheduleJ>
+    pub allow: Vec<str>
+    pub block: Vec<str>
+    pub paused_until: u64
+    pub disabled_until: u64
+    pub state: str
+    pub devices: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ProfilesJ {
+    pub default_profile: str
+    pub categories: Vec<Category>
+    pub profiles: Vec<ProfileJ>
+}
+
+@derive(std.Json)
+pub struct DeviceJ {
+    pub id: str
+    pub name: str
+    pub mac: str
+    pub ips: Vec<str>
+    pub profile: str
+    pub icon: str
+    pub known: bool
+    pub assigned: bool
+    pub first_seen: u64
+    pub last_seen: u64
+    pub queries: u64
+    pub blocked: u64
+    pub activity: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct DevicesJ {
+    pub default_profile: str
+    pub devices: Vec<DeviceJ>
+}
+
+@derive(std.Json)
+pub struct ServiceJ {
+    pub id: str
+    pub name: str
+    pub domains: u64
+    pub blocked_by: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ServicesJ {
+    pub services: Vec<ServiceJ>
+}
+
+@derive(std.Json)
+pub struct NameRuleJ {
+    pub ok: bool
+    pub name: str
+    pub profile: str
+    pub list: str
+}
+
+@derive(std.Json)
+pub struct ProtectionJ {
+    pub protection: str
+    pub paused_until: u64
+}
+
+pub fn kind_text(k: gauze.config.ProfileKind) -> str {
+    match k {
+        .Kids => "kids",
+        .Teen => "teen",
+        .Adults => "adults",
+        .Devices => "devices",
+        .Custom => "custom",
+    }
+}
+
+pub fn kind_of(s: str) -> Option<gauze.config.ProfileKind> {
+    if s == "kids" { .Some(.Kids) } else if s == "teen" { .Some(.Teen) } else if s == "adults" { .Some(.Adults) } else if s == "devices" { .Some(.Devices) } else if s == "custom" { .Some(.Custom) } else { .None }
+}
+
+pub fn youtube_text(y: gauze.config.YouTubeMode) -> str {
+    match y {
+        .Off => "off",
+        .Moderate => "moderate",
+        .Strict => "strict",
+    }
+}
+
+pub fn youtube_of(s: str) -> Option<gauze.config.YouTubeMode> {
+    if s == "off" { .Some(.Off) } else if s == "moderate" { .Some(.Moderate) } else if s == "strict" { .Some(.Strict) } else { .None }
+}
+
+/// A profile's state right now: "paused", "schedule", "unfiltered" or "open", and the name of
+/// the internet-off schedule that is on (if any).
+pub fn profile_state(p: gauze.config.Profile, now: u64, off_min: i64) -> (str, str) {
+    if p.paused_until > now {
+        return ("paused", "")
+    }
+    if p.disabled_until > now {
+        return ("unfiltered", "")
+    }
+    let wd = local_weekday(now, off_min)
+    let minute = local_minute(now, off_min)
+    for sc in p.schedules {
+        if sc.enabled && sc.action == gauze.config.ScheduleAction.InternetOff && schedule_on(sc.days, sc.start_min, sc.end_min, wd, minute) {
+            return ("schedule", sc.name.clone())
+        }
+    }
+    ("open", "")
+}
+
+/// The profile a device's `id` or address is on in `s` ("" when it is not in the settings).
+priv fn devices_on(s: gauze.config.Settings, profile: str, seen: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in s.devices {
+        if d.profile == profile {
+            out.push(d.id.clone())
+        }
+    }
+    if profile == s.default_profile {
+        for id in seen {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// Ids (`ip:<address>`) of clients seen that are not in the settings.
+priv fn unknown_clients(s: gauze.config.Settings, clients: Map<str, gauze.core.ClientStats>) -> Vec<str> {
+    let out: Vec<str> = []
+    clients.for_each { addr, _ =>
+        if device_index_for_addr(s, addr) is .None {
+            out.push("ip:$addr")
+        }
+    }
+    out
+}
+
+/// Index into `s.devices` of the device that owns address `addr`, by its ips or `ip:<addr>` id.
+pub fn device_index_for_addr(s: gauze.config.Settings, addr: str) -> Option<u64> {
+    let id = "ip:$addr"
+    for i in 0..s.devices.len() {
+        let d = s.devices[i]
+        if d.id == id || d.ips.contains(addr) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn profile_json(p: gauze.config.Profile, s: gauze.config.Settings, table: Vec<gauze.filter.Service>, seen: Vec<str>, now: u64) -> ProfileJ {
+    let scheds: Vec<ScheduleJ> = []
+    for sc in p.schedules {
+        scheds.push(ScheduleJ {
+            id: sc.id.clone()
+            name: sc.name.clone()
+            enabled: sc.enabled
+            days: sc.days.to_u64()
+            start_min: sc.start_min.to_u64()
+            end_min: sc.end_min.to_u64()
+            action: if sc.action == gauze.config.ScheduleAction.InternetOff { "internet_off" } else { "block_categories" }
+            categories: category_ids(sc.tags)
+        })
+    }
+    let (state, _) = profile_state(p, now, s.utc_offset_min)
+    ProfileJ {
+        id: p.id.clone()
+        name: p.name.clone()
+        kind: kind_text(p.kind)
+        categories: category_ids(p.block_tags)
+        services: service_ids(p.block_tags, table)
+        safe_search: p.safe_search
+        youtube: youtube_text(p.youtube)
+        block_bypass: p.block_bypass
+        schedules: scheds
+        allow: p.allow.clone()
+        block: p.block.clone()
+        paused_until: p.paused_until
+        disabled_until: p.disabled_until
+        state
+        devices: devices_on(s, p.id, seen)
+    }
+}
+
+/// Settings plus the ids of clients that aren't in them, copied out of the lock.
+priv struct FamilySnap {
+    settings: gauze.config.Settings
+    seen: Vec<str>
+}
+
+priv fn family_snap(live: view Shared<Mutex<gauze.core.Live>>) -> FamilySnap {
+    Shared.with_mutex(live) { mut l =>
+        FamilySnap { settings: l.settings.clone(), seen: unknown_clients(l.settings, l.clients) }
+    }
+}
+
+pub fn get_profiles(live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let snap = family_snap(live)
+    let table = gauze.filter.services()
+    let out: Vec<ProfileJ> = []
+    for p in snap.settings.profiles {
+        out.push(profile_json(p, snap.settings, table, snap.seen, now))
+    }
+    json_response(200, std.json.encode(ProfilesJ { default_profile: snap.settings.default_profile.clone(), categories: categories(), profiles: out }))
+}
+
+/// The profile `id` as JSON, or 404.
+priv fn one_profile(live: view Shared<Mutex<gauze.core.Live>>, id: str, now: u64, status: u16) -> Response {
+    let snap = family_snap(live)
+    let table = gauze.filter.services()
+    for p in snap.settings.profiles {
+        if p.id == id {
+            return json_response(status, std.json.encode(profile_json(p, snap.settings, table, snap.seen, now)))
+        }
+    }
+    error_response(404, "There's no profile called \"$id\".")
+}
+
+/// Applies `s` to `l`, turning validation problems into a fault.
+pub fn commit(mut l: gauze.core.Live, move s: gauze.config.Settings) -> Option<Fault> {
+    let problems = l.apply_settings(move s)
+    if problems.is_empty() { .None } else { .Some(fault(400, problems[0])) }
+}
+
+/// Longest a profile or the house can be paused or turned off ahead of now: 7 days.
+pub const MAX_AHEAD_SECS: u64 = 604800
+
+/// Tries before a settings change gives up with 409 because something else kept changing them.
+pub const UPDATE_TRIES: u64 = 3
+
+/// Changes the settings with `f` without holding the `Live` lock while it works: `f` edits a
+/// copy (parsing, checks), then the result is validated and its policy compiled, also outside
+/// the lock; only the swap happens under it, and only if nobody else changed the settings
+/// meanwhile (`settings_rev`). On a race `f` runs again on the fresh settings, up to
+/// `UPDATE_TRIES` times, then 409. `f` returns a fault to refuse the change.
+pub fn update(live: view Shared<Mutex<gauze.core.Live>>, f: |mut gauze.config.Settings| -> Option<Fault> fails E) -> Option<Fault> fails E {
+    for _ in 0..UPDATE_TRIES {
+        let (s, rev, addrs) = Shared.with_mutex(live) { mut l => (l.settings.clone(), l.settings_rev, l.self_addrs.clone()) }
+        let refused = f(mut s)?
+        if refused is .Some(x) {
+            return .Some(x)
+        }
+        let problems = gauze.config.validate(s)
+        if !problems.is_empty() {
+            return .Some(fault(400, problems[0]))
+        }
+        let swapped = swap_in(live, rev, addrs, move s)
+        if swapped {
+            return .None
+        }
+    }
+    .Some(fault(409, "The settings were changing at the same moment. Please try again."))
+}
+
+/// Compiles `s` (outside the lock) and installs it only if the settings are still at `rev`
+/// with the same own addresses. False when something else changed them first.
+pub fn swap_in(live: view Shared<Mutex<gauze.core.Live>>, rev: u64, addrs: Vec<Vec<u8>>, move s: gauze.config.Settings) -> bool {
+    let policy = gauze.policy.compile(s, addrs)
+    Shared.with_mutex(live) { mut l =>
+        if l.settings_rev != rev || l.self_addrs != addrs {
+            false
+        } else {
+            l.policy = policy.clone()
+            l.settings = s.clone()
+            l.settings_rev += 1
+            gauze.core.enforce_log_mode(mut l)
+            true
+        }
+    }
+}
+
+/// Index of profile `id` in `s`.
+pub fn profile_index(s: gauze.config.Settings, id: str) -> Option<u64> {
+    for i in 0..s.profiles.len() {
+        if s.profiles[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads a JSON array of strings, without repeats. Reading stops after `max + 1` distinct
+/// strings, so a caller seeing more than `max` knows the list is too long without the whole
+/// array having been read.
+pub fn str_array(c: std.json.Cursor, max: u64 = 5000) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let a = c
+    loop {
+        if out.len() > max {
+            break
+        }
+        match a.next_elem()? {
+            .Some(el) => {
+                let v = el.as_str()?
+                if seen.get_view(v) is .None {
+                    seen.insert(v.clone(), true)
+                    out.push(v)
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Validates and normalises a list of names; the first bad one is reported.
+pub fn name_list(field: str, raw: Vec<str>) -> Result<Vec<str>, Fault> {
+    if raw.len() > 5000 {
+        return .Err(field_fault(field, "That list is too long (5,000 names at most)."))
+    }
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for r in raw {
+        match normalize_name(r) {
+            .Some(n) => {
+                if seen.get_view(n) is .None {
+                    seen.insert(n.clone(), true)
+                    out.push(n)
+                }
+            },
+            .None => return .Err(field_fault(field, "\"$r\" doesn't look like a website name.")),
+        }
+    }
+    .Ok(out)
+}
+
+/// Checks a display name: 1..64 bytes after trimming, no control characters.
+pub fn clean_name(field: str, raw: str) -> Result<str, Fault> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err(field_fault(field, "Please give it a name."))
+    }
+    if t.len() > 64 {
+        return .Err(field_fault(field, "That name is too long (64 characters at most)."))
+    }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 32 || c == 127 {
+            return .Err(field_fault(field, "That name has invisible characters in it."))
+        }
+    }
+    .Ok(t)
+}
+
+/// Applies the fields present in profile JSON `c` to `p`.
+/// `now` is Unix seconds (`disabled_until` may be at most 7 days ahead).
+pub fn edit_profile(mut p: gauze.config.Profile, c: std.json.Cursor, table: Vec<gauze.filter.Service>, now: u64) -> Option<Fault> fails { std.json.Bad } {
+    if c.opt_str("name")? is .Some(raw) {
+        match clean_name("name", raw) {
+            .Ok(n) => { p.name = n },
+            .Err(f) => return .Some(f),
+        }
+    }
+    if c.opt_str("kind")? is .Some(k) {
+        match kind_of(k) {
+            .Some(v) => { p.kind = v },
+            .None => return .Some(field_fault("kind", "Unknown profile kind \"$k\".")),
+        }
+    }
+    let cats = p.block_tags & CATEGORY_MASK
+    let svcs = p.block_tags & 72057594037862400
+    let rest = p.block_tags & ~(CATEGORY_MASK | 72057594037862400)
+    if c.opt_field("categories")? is .Some(a) {
+        let ids = str_array(a, 64)?
+        match category_mask(ids) {
+            .Some(m) => { cats = m },
+            .None => return .Some(field_fault("categories", "Unknown category.")),
+        }
+    }
+    if c.opt_field("services")? is .Some(a) {
+        let ids = str_array(a, 64)?
+        match service_mask(ids, table) {
+            .Some(m) => { svcs = m },
+            .None => return .Some(field_fault("services", "Unknown service.")),
+        }
+    }
+    p.block_tags = cats | svcs | rest
+    if c.opt_bool("safe_search")? is .Some(v) {
+        p.safe_search = v
+    }
+    if c.opt_str("youtube")? is .Some(y) {
+        match youtube_of(y) {
+            .Some(v) => { p.youtube = v },
+            .None => return .Some(field_fault("youtube", "YouTube can be off, moderate or strict.")),
+        }
+    }
+    if c.opt_bool("block_bypass")? is .Some(v) {
+        p.block_bypass = v
+    }
+    if c.opt_u64("disabled_until")? is .Some(v) {
+        if v > now + MAX_AHEAD_SECS {
+            return .Some(field_fault("disabled_until", "Filtering can be turned off for 7 days at most."))
+        }
+        p.disabled_until = v
+    }
+    if c.opt_field("allow")? is .Some(a) {
+        match name_list("allow", str_array(a)?) {
+            .Ok(v) => { p.allow = v },
+            .Err(f) => return .Some(f),
+        }
+    }
+    if c.opt_field("block")? is .Some(a) {
+        match name_list("block", str_array(a)?) {
+            .Ok(v) => { p.block = v },
+            .Err(f) => return .Some(f),
+        }
+    }
+    if c.opt_field("schedules")? is .Some(a) {
+        let out: Vec<gauze.config.Schedule> = []
+        let arr = a
+        loop {
+            let .Some(el) = arr.next_elem()? else { break }
+            if out.len() >= 32 {
+                return .Some(field_fault("schedules", "Too many schedules (32 at most)."))
+            }
+            let name = match clean_name("schedules", el.opt_str("name")? ?? "") {
+                .Ok(n) => n,
+                .Err(f) => return .Some(f),
+            }
+            let days = el.opt_u64("days")? ?? 127
+            let start = el.opt_u64("start_min")? ?? 0
+            let end = el.opt_u64("end_min")? ?? 0
+            if days == 0 || days > 127 {
+                return .Some(field_fault("schedules", "Pick at least one day for \"$name\"."))
+            }
+            if start > 1439 || end > 1439 {
+                return .Some(field_fault("schedules", "Times must be between 00:00 and 23:59."))
+            }
+            if start == end {
+                return .Some(field_fault("schedules", "\"$name\" starts and ends at the same time."))
+            }
+            let action_text = el.opt_str("action")? ?? "internet_off"
+            let action = if action_text == "internet_off" {
+                gauze.config.ScheduleAction.InternetOff
+            } else if action_text == "block_categories" {
+                gauze.config.ScheduleAction.BlockTags
+            } else {
+                return .Some(field_fault("schedules", "A schedule's action is internet_off or block_categories."))
+            }
+            let tags: u64 = 0
+            if el.opt_field("categories")? is .Some(ca) {
+                match category_mask(str_array(ca, 64)?) {
+                    .Some(m) => { tags = m },
+                    .None => return .Some(field_fault("schedules", "Unknown category in \"$name\".")),
+                }
+            }
+            let want_id = el.opt_str("id")? ?? ""
+            let id = if is_slug(want_id) { want_id } else { slugify(name) }
+            let unique = id.clone()
+            let k: u64 = 2
+            while out.any({ x => x.id == unique }) {
+                unique = "$id-$k"
+                k += 1
+            }
+            out.push(gauze.config.Schedule { id: unique, name, enabled: el.opt_bool("enabled")? ?? true, days: days.to_u8(), start_min: start.to_u16(), end_min: end.to_u16(), action, tags })
+        }
+        p.schedules = out
+    }
+    .None
+}
+
+pub fn put_profile(req: Request, id: str, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let table = gauze.filter.services()
+    let c = std.json.Cursor.new(b)
+    let outcome: Result<Option<Fault>, std.json.Bad> = try {
+        .Ok(update(live) { mut s =>
+            match profile_index(s, id) {
+                .None => Option<Fault>.Some(fault(404, "There's no profile called \"$id\".")),
+                .Some(i) => edit_profile(mut s.profiles[i], c, table, now)?,
+            }
+        }?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Err(e) => bad_field(e),
+        .Ok(.Some(f)) => fault_response(f),
+        .Ok(.None) => one_profile(live, id, now, 200),
+    }
+}
+
+pub fn post_profile(req: Request, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let name_raw: str = try { c.opt_str("name")? ?? "" } catch { e => return bad_field(e) }
+    let copy_from: str = try { c.opt_str("copy_from")? ?? "" } catch { e => return bad_field(e) }
+    let name = match clean_name("name", name_raw) {
+        .Ok(n) => n,
+        .Err(f) => return fault_response(f),
+    }
+    let made_id = ""
+    let refused = update(live) { mut s =>
+        if s.profiles.len() >= 32 {
+            return .Some(fault(409, "That's a lot of profiles: 32 at most."))
+        }
+        let base = slugify(name)
+        let id = base.clone()
+        let k: u64 = 2
+        while profile_index(s, id) is .Some(_) {
+            id = "$base-$k"
+            k += 1
+        }
+        let p = gauze.config.Profile { id: id.clone(), name: name.clone(), kind: .Custom, block_tags: gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS | gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM }
+        if !copy_from.is_empty() {
+            match profile_index(s, copy_from) {
+                .Some(i) => {
+                    p = s.profiles[i].clone()
+                    p.id = id.clone()
+                    p.name = name.clone()
+                    p.kind = .Custom
+                    p.paused_until = 0
+                    p.disabled_until = 0
+                },
+                .None => return .Some(field_fault("copy_from", "There's no profile called \"$copy_from\".")),
+            }
+        }
+        s.profiles.push(p)
+        made_id = id
+        .None
+    }
+    let made: Result<str, Fault> = match refused {
+        .Some(f) => .Err(f),
+        .None => .Ok(made_id),
+    }
+    match made {
+        .Ok(id) => one_profile(live, id, now, 201),
+        .Err(f) => fault_response(f),
+    }
+}
+
+pub fn delete_profile(id: str, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let f: Option<Fault> = update(live) { mut s =>
+        let .Some(i) = profile_index(s, id) else { return .Some(fault(404, "There's no profile called \"$id\".")) }
+        if s.default_profile == id {
+            return .Some(fault(409, "This is the profile new devices start on, so it can't be deleted. Choose another default first."))
+        }
+        if s.profiles.len() <= 1 {
+            return .Some(fault(409, "Gauze needs at least one profile."))
+        }
+        let _ = try s.profiles.remove(i)
+        for d in mut s.devices {
+            if d.profile == id {
+                d.profile = s.default_profile.clone()
+            }
+        }
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => ok_response(),
+    }
+}
+
+pub fn post_pause(req: Request, id: str, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let minutes: u64 = try { std.json.Cursor.new(b).opt_u64("minutes")? ?? 0 } catch { e => return bad_field(e) }
+    if minutes < 1 || minutes > 1440 {
+        return json_response(400, error_json("Pause for between 1 minute and 24 hours.", "minutes"))
+    }
+    let f: Option<Fault> = update(live) { mut s =>
+        let .Some(i) = profile_index(s, id) else { return .Some(fault(404, "There's no profile called \"$id\".")) }
+        s.profiles[i].paused_until = now + minutes * 60
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => one_profile(live, id, now, 200),
+    }
+}
+
+pub fn post_resume(id: str, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let f: Option<Fault> = update(live) { mut s =>
+        let .Some(i) = profile_index(s, id) else { return .Some(fault(404, "There's no profile called \"$id\".")) }
+        s.profiles[i].paused_until = 0
+        s.profiles[i].disabled_until = 0
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => one_profile(live, id, now, 200),
+    }
+}
+
+/// "on", "paused" or "off" for the house-wide switch.
+pub fn protection_text(s: gauze.config.Settings, now: u64) -> str {
+    if !s.protection {
+        "off"
+    } else if s.protection_paused_until > now {
+        "paused"
+    } else {
+        "on"
+    }
+}
+
+pub fn post_protection(req: Request, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let on: Option<bool> = try { c.opt_bool("on")? } catch { e => return bad_field(e) }
+    let minutes: u64 = try { c.opt_u64("pause_minutes")? ?? 0 } catch { e => return bad_field(e) }
+    let .Some(want_on) = on else { return json_response(400, error_json("Say whether protection should be on.", "on")) }
+    if minutes > 1440 {
+        return json_response(400, error_json("Pause for between 1 minute and 24 hours.", "pause_minutes"))
+    }
+    let state = ""
+    let until: u64 = 0
+    let refused = update(live) { mut s =>
+        if want_on {
+            s.protection = true
+            s.protection_paused_until = 0
+        } else if minutes > 0 {
+            s.protection = true
+            s.protection_paused_until = now + minutes * 60
+        } else {
+            s.protection = false
+            s.protection_paused_until = 0
+        }
+        state = protection_text(s, now)
+        until = s.protection_paused_until
+        .None
+    }
+    let result: Result<ProtectionJ, Fault> = match refused {
+        .Some(f) => .Err(f),
+        .None => .Ok(ProtectionJ { protection: state, paused_until: until }),
+    }
+    match result {
+        .Ok(p) => json_response(200, std.json.encode(p)),
+        .Err(f) => fault_response(f),
+    }
+}
+
+/// Adds `name` to `add` and removes it from `other` (allow vs block), or removes it from `add`
+/// when `remove` is set. Returns false when removing a name that wasn't there.
+priv fn rule_edit(mut add: Vec<str>, mut other: Vec<str>, name: str, remove: bool) -> bool {
+    if remove {
+        let before = add.len()
+        add.retain { x => x != name }
+        return add.len() != before
+    }
+    if !add.contains(name) {
+        add.push(name.clone())
+    }
+    other.retain { x => x != name }
+    true
+}
+
+/// `POST /api/allow|block|unallow|unblock {name, profile?}`.
+pub fn post_name_rule(req: Request, which: str, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let raw: str = try { c.opt_str("name")? ?? "" } catch { e => return bad_field(e) }
+    let profile: str = try { c.opt_str("profile")? ?? "" } catch { e => return bad_field(e) }
+    let .Some(name) = normalize_name(raw) else {
+        return json_response(400, error_json("That doesn't look like a website name.", "name"))
+    }
+    let is_allow = which == "allow" || which == "unallow"
+    let remove = which == "unallow" || which == "unblock"
+    let f: Option<Fault> = update(live) { mut s =>
+        let changed = if profile.is_empty() {
+            if is_allow { rule_edit(mut s.allow, mut s.block, name, remove) } else { rule_edit(mut s.block, mut s.allow, name, remove) }
+        } else {
+            let .Some(i) = profile_index(s, profile) else { return .Some(field_fault("profile", "There's no profile called \"$profile\".")) }
+            let p = s.profiles[i].clone()
+            let r = if is_allow { rule_edit(mut p.allow, mut p.block, name, remove) } else { rule_edit(mut p.block, mut p.allow, name, remove) }
+            s.profiles[i] = p
+            r
+        }
+        if !changed {
+            return .Some(fault(404, "$name wasn't on that list."))
+        }
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => json_response(200, std.json.encode(NameRuleJ { ok: true, name, profile, list: if is_allow { "allow" } else { "block" } })),
+    }
+}
+
+pub fn get_services(live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let s = Shared.with_mutex(live) { mut l => l.settings.clone() }
+    let table = gauze.filter.services()
+    let out: Vec<ServiceJ> = []
+    for i in 0..table.len() {
+        if i >= 40 {
+            break
+        }
+        let bit = gauze.filter.service_bit(i)
+        let by: Vec<str> = []
+        for p in s.profiles {
+            if p.block_tags & bit != 0 {
+                by.push(p.id.clone())
+            }
+        }
+        out.push(ServiceJ { id: table[i].id.clone(), name: table[i].name.clone(), domains: table[i].domains.len(), blocked_by: by })
+    }
+    json_response(200, std.json.encode(ServicesJ { services: out }))
+}
+
+/// Builds the device list from a snapshot: settings devices first, then unknown clients.
+pub fn device_list(s: gauze.config.Settings, clients: Map<str, gauze.core.ClientStats>, now: u64) -> Vec<DeviceJ> {
+    let out: Vec<DeviceJ> = []
+    for d in s.devices {
+        let q: u64 = 0
+        let bl: u64 = 0
+        let last: u64 = 0
+        let act = zeros(144)
+        for ip in d.ips {
+            if clients.get_view(ip) is .Some(cs) {
+                q += cs.queries
+                bl += cs.blocked
+                if cs.last_seen > last {
+                    last = cs.last_seen
+                }
+                add_activity(mut act, cs.slots, cs.slot_at, now)
+            }
+        }
+        out.push(DeviceJ { id: d.id.clone(), name: d.name.clone(), mac: d.mac.clone(), ips: d.ips.clone(), profile: d.profile.clone(), icon: d.icon.clone(), known: true, assigned: true, first_seen: d.first_seen, last_seen: last, queries: q, blocked: bl, activity: act })
+    }
+    clients.for_each { addr, cs =>
+        if device_index_for_addr(s, addr) is .None && !is_loopback(addr) {
+            let act = zeros(144)
+            add_activity(mut act, cs.slots, cs.slot_at, now)
+            out.push(DeviceJ { id: "ip:$addr", name: "", mac: "", ips: [addr.clone()], profile: s.default_profile.clone(), icon: "", known: false, assigned: false, first_seen: cs.first_seen, last_seen: cs.last_seen, queries: cs.queries, blocked: cs.blocked, activity: act })
+        }
+    }
+    out
+}
+
+/// Adds a client's 144-slot ring (by `(unix / 600) % 144`, last written at absolute slot `at`)
+/// to `act`, oldest first.
+pub fn add_activity(mut act: Vec<u64>, slots: Vec<u32>, at: u64, now: u64) {
+    if act.len() != 144 {
+        return
+    }
+    let cur = now / 600
+    for k in 0..144 {
+        if cur + 1 + k >= 144 {
+            act[k] += ring_get(slots, 144, cur + 1 + k - 144, at)
+        }
+    }
+}
+
+pub fn get_devices(live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let list: DevicesJ = Shared.with_mutex(live) { mut l =>
+        DevicesJ { default_profile: l.settings.default_profile.clone(), devices: device_list(l.settings, l.clients, now) }
+    }
+    json_response(200, std.json.encode(list))
+}
+
+pub fn put_device(req: Request, id: str, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let name: Option<str> = try { c.opt_str("name")? } catch { e => return bad_field(e) }
+    let profile: Option<str> = try { c.opt_str("profile")? } catch { e => return bad_field(e) }
+    let icon: Option<str> = try { c.opt_str("icon")? } catch { e => return bad_field(e) }
+    let addr = if id.starts_with("ip:") { id[3..].clone() } else { "" }
+    let seen: Option<u64> = Shared.with_mutex(live) { mut l =>
+        match l.clients.get_view(addr) {
+            .Some(cs) => .Some(cs.first_seen),
+            .None => .None,
+        }
+    }
+    let refused = update(live) { mut s =>
+        let idx = loop (i: u64 = 0) {
+            if i >= s.devices.len() {
+                break Option<u64>.None
+            }
+            if s.devices[i].id == id {
+                break .Some(i)
+            }
+            continue(i + 1)
+        }
+        let i = match idx {
+            .Some(i) => i,
+            .None => {
+                let .Some(first) = seen else { return .Some(fault(404, "Gauze hasn't seen that device.")) }
+                if s.devices.len() >= 1024 {
+                    return .Some(fault(409, "Gauze can remember 1,024 devices at most."))
+                }
+                s.devices.push(gauze.config.Device { id: id.clone(), name: "", ips: [addr.clone()], profile: s.default_profile.clone(), first_seen: first })
+                s.devices.len() - 1
+            },
+        }
+        if name is .Some(n) {
+            match clean_name("name", n) {
+                .Ok(v) => { s.devices[i].name = v },
+                .Err(f) => return .Some(f),
+            }
+        }
+        if profile is .Some(p) {
+            if profile_index(s, p) is .None {
+                return .Some(field_fault("profile", "There's no profile called \"$p\"."))
+            }
+            s.devices[i].profile = p.clone()
+        }
+        if icon is .Some(ic) {
+            let ok = ic.len() <= 16 && loop (k: u64 = 0) {
+                if k >= ic.len() {
+                    break true
+                }
+                let ch = ic.byte(k)
+                if !(std.text.is_ascii_lower(ch) || ch == '-') {
+                    break false
+                }
+                continue(k + 1)
+            }
+            if !ok {
+                return .Some(field_fault("icon", "Unknown icon."))
+            }
+            s.devices[i].icon = ic.clone()
+        }
+        .None
+    }
+    let result: Result<DeviceJ, Fault> = match refused {
+        .Some(f) => .Err(f),
+        .None => Shared.with_mutex(live) { mut l =>
+            let all = device_list(l.settings, l.clients, now)
+            let found = loop (k: u64 = 0) {
+                if k >= all.len() {
+                    break Option<u64>.None
+                }
+                if all[k].id == id {
+                    break .Some(k)
+                }
+                continue(k + 1)
+            }
+            match found {
+                .Some(k) => Result<DeviceJ, Fault>.Ok(all[k].clone()),
+                .None => .Err(fault(500, "The device vanished. This is a bug.")),
+            }
+        },
+    }
+    match result {
+        .Ok(d) => json_response(200, std.json.encode(d)),
+        .Err(f) => fault_response(f),
+    }
+}
+
+pub fn delete_device(id: str, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let f: Option<Fault> = update(live) { mut s =>
+        let kept: Vec<gauze.config.Device> = []
+        for d in s.devices {
+            if d.id != id {
+                kept.push(d.clone())
+            }
+        }
+        let gone = kept.len() != s.devices.len()
+        s.devices = kept
+        if !gone {
+            return .Some(fault(404, "Gauze doesn't know that device."))
+        }
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => ok_response(),
+    }
+}
+
+/// `n` zeros.
+pub fn zeros(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}

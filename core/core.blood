@@ -1,0 +1,318 @@
+/// The DNS server: listeners, the per-query pipeline (parse -> policy -> cache -> upstream),
+/// the answer cache and the upstream clients (plain UDP/TCP, DNS-over-TLS, DNS-over-HTTPS).
+///
+/// The package manifest limits this code to `.Net .Clock .Random .Scheduler`: it cannot open a
+/// file. Everything the dashboard or the opt-in log needs leaves through `Live`, in memory.
+namespace gauze.core
+
+/// Per-device counters for the device list and "What is my house sending?".
+///
+/// Kept per client address. In `LogMode.Anonymous` no per-client stats are kept at all (that
+/// would undo the anonymity); in `LogMode.Off` the counters are kept but `top` stays empty.
+pub struct ClientStats {
+    pub queries: u64
+    pub blocked: u64
+    /// Unix seconds.
+    pub first_seen: u64
+    pub last_seen: u64
+    /// Most-asked names (bounded to `CLIENT_TOP_MAX`, approximate), name -> count; empty in
+    /// `LogMode.Off`.
+    pub top: Map<str, u64>
+    /// Queries per 10-minute slot over the last 24 hours (144 slots, ring by slot index
+    /// `(unix / 600) % 144`).
+    pub slots: Vec<u32>
+    /// Blocked queries per 10-minute slot, same ring as `slots`.
+    pub blocked_slots: Vec<u32>
+    /// The absolute 10-minute slot (`unix / 600`) last written; slots between it and now are
+    /// zeroed before the next write, so stale slots never show old counts.
+    pub slot_at: u64
+    /// Profile index the client was last served under.
+    pub profile: u64
+}
+
+/// The size of the 10-minute ring in `ClientStats.slots`.
+pub const CLIENT_SLOTS: u64 = 144
+/// How many names `ClientStats.top` keeps.
+pub const CLIENT_TOP_MAX: u64 = 64
+/// How many names `Stats.top_blocked` keeps.
+pub const TOP_BLOCKED_MAX: u64 = 500
+/// How many clients `Live.clients` keeps (oldest-seen dropped first beyond this).
+pub const CLIENTS_MAX: u64 = 1024
+/// The size of the per-minute ring in `Stats.minutes`.
+pub const MINUTES: u64 = 1440
+
+pub fn ClientStats.new(now: u64) -> ClientStats {
+    ClientStats {
+        queries: 0
+        blocked: 0
+        first_seen: now
+        last_seen: now
+        top: Map.new()
+        slots: Vec.filled(CLIENT_SLOTS, 0u32)
+        blocked_slots: Vec.filled(CLIENT_SLOTS, 0u32)
+        slot_at: now / 600
+        profile: 0
+    }
+}
+
+/// House-wide counters. `minutes` are per-minute totals for the last 24 hours (1440 slots, ring
+/// by `(unix / 60) % 1440`), `blocked_minutes` likewise.
+pub struct Stats {
+    /// Unix seconds the server started.
+    pub started: u64
+    pub total: u64
+    pub blocked: u64
+    /// Answered from the cache (including stale answers).
+    pub cached: u64
+    /// Answered SERVFAIL because no upstream answered and nothing was cached.
+    pub failed: u64
+    pub minutes: Vec<u32>
+    pub blocked_minutes: Vec<u32>
+    /// The absolute minute (`unix / 60`) last written; minutes between it and now are zeroed
+    /// before the next write.
+    pub minute_at: u64
+    /// Most-blocked names (bounded to `TOP_BLOCKED_MAX`), name -> count. Empty in `LogMode.Off`.
+    pub top_blocked: Map<str, u64>
+    /// Block counts by reason tag bit (index = bit number, 64 slots) for the report.
+    pub by_tag: Vec<u64>
+    /// Bypass attempts (encrypted DNS / relay / DoH names) blocked.
+    pub bypass: u64
+    /// Sum of answer latencies in microseconds (divide by `total` for the mean).
+    pub latency_sum_us: u64
+    /// Upstream exchanges that produced an answer / that failed (timeouts, errors).
+    pub upstream_ok: u64
+    pub upstream_err: u64
+    /// Answers rewritten for safe search, answered locally (Gauze's own name, private names),
+    /// and expired cache entries served because every upstream failed.
+    pub rewritten: u64
+    pub local: u64
+    pub stale: u64
+    /// Malformed or refused queries (FORMERR, NOTIMP, REFUSED answers).
+    pub bad: u64
+    /// UDP queries refused by the per-client rate limit (not counted in `total`).
+    pub rate_limited: u64 = 0
+    /// Cache misses answered stale or SERVFAIL at once because too many were already waiting on
+    /// upstreams (per client or in total), or every upstream was down.
+    pub shed: u64 = 0
+    /// Queries from outside the home refused (`settings.allow_public_clients` off; not counted
+    /// in `total`).
+    pub refused_public: u64 = 0
+    /// Upstream answers that had private addresses removed (DNS rebinding protection).
+    pub rebind_blocked: u64 = 0
+}
+
+pub fn Stats.new(now: u64) -> Stats {
+    Stats {
+        started: now
+        total: 0
+        blocked: 0
+        cached: 0
+        failed: 0
+        minutes: Vec.filled(MINUTES, 0u32)
+        blocked_minutes: Vec.filled(MINUTES, 0u32)
+        minute_at: now / 60
+        top_blocked: Map.new()
+        by_tag: Vec.filled(64, 0u64)
+        bypass: 0
+        latency_sum_us: 0
+        upstream_ok: 0
+        upstream_err: 0
+        rewritten: 0
+        local: 0
+        stale: 0
+        bad: 0
+    }
+}
+
+/// Everything the server shares with the dashboard and the app, behind one lock
+/// (`Shared<Mutex<Live>>`). Hold the lock briefly; never across network waits.
+pub struct Live {
+    pub settings: gauze.config.Settings
+    /// Bumped whenever `settings` changes; the app saves when it differs from what it saved.
+    /// DNS workers also watch it to pick up new upstreams.
+    pub settings_rev: u64
+    pub policy: gauze.policy.Compiled
+    pub index: gauze.filter.Index
+    /// This machine's LAN addresses (4/16 bytes), for `settings.local_name` answers.
+    pub self_addrs: Vec<Vec<u8>>
+    pub stats: Stats
+    /// Recent queries, newest last, at most `RECENT_MAX` (the oldest `RECENT_DROP` are dropped
+    /// in one go when it fills).
+    pub recent: Vec<gauze.policy.QueryEvent>
+    /// Events waiting for the opt-in disk log (only filled in `LogMode.Full`; at most
+    /// `PENDING_MAX`, oldest dropped, if the app stops draining it).
+    pub pending_log: Vec<gauze.policy.QueryEvent>
+    /// Clients by printable address (`192.168.1.20`, `fe80::1`).
+    pub clients: Map<str, ClientStats>
+    /// Set by the dashboard: the lists need rebuilding.
+    pub lists_dirty: bool
+    /// Upstream health for the status page: name -> last error ("" = healthy).
+    pub upstream_health: Map<str, str>
+    /// Upstreams being skipped: name -> monotonic ns until which they are skipped (30 s after
+    /// the third consecutive failure on different names).
+    pub upstream_down: Map<str, u64>
+    /// Consecutive failures per upstream and the last name that failed (one dead domain must
+    /// not take a resolver out).
+    pub upstream_fails: Map<str, UpFails> = Map.new()
+    /// While every upstream is down: monotonic ns when one query may next probe them.
+    pub upstream_probe_at: u64 = 0
+    /// Cache misses waiting on upstreams, per client (printable address) and in total.
+    pub misses: Map<str, u64> = Map.new()
+    pub misses_total: u64 = 0
+    /// The router's address (`192.168.1.1`), detected by the app; private names
+    /// (`*.local`, `home.arpa`, single-label, RFC 1918 reverse) go there when
+    /// `settings.dhcp.router` is empty. Empty = unknown (such names get NXDOMAIN).
+    pub gateway: str
+    /// Listen addresses that could not be served, with the reason (for the status page).
+    pub listen_errors: Vec<str>
+    /// Problems the app wants parents to see on the dashboard, in plain English (a damaged
+    /// settings file that was recovered, a filter that could not be built). Set by the app.
+    pub warnings: Vec<str>
+    /// While setup is unfinished (or the password was reset): the 6-digit code the app printed
+    /// on this machine's console; `/api/setup/finish` must be given it. Empty otherwise.
+    pub setup_code: str
+    /// Set by the dashboard's "Forget history" (which already cleared the memory); the app's
+    /// housekeeping deletes the query log on disk and clears it.
+    pub forget_requested: bool
+    /// The home's own networks (address and prefix length), set and refreshed by the app from
+    /// the machine's interfaces (e.g. the IPv6 /64 the router hands out). Clients in them count
+    /// as home clients, as do private, link-local and similar ranges.
+    pub home_nets: Vec<HomeNet> = []
+    /// Per-client UDP rate-limit buckets, by printable address.
+    pub rate: Map<str, Bucket> = Map.new()
+    /// The bucket shared by clients that don't fit in `rate`.
+    pub rate_overflow: Bucket = Bucket { milli: 0, at_ns: 0 }
+    /// Monotonic ns before which a full `rate` table is not swept again.
+    pub rate_sweep_at: u64 = 0
+}
+
+pub const RECENT_MAX: u64 = 5000
+pub const RECENT_DROP: u64 = 500
+pub const PENDING_MAX: u64 = 100000
+
+pub fn Live.new(move settings: gauze.config.Settings, now: u64) -> Live {
+    let policy = gauze.policy.compile(settings, [])
+    Live {
+        settings
+        settings_rev: 1
+        policy
+        index: gauze.filter.Index.empty()
+        self_addrs: []
+        stats: Stats.new(now)
+        recent: []
+        pending_log: []
+        clients: Map.new()
+        lists_dirty: false
+        upstream_health: Map.new()
+        upstream_down: Map.new()
+        gateway: ""
+        listen_errors: []
+        warnings: []
+        setup_code: ""
+        forget_requested: false
+        upstream_fails: Map.new()
+        upstream_probe_at: 0
+        misses: Map.new()
+        misses_total: 0
+        home_nets: []
+        rate: Map.new()
+        rate_overflow: Bucket { milli: 0, at_ns: 0 }
+        rate_sweep_at: 0
+    }
+}
+
+/// Replaces the settings (from the dashboard or a file reload): validates, recompiles the
+/// policy and bumps `settings_rev`. Returns the validation problems (empty = applied).
+pub fn Live.apply_settings(mut l: Live, move s: gauze.config.Settings) -> Vec<str> {
+    let problems = gauze.config.validate(s)
+    if problems.is_empty() {
+        l.policy = gauze.policy.compile(s, l.self_addrs)
+        l.settings = s
+        l.settings_rev += 1
+        enforce_log_mode(mut l)
+    }
+    problems
+}
+
+/// Server knobs that are not user settings.
+@derive(Copy)
+pub struct ServerConfig {
+    /// UDP worker threads per listen address (they share one socket).
+    pub workers: u64 = 48
+    /// Upper bound on cached TTLs; `min_ttl` is the floor for cached answers.
+    pub max_ttl: u32 = 86400
+    pub min_ttl: u32 = 0
+    /// How long one upstream may take before the next one is tried.
+    pub upstream_timeout_ms: u64 = 1200
+    /// The most one query may spend on upstreams altogether (all tries); then it is answered
+    /// stale or SERVFAIL, so a worker is never held longer.
+    pub query_deadline_ms: u64 = 3000
+    /// Cache misses waiting on upstreams at once: per client, and in total (0 = `workers - 4`,
+    /// at least 1), so some workers always remain for cache hits and local answers. Over
+    /// either, the query is answered stale or SERVFAIL at once.
+    pub misses_per_client: u64 = 24
+    pub misses_total: u64 = 0
+    /// A DNS-over-TCP client connection quiet for this long is closed.
+    pub tcp_idle_ms: u64 = 10000
+    /// At most this many DNS-over-TCP client connections per listen address (the quietest is
+    /// closed to make room), and per device.
+    pub tcp_max: u64 = 64
+    pub tcp_per_client: u64 = 8
+    /// Per-client UDP rate limit (token bucket): queries per second, and the burst a quiet
+    /// client may send at once. Over it, queries are answered REFUSED. 0 = no limit. Never
+    /// applied to this machine or the router.
+    pub rate_qps: u64 = 1000
+    pub rate_burst: u64 = 2000
+}
+
+/// Consecutive failures of one upstream.
+@derive(Copy)
+pub struct UpFails {
+    pub count: u64
+    /// Hash of the last name that failed (only a different name adds to `count`).
+    pub last: u64
+}
+
+/// A network: `addr` (4 or 16 bytes) with the first `prefix` bits significant.
+@derive(Copy, Eq)
+pub struct HomeNet {
+    pub addr: [u8; 16]
+    /// 4 for IPv4 (then only `addr[0..4]` is used), 16 for IPv6.
+    pub len: u8
+    pub prefix: u8
+}
+
+/// Makes a `HomeNet` from 4- or 16-byte `addr`; `.None` for other lengths or a prefix too long.
+pub fn HomeNet.of(addr: [u8], prefix: u8) -> Option<HomeNet> {
+    if addr.len() != 4 && addr.len() != 16 { return .None }
+    if prefix.to_u64() > addr.len() * 8 { return .None }
+    let a: [u8; 16] = [0; 16]
+    for i in 0..addr.len() { a[i] = addr[i] }
+    .Some(HomeNet { addr: a, len: addr.len().to_u8(), prefix })
+}
+
+/// True when `ip` (4 or 16 bytes) is inside the network.
+pub fn HomeNet.contains(n: HomeNet, ip: [u8]) -> bool {
+    if ip.len() != n.len.to_u64() { return false }
+    let bits = n.prefix.to_u64()
+    let full = bits / 8
+    for i in 0..full { if ip[i] != n.addr[i] { return false } }
+    let rest = bits % 8
+    if rest == 0 { return true }
+    let mask: u8 = (0xff << (8 - rest)).to_u8()
+    (ip[full] & mask) == (n.addr[full] & mask)
+}
+
+/// One client's token bucket, in thousandths of a query.
+@derive(Copy)
+pub struct Bucket {
+    pub milli: u64
+    pub at_ns: u64
+    /// Queries refused since the bucket last had room (decides TC reply or silence).
+    pub over: u64 = 0
+}
+
+/// At most this many rate-limit buckets; past it idle ones are swept, then new clients share
+/// `Live.rate_overflow`.
+pub const RATE_CLIENTS_MAX: u64 = 4096
+

@@ -1,0 +1,334 @@
+/// The `gauze` program: command line, wiring, and the housekeeping loop (saving settings,
+/// refreshing lists, the opt-in log, device discovery). This is the only part with full host
+/// access; it never sees a query except through `Live`.
+///
+///   gauze                 run (first run opens the setup wizard in the dashboard)
+///   gauze run [--dns ADDR]... [--web ADDR] [--data DIR] [--dhcp] [--no-filter]
+///   gauze install         install and start as a system service (launchd / systemd)
+///   gauze uninstall
+///   gauze status          is it running, is it answering, what is blocked today
+///   gauze check NAME      what would happen to NAME for each profile
+///   gauze version
+namespace gauze
+
+pub const VERSION: str = "0.1.0"
+
+/// Exit statuses.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_FAIL: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, gauze.peer.PeerSys } {
+        let argv = std.os.args()
+        let parsed = try { Result<Args, str>.Ok(parse_args(argv)?) } catch { CliError { what } => .Err(what) }
+        match move parsed {
+            .Err(what) => {
+                std.sys.Stdio.eprintln("gauze: $what")
+                EXIT_USAGE
+            },
+            .Ok(args) => dispatch(args),
+        }
+    }
+}
+
+/// Runs the chosen command and returns the exit status.
+pub fn dispatch(args: Args) -> u8 needs { std.os.Libc, gauze.peer.PeerSys, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    match args.verb {
+        .Help => {
+            say(usage())
+            EXIT_OK
+        },
+        .Version => {
+            say("gauze $VERSION")
+            EXIT_OK
+        },
+        .Install => install(args),
+        .Uninstall => uninstall(args),
+        .Status => status(args),
+        .Check => check(args),
+        .Run => run(args),
+        .ResetPassword => reset_password(args),
+    }
+}
+
+/// The data folder for this command.
+pub fn data_dir(args: Args) -> str needs { std.sys.Env } {
+    if args.data.is_empty() { gauze.store.default_dir() } else { args.data.clone() }
+}
+
+/// Loads settings or explains why not.
+priv fn load(dir: str) -> Option<gauze.store.Loaded> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = try { Result<gauze.store.Loaded, str>.Ok(gauze.store.load_settings(dir)?) } catch { gauze.store.StoreError { what } => .Err(what) }
+    match move r {
+        .Ok(l) => .Some(l),
+        .Err(what) => {
+            note("could not read settings in $dir: $what")
+            .None
+        },
+    }
+}
+
+/// The lowest port in a listen address list (for the "needs root" check).
+pub fn lowest_port(addrs: Vec<str>) -> u64 {
+    let low: u64 = 65536
+    for a in addrs {
+        if gauze.config.parse_socket(a) is .Some(st) {
+            low = std.num.min(low, st.port.to_u64())
+        }
+    }
+    low
+}
+
+/// Why Gauze can't listen on these addresses without being root, or "" when it can.
+pub fn privileged_problem(s: gauze.config.Settings, root: bool) -> str {
+    if root { return "" }
+    let all: Vec<str> = s.dns_listen.clone()
+    all.push(s.web_listen.clone())
+    if lowest_port(all) >= 1024 { return "" }
+    """
+Gauze's settings ask it to listen on port 53 (DNS) and port 80 (the dashboard), which only a
+system service may do. To protect your whole house, install it as one:
+
+    sudo gauze install
+
+To try it out without changing anything, run it on high ports instead:
+
+    gauze run --dns 127.0.0.1:5353 --web 127.0.0.1:8053
+"""
+}
+
+/// Tries each listen address once (bind, then close) so a busy port or missing permission gets
+/// a clear message before anything starts.
+pub fn check_ports(s: gauze.config.Settings) -> str needs { std.sys.Net } {
+    for a in s.dns_listen {
+        let addr = try { std.sys.SocketAddr.parse(a)? } catch { std.Malformed { .. } => { return "the DNS address '$a' is not an address and port" } }
+        let fam = if addr is .V4 { .. } { std.sys.IpFamily.V4 } else { std.sys.IpFamily.V6 }
+        let udp = try {
+            let fd = std.sys.Net.socket(fam, std.sys.SockKind.Datagram)?
+            let r = try { std.sys.Net.bind(fd, addr)?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+            std.sys.Net.close_quiet(move fd)
+            r
+        } catch { std.sys.IoError { kind, .. } => kind.message() }
+        if !udp.is_empty() { return "cannot listen for DNS on $a: $udp" }
+        let tcp = try { let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?; std.sys.Net.close_quiet(move fd); "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+        if !tcp.is_empty() { return "cannot listen for DNS over TCP on $a: $tcp" }
+    }
+    let w = s.web_listen.clone()
+    let waddr = try { std.sys.SocketAddr.parse(w)? } catch { std.Malformed { .. } => { return "the dashboard address '$w' is not an address and port" } }
+    let web = try { let fd = std.sys.Net.listen(waddr, std.sys.ListenOptions {})?; std.sys.Net.close_quiet(move fd); "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+    if !web.is_empty() { return "cannot serve the dashboard on $w: $web" }
+    ""
+}
+
+/// The operating system's trusted TLS roots, for DNS-over-TLS/HTTPS upstreams and list
+/// downloads. An empty store (with a warning) if they can't be read: plain DNS still works.
+///
+/// The PEM bundle the OS ships (`/etc/ssl/cert.pem` on macOS and Alpine, the usual Debian and
+/// Fedora paths) is read first: it takes milliseconds where asking the macOS keychain takes
+/// hundreds, and Gauze only needs the public roots its upstreams and list hosts use.
+pub fn trust_store() -> gauze.tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    for path in ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"] {
+        let pem = std.sys.Fs.read_regular_bounded(path, 16777216) ?? std.bytes.Bytes.new()
+        if pem.is_empty() { continue }
+        let t = try { Result<gauze.tls.TrustStore, str>.Ok(gauze.tls.TrustStore.from_pem(pem.view_of())?) } catch { _ => .Err("") }
+        if t is .Ok(ts) && ts.len() > 0 { return ts.clone() }
+    }
+    let src = try { Result<std.sys.RootSource, str>.Ok(std.sys.TlsRoots.system_roots()?) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+    match move src {
+        .Ok(s) => {
+            let t = try { Result<gauze.tls.TrustStore, str>.Ok(gauze.tls.TrustStore.from_source(s)?) } catch { _ => .Err("unreadable") }
+            match move t {
+                .Ok(ts) => ts,
+                .Err(_) => {
+                    note("this computer's trusted certificates could not be read; encrypted DNS upstreams will not connect")
+                    gauze.tls.TrustStore.new()
+                },
+            }
+        },
+        .Err(why) => {
+            note("this computer's trusted certificates could not be found ($why); encrypted DNS upstreams will not connect")
+            gauze.tls.TrustStore.new()
+        },
+    }
+}
+
+/// `gauze run`: loads everything and serves until stopped.
+pub fn run(args: Args) -> u8 needs { std.os.Libc, gauze.peer.PeerSys, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let dir = data_dir(args)
+    tighten_files(dir)
+    let .Some(loaded) = load(dir) else { return EXIT_FAIL }
+    if !loaded.note.is_empty() { note(loaded.note) }
+    let o = Overrides { dns: args.dns.clone(), web: args.web.clone(), dhcp: args.dhcp, no_filter: args.no_filter }
+    let disk = loaded.settings.clone()
+    let settings = loaded.settings.clone()
+    apply_overrides(mut settings, o)
+    // macOS (10.14+) lets any user bind low ports on the wildcard address, so there we just try
+    // the ports (check_ports below) and report what actually fails.
+    let problem = if std.os.target() is .MacOs { "" } else { privileged_problem(settings, is_root()) }
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln(problem)
+        return EXIT_USAGE
+    }
+    let busy = check_ports(settings)
+    if !busy.is_empty() {
+        note(busy)
+        return EXIT_FAIL
+    }
+    let web_addr = try { std.sys.SocketAddr.parse(settings.web_listen)? } catch { std.Malformed { .. } => std.sys.SocketAddr.localhost(8053) }
+    let offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) / 60
+    settings.utc_offset_min = offset
+    let t1 = std.sys.Clock.now()
+    let trust = trust_store()
+    let t2 = std.sys.Clock.now()
+    let now = unix_now()
+    let lan = lan_addrs()
+    let t3 = std.sys.Clock.now()
+    if std.sys.Env.var_non_empty("GAUZE_TIMING").is_some() {
+        note("timing: setup ${(t1 - t0) / 1000000} ms, trust ${(t2 - t1) / 1000000} ms, network ${(t3 - t2) / 1000000} ms")
+    }
+    let listen_text = std.text.join(settings.dns_listen, ", ")
+    let web_text = settings.web_listen.clone()
+    let state = gauze.core.Live.new(move settings, now)
+    state.self_addrs = lan.clone()
+    state.policy = gauze.policy.compile(state.settings, state.self_addrs)
+    // Answer straight away with the built-in names (services, bypass); the cached lists follow
+    // a moment later from the list loop, off the lock.
+    state.index = builtin_index(state.settings)
+    if !loaded.note.is_empty() { state.warnings.push(loaded.note.clone()) }
+    let code = ""
+    if needs_code(state.settings) {
+        code = new_setup_code()
+        state.setup_code = code.clone()
+        write_code(dir, code)
+    } else {
+        remove_code(dir)
+    }
+    let watch = state.settings.dns_listen.clone()
+    let local_name = state.settings.local_name.clone()
+    let live = Shared.new_mutex(move state)
+    defer Shared.release_mutex(move live)
+    let ms = (std.sys.Clock.now() - t0) / 1000000
+    note("Gauze $VERSION starting in $ms ms: DNS on $listen_text, dashboard on http://$web_text/ (data in $dir)")
+    if loaded.fresh { note("first run: open the dashboard to set Gauze up") }
+    if !code.is_empty() {
+        say("")
+        say(code_line(code))
+        say("")
+        note(code_line(code))
+    }
+    let failed = ""
+    let fresh = loaded.fresh
+    let hist = Shared.new_mutex(gauze.web.History { days: web_days(gauze.store.load_days(dir, 7)) })
+    defer Shared.release_mutex(move hist)
+    scope {
+        let dns = fork { gauze.core.serve(gauze.core.ServerConfig {}, live, trust)? }
+        let web = fork { gauze.web.serve_with(gauze.web.WebConfig {}, web_addr, live, hist)? }
+        let house = fork { keep_house(dir, live, hist, o, disk, fresh) }
+        let lists = fork { keep_lists(dir, live, trust, o.no_filter) }
+        let dog = fork { watchdog(watch, local_name) }
+        let dhcp = fork { keep_takeover(dir, live) }
+        let r = std.tasks.Task.join(move dns)
+        if r is .Err(e) { failed = "the DNS server stopped: ${e.kind.message()}" }
+        let w = std.tasks.Task.join(move web)
+        if w is .Err(e) { failed = "the dashboard stopped: ${e.kind.message()}" }
+        std.tasks.Task.join_ok(move house)
+        std.tasks.Task.join_ok(move lists)
+        std.tasks.Task.join_ok(move dog)
+        std.tasks.Task.join_ok(move dhcp)
+    }
+    if !failed.is_empty() {
+        note(failed)
+        return EXIT_FAIL
+    }
+    EXIT_OK
+}
+
+/// `gauze status`: is the local Gauze alive and answering?
+pub fn status(args: Args) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let dir = data_dir(args)
+    let .Some(loaded) = load(dir) else { return EXIT_FAIL }
+    let s = loaded.settings.clone()
+    if !args.dns.is_empty() { s.dns_listen = args.dns.clone() }
+    if !args.web.is_empty() { s.web_listen = args.web.clone() }
+    let ok = true
+    let web = try { Result<str, str>.Ok(probe_web(s.web_listen)?) } catch { ProbeError { what } => .Err(what) }
+    match move web {
+        .Ok(body) => say("Dashboard  http://${s.web_listen}/  answering  ${body.trim()}"),
+        .Err(what) => {
+            say("Dashboard  http://${s.web_listen}/  NOT answering ($what)")
+            ok = false
+        },
+    }
+    for a in s.dns_listen {
+        let r = try { Result<Reply, str>.Ok(probe_dns(a, s.local_name)?) } catch { ProbeError { what } => .Err(what) }
+        match move r {
+            .Ok(rep) => say("DNS        $a  answering (${s.local_name}: rcode ${rep.rcode}, ${rep.answers} answers)"),
+            .Err(what) => {
+                say("DNS        $a  NOT answering ($what)")
+                ok = false
+            },
+        }
+    }
+    let days = gauze.store.load_days(dir, 1)
+    for d in days {
+        say("Last saved day ${d.date}: ${d.total} questions, ${d.blocked} blocked")
+    }
+    let code = read_code(dir)
+    if !code.is_empty() { say(code_line(code)) }
+    say("Data       $dir")
+    if ok { EXIT_OK } else { EXIT_FAIL }
+}
+
+/// `gauze check NAME`: what each profile would do with NAME right now, from the settings and
+/// cached lists on disk (works whether or not Gauze is running).
+pub fn check(args: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let dir = data_dir(args)
+    let .Some(loaded) = load(dir) else { return EXIT_FAIL }
+    let s = loaded.settings
+    let lines = check_lines(s, cached_lists(dir, s), args.name, unix_now(), lan_addrs())
+    for l in lines {
+        say(l)
+    }
+    EXIT_OK
+}
+
+/// The report `gauze check` prints. Pure, for tests.
+pub fn check_lines(s: gauze.config.Settings, lists: Vec<ListText>, name: str, now: u64, self_addrs: Vec<Vec<u8>>) -> Vec<str> {
+    let asm = assemble(s, lists)
+    let hit = asm.index.lookup(std.bytes.of_str(name).view_of())
+    let c = gauze.policy.compile(s, self_addrs)
+    let at = gauze.policy.now_at(now, s.utc_offset_min)
+    let out: Vec<str> = []
+    let missing: Vec<str> = []
+    for p in asm.per_list {
+        if p.1 == 0 { missing.push(p.0.clone()) }
+    }
+    out.push("$name")
+    for i in 0..s.profiles.len() {
+        let d = gauze.policy.decide(c, i, std.bytes.of_str(name).view_of(), 1, hit, at)
+        let what = match d {
+            .Pass { reason } => if reason is .Allowed { "allowed (an allow rule)" } else { "allowed" },
+            .Block { reason } => gauze.policy.describe(c, i, reason),
+            .Rewrite { target, .. } => "answered with $target (safe search)",
+            .Local { .. } => "answered by Gauze itself",
+            .NoData { reason } => "answered with no records: ${gauze.policy.describe(c, i, reason)}",
+        }
+        out.push("  ${s.profiles[i].name}: $what")
+    }
+    if !missing.is_empty() {
+        out.push("(lists not downloaded yet: ${std.text.join(missing, ", ")}; the answer may change once they are)")
+    }
+    out
+}
+
+/// Saved days in the dashboard's shape (same fields and JSON).
+pub fn web_days(days: Vec<gauze.store.Day>) -> Vec<gauze.web.DaySummary> {
+    let out: Vec<gauze.web.DaySummary> = []
+    for d in days {
+        let text = std.json.encode<gauze.store.Day>(d)
+        if (try std.json.decode<gauze.web.DaySummary>(text)) is .Ok(w) { out.push(w.clone()) }
+    }
+    out
+}

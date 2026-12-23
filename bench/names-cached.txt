@@ -1,0 +1,21 @@
+# 20 popular names for the cached-answer test (each is asked once to warm the cache first).
+google.com
+youtube.com
+facebook.com
+apple.com
+microsoft.com
+amazon.com
+netflix.com
+wikipedia.org
+instagram.com
+whatsapp.net
+bbc.co.uk
+icloud.com
+spotify.com
+roblox.com
+tiktok.com
+github.com
+cloudflare.com
+zoom.us
+linkedin.com
+reddit.com

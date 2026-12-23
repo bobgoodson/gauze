@@ -1,0 +1,459 @@
+/// Read-only views: status, charts, the live query list, "What is my house sending?", the
+/// weekly report and "what would happen to this name?".
+namespace gauze.web
+
+@derive(std.Json)
+pub struct TodayJ {
+    pub queries: u64
+    pub blocked: u64
+    pub cached: u64
+    pub blocked_share: f64
+}
+
+@derive(std.Json)
+pub struct UpstreamStateJ {
+    pub name: str
+    pub kind: str
+    pub addr: str
+    pub healthy: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct ListsSummaryJ {
+    pub enabled: u64
+    pub total: u64
+    pub entries: u64
+    pub updating: bool
+}
+
+@derive(std.Json)
+pub struct ProfileStateJ {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub paused_until: u64
+    pub schedule: str
+}
+
+@derive(std.Json)
+pub struct StatusJ {
+    pub setup_done: bool
+    pub signed_in: bool
+    pub version: str
+    pub now: u64
+    pub utc_offset_min: i64
+    pub protection: str
+    pub paused_until: u64
+    pub uptime_secs: u64
+    pub today: TodayJ
+    pub qps: f64
+    pub cache_hit_rate: f64
+    pub avg_latency_ms: f64
+    pub upstreams: Vec<UpstreamStateJ>
+    pub lists: ListsSummaryJ
+    pub memory_bytes: u64
+    pub devices: u64
+    pub unassigned_devices: u64
+    pub log_mode: str
+    pub local_name: str
+    pub profiles: Vec<ProfileStateJ>
+    /// Problems parents should see, in plain English (e.g. takeover mode can't hand out
+    /// addresses). Empty when all is well.
+    pub warnings: Vec<str>
+}
+
+/// Reads absolute slot `m` of a ring of `len` slots last written at absolute slot `at`: slots
+/// after `at` (not written yet) or a full ring older read as 0.
+pub fn ring_get(ring: Vec<u32>, len: u64, m: u64, at: u64) -> u64 {
+    if ring.len() != len || m > at || at - m >= len {
+        return 0
+    }
+    ring[m % len].to_u64()
+}
+
+/// Totals of the per-minute ring (`minutes`, index `(unix / 60) % 1440`, last written at
+/// minute `at`) for the minutes from `from` to `now` (Unix seconds, at most 24 hours).
+pub fn ring_sum(ring: Vec<u32>, at: u64, from: u64, now: u64) -> u64 {
+    if from > now {
+        return 0
+    }
+    let first = from / 60
+    let last = now / 60
+    let span = if last - first >= 1440 { 1439 } else { last - first }
+    let total: u64 = 0
+    for k in 0..span + 1 {
+        total += ring_get(ring, 1440, last - k, at)
+    }
+    total
+}
+
+pub fn get_status(live: view Shared<Mutex<gauze.core.Live>>, st: WebState, now_ms: u64) -> Response {
+    let now = now_ms / 1000
+    let j: StatusJ = Shared.with_mutex(live) { mut l =>
+        let s = l.settings
+        let stats = l.stats
+        let midnight = local_midnight(now, s.utc_offset_min)
+        let since = if stats.started > midnight { stats.started } else { midnight }
+        let has_ring = stats.minutes.len() == 1440
+        let tq = if has_ring { ring_sum(stats.minutes, stats.minute_at, since, now) } else { stats.total }
+        let tb = if has_ring { ring_sum(stats.blocked_minutes, stats.minute_at, since, now) } else { stats.blocked }
+        let last_minute: u64 = if now >= 60 { ring_get(stats.minutes, 1440, now / 60 - 1, stats.minute_at) } else { 0 }
+        let ups: Vec<UpstreamStateJ> = []
+        for u in s.upstreams {
+            let err = l.upstream_health.lookup(u.name) ?? ""
+            ups.push(UpstreamStateJ { name: u.name.clone(), kind: upstream_kind_text(u.kind), addr: u.addr.clone(), healthy: err.is_empty(), error: err })
+        }
+        let enabled: u64 = 0
+        for x in s.lists {
+            if x.enabled {
+                enabled += 1
+            }
+        }
+        let devices = device_list(s, l.clients, now)
+        let unassigned: u64 = 0
+        for d in devices {
+            if !d.assigned {
+                unassigned += 1
+            }
+        }
+        let profiles: Vec<ProfileStateJ> = []
+        for p in s.profiles {
+            let (state, sched) = profile_state(p, now, s.utc_offset_min)
+            profiles.push(ProfileStateJ { id: p.id.clone(), name: p.name.clone(), state, paused_until: p.paused_until, schedule: sched })
+        }
+        StatusJ {
+            setup_done: s.setup_done
+            signed_in: true
+            version: VERSION
+            now
+            utc_offset_min: s.utc_offset_min
+            protection: protection_text(s, now)
+            paused_until: s.protection_paused_until
+            uptime_secs: if now_ms > st.started_ms { (now_ms - st.started_ms) / 1000 } else { 0 }
+            today: TodayJ { queries: tq, blocked: tb, cached: stats.cached, blocked_share: share(tb, tq) }
+            qps: last_minute.to_f64() / 60.0
+            cache_hit_rate: share(stats.cached, stats.total)
+            avg_latency_ms: if stats.total == 0 { 0.0 } else { stats.latency_sum_us.to_f64() / stats.total.to_f64() / 1000.0 }
+            upstreams: ups
+            lists: ListsSummaryJ { enabled, total: s.lists.len(), entries: l.index.entries, updating: l.lists_dirty }
+            memory_bytes: l.index.bytes + l.recent.len() * 96 + l.clients.len() * 2048
+            devices: devices.len()
+            unassigned_devices: unassigned
+            log_mode: log_mode_text(s.log_mode)
+            local_name: s.local_name.clone()
+            profiles
+            warnings: l.warnings.clone()
+        }
+    }
+    json_response(200, std.json.encode(j))
+}
+
+@derive(std.Json)
+pub struct BucketJ {
+    pub t: u64
+    pub total: u64
+    pub blocked: u64
+}
+
+@derive(std.Json)
+pub struct NameCountJ {
+    pub name: str
+    pub count: u64
+    pub category: str
+}
+
+@derive(std.Json)
+pub struct TopDeviceJ {
+    pub id: str
+    pub name: str
+    pub queries: u64
+    pub blocked: u64
+}
+
+@derive(std.Json)
+pub struct CategoryCountJ {
+    pub id: str
+    pub name: str
+    pub blocked: u64
+}
+
+@derive(std.Json)
+pub struct StatsJ {
+    pub hours: u64
+    pub bucket_secs: u64
+    pub buckets: Vec<BucketJ>
+    pub top_blocked: Vec<NameCountJ>
+    pub top_devices: Vec<TopDeviceJ>
+    pub categories: Vec<CategoryCountJ>
+}
+
+/// Reads an integer query parameter, clamped to `lo..=hi`, `dflt` when missing or bad.
+pub fn int_param(req: Request, key: str, dflt: u64, lo: u64, hi: u64) -> u64 {
+    let v = match req.param(key) {
+        .Some(t) => std.num.parse_u64(t) ?? dflt,
+        .None => dflt,
+    }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The lowest category id in `tags`, or "".
+pub fn first_category(tags: u64) -> str {
+    for i in 0..CATEGORY_IDS.len() {
+        if (tags >> i) & 1 == 1 {
+            return CATEGORY_IDS[i].clone()
+        }
+    }
+    ""
+}
+
+/// The `n` largest entries of a count map, largest first.
+pub fn top_counts(m: Map<str, u64>, n: u64) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    m.for_each { k, v => all.push((k.clone(), v)) }
+    all.sort_by { a, b => b.1.cmp(a.1) }
+    all.truncate(n)
+    all
+}
+
+/// The display name of the device owning client address `addr`, and its id.
+pub fn device_for_addr(s: gauze.config.Settings, addr: str) -> (str, str) {
+    match device_index_for_addr(s, addr) {
+        .Some(i) => (s.devices[i].id.clone(), s.devices[i].name.clone()),
+        .None => ("ip:$addr", ""),
+    }
+}
+
+pub fn get_stats(req: Request, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let hours = int_param(req, "hours", 24, 1, 24)
+    let step: u64 = if hours <= 2 { 1 } else { 10 }
+    let j: StatsJ = Shared.with_mutex(live) { mut l =>
+        let stats = l.stats
+        let buckets: Vec<BucketJ> = []
+        let now_min = now / 60
+        let mins = hours * 60
+        let first_min = (now_min + 1 - mins) / step * step
+        loop (b: u64 = first_min) {
+            if b > now_min {
+                break
+            }
+            let total: u64 = 0
+            let blocked: u64 = 0
+            for k in 0..step {
+                let m = b + k
+                if m <= now_min && now_min - m < 1440 {
+                    total += ring_get(stats.minutes, 1440, m, stats.minute_at)
+                    blocked += ring_get(stats.blocked_minutes, 1440, m, stats.minute_at)
+                }
+            }
+            buckets.push(BucketJ { t: b * 60, total, blocked })
+            continue(b + step)
+        }
+        let top: Vec<NameCountJ> = []
+        let tops = top_counts(stats.top_blocked, 20)
+        for x in tops {
+            let hit = l.index.lookup(std.bytes.of_str(x.0))
+            top.push(NameCountJ { name: x.0.clone(), count: x.1, category: first_category(hit.block) })
+        }
+        let devs: Vec<TopDeviceJ> = []
+        let pairs: Vec<(str, u64)> = []
+        l.clients.for_each { addr, cs => pairs.push((addr.clone(), cs.queries)) }
+        pairs.sort_by { a, b => b.1.cmp(a.1) }
+        pairs.truncate(10)
+        for x in pairs {
+            let addr = x.0.clone()
+            let q = x.1
+            let (id, name) = device_for_addr(l.settings, addr)
+            let blocked = match l.clients.get_view(addr) {
+                .Some(cs) => cs.blocked,
+                .None => 0,
+            }
+            devs.push(TopDeviceJ { id, name, queries: q, blocked })
+        }
+        let cats: Vec<CategoryCountJ> = []
+        for i in 0..CATEGORY_IDS.len() {
+            let n = stats.by_tag.get_cloned(i) ?? 0
+            if n > 0 {
+                cats.push(CategoryCountJ { id: CATEGORY_IDS[i].clone(), name: CATEGORY_NAMES[i].clone(), blocked: n })
+            }
+        }
+        StatsJ { hours, bucket_secs: step * 60, buckets, top_blocked: top, top_devices: devs, categories: cats }
+    }
+    json_response(200, std.json.encode(j))
+}
+
+@derive(std.Json)
+pub struct QueryJ {
+    pub t_ms: u64
+    pub device_id: str
+    pub device_name: str
+    pub client: str
+    pub name: str
+    pub r#type: str
+    pub outcome: str
+    pub blocked: bool
+    pub reason: str
+    pub reason_code: str
+    pub profile: str
+    pub latency_us: u64
+}
+
+@derive(std.Json)
+pub struct QueriesJ {
+    pub log_mode: str
+    pub newest_ms: u64
+    pub queries: Vec<QueryJ>
+}
+
+pub fn outcome_text(o: gauze.policy.Outcome) -> str {
+    match o {
+        .Forwarded => "forwarded",
+        .Cached => "cached",
+        .Blocked => "blocked",
+        .Rewritten => "rewritten",
+        .Local => "local",
+        .Failed => "failed",
+    }
+}
+
+/// The bit number of the lowest set bit of `mask` (64 when zero).
+pub fn bit_index(mask: u64) -> u64 {
+    for i in 0..64 {
+        if (mask >> i) & 1 == 1 {
+            return i
+        }
+    }
+    64
+}
+
+/// A short machine code for a reason (`tag:ads`, `service:tiktok`, `schedule`...). `Tag`
+/// carries the tag as a one-bit mask.
+pub fn reason_code(r: gauze.policy.Reason, table: Vec<gauze.filter.Service>) -> str {
+    match r {
+        .None => "",
+        .Tag(mask) => {
+            let bit = bit_index(mask)
+            if bit < CATEGORY_IDS.len() {
+                "tag:${CATEGORY_IDS[bit]}"
+            } else if bit >= 16 && bit < 56 {
+                match table.get_view(bit - 16) {
+                    .Some(sv) => "service:${sv.id}",
+                    .None => "service:unknown",
+                }
+            } else if bit == 56 {
+                "user_block"
+            } else {
+                "tag:other"
+            }
+        },
+        .UserBlock => "user_block",
+        .Schedule(_) => "schedule",
+        .Paused => "paused",
+        .Bypass => "bypass",
+        .SafeSearch => "safe_search",
+        .Allowed => "allowed",
+        .ProtectionOff => "protection_off",
+        .ListException => "list_exception",
+    }
+}
+
+/// A plain-English reason, from `gauze.policy.describe` ("" for an ordinary allowed query).
+pub fn reason_text(c: gauze.policy.Compiled, profile: u64, r: gauze.policy.Reason) -> str {
+    if r == gauze.policy.Reason.None {
+        return ""
+    }
+    gauze.policy.describe(c, profile, r)
+}
+
+pub fn get_queries(req: Request, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let limit = int_param(req, "limit", 200, 1, 1000)
+    let after = int_param(req, "after", 0, 0, std.u64.MAX)
+    let device = req.param("device") ?? ""
+    let only_blocked = (req.param("blocked") ?? "") == "1"
+    let table = gauze.filter.services()
+    let j: QueriesJ = Shared.with_mutex(live) { mut l =>
+        let s = l.settings
+        let out: Vec<QueryJ> = []
+        let newest: u64 = 0
+        let anon = s.log_mode == gauze.config.LogMode.Anonymous
+        let off = s.log_mode == gauze.config.LogMode.Off
+        let n = l.recent.len()
+        if !off {
+            for k in 0..n {
+                let e = l.recent[n - 1 - k]
+                if e.unix_ms > newest {
+                    newest = e.unix_ms
+                }
+                if e.unix_ms <= after || is_self_check(e, s.local_name) {
+                    continue
+                }
+                let blocked = e.outcome == gauze.policy.Outcome.Blocked || e.outcome == gauze.policy.Outcome.Rewritten
+                if only_blocked && !blocked {
+                    continue
+                }
+                let client = if anon { "" } else { ip_text(e.client) }
+                let (dev_id, dev_name) = if client.is_empty() { ("", "") } else { device_for_addr(s, client) }
+                if !device.is_empty() && dev_id != device {
+                    continue
+                }
+                let pid = match s.profiles.get_view(e.profile) {
+                    .Some(p) => p.id.clone(),
+                    .None => "",
+                }
+                out.push(QueryJ { t_ms: e.unix_ms, device_id: dev_id, device_name: dev_name, client, name: e.name.clone(), r#type: qtype_name(e.qtype), outcome: outcome_text(e.outcome), blocked, reason: reason_text(l.policy, e.profile, e.reason), reason_code: reason_code(e.reason, table), profile: pid, latency_us: e.latency_us.to_u64() })
+                if out.len() >= limit {
+                    break
+                }
+            }
+        }
+        QueriesJ { log_mode: log_mode_text(s.log_mode), newest_ms: if newest > after { newest } else { after }, queries: out }
+    }
+    json_response(200, std.json.encode(j))
+}
+
+@derive(std.Json)
+pub struct CheckResultJ {
+    pub profile: str
+    pub profile_name: str
+    pub action: str
+    pub reason: str
+    pub reason_code: str
+    pub target: str
+}
+
+@derive(std.Json)
+pub struct CheckJ {
+    pub name: str
+    pub categories: Vec<str>
+    pub services: Vec<str>
+    pub results: Vec<CheckResultJ>
+}
+
+pub fn get_check(req: Request, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let raw = req.param("name") ?? ""
+    let .Some(name) = normalize_name(raw) else {
+        return json_response(400, error_json("That doesn't look like a website name.", "name"))
+    }
+    let table = gauze.filter.services()
+    let j: CheckJ = Shared.with_mutex(live) { mut l =>
+        let s = l.settings
+        let hit = l.index.lookup(std.bytes.of_str(name))
+        let at = gauze.policy.now_at(now, s.utc_offset_min)
+        let results: Vec<CheckResultJ> = []
+        for i in 0..s.profiles.len() {
+            let p = s.profiles[i]
+            let d = gauze.policy.decide(l.policy, i, name, 1, hit, at)
+            let (action, reason, target) = match d {
+                .Pass { reason } => ("allow", reason, ""),
+                .Block { reason } => ("block", reason, ""),
+                .Rewrite { target, reason } => ("rewrite", reason, target.clone()),
+                .Local { .. } => ("local", gauze.policy.Reason.None, ""),
+                .NoData { reason } => ("block", reason, ""),
+            }
+            let shown = if action == "local" { "Gauze's own address" } else { gauze.policy.describe(l.policy, i, reason) }
+            results.push(CheckResultJ { profile: p.id.clone(), profile_name: p.name.clone(), action, reason: shown, reason_code: reason_code(reason, table), target })
+        }
+        CheckJ { name: name.clone(), categories: category_ids(hit.block), services: service_ids(hit.block, table), results }
+    }
+    json_response(200, std.json.encode(j))
+}

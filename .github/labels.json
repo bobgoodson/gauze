@@ -1,0 +1,19 @@
+[
+  {"name": "bug", "color": "d73a4a", "description": "Something doesn't work as it should", "model": true},
+  {"name": "feature", "color": "0e8a7d", "description": "A new idea or improvement", "model": true},
+  {"name": "site-broke", "color": "e99695", "description": "A website or app stopped working behind Gauze", "model": true},
+  {"name": "blocklist-data", "color": "c5def5", "description": "Built-in service or workaround lists, list catalog", "model": true},
+  {"name": "docs", "color": "0075ca", "description": "Documentation", "model": true},
+  {"name": "ui-text", "color": "bfdadc", "description": "Wording in the dashboard", "model": true},
+  {"name": "question", "color": "d876e3", "description": "A question rather than a bug", "model": true},
+  {"name": "needs-repro", "color": "fbca04", "description": "Waiting for steps or details to reproduce", "model": true},
+  {"name": "good-first-issue", "color": "7057ff", "description": "Good for a first contribution", "model": true},
+  {"name": "duplicate", "color": "cfd3d7", "description": "Already reported elsewhere", "model": false},
+  {"name": "security", "color": "b60205", "description": "Security-relevant: Bob reviews", "model": false},
+  {"name": "privacy-boundary", "color": "5319e7", "description": "Touches the compiler-checked privacy contract: Bob reviews", "model": false},
+  {"name": "dependencies", "color": "0366d6", "description": "Manifests, vendored code, the toolchain: Bob reviews", "model": false},
+  {"name": "workflows", "color": "1d76db", "description": "CI, templates or the maintainer's own rails: Bob reviews", "model": false},
+  {"name": "low-risk", "color": "c2e0c6", "description": "Set by scripts/maintainer/risk.py only: may auto-merge when CI is green", "model": false},
+  {"name": "needs-bob", "color": "f9d0c4", "description": "Waiting for Bob (he is notified)", "model": false},
+  {"name": "bot-triaged", "color": "ededed", "description": "Triaged by Bob Bot", "model": false}
+]

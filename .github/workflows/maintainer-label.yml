@@ -1,0 +1,53 @@
+# Bob Bot (maintainer): labels every pull request with its risk (low-risk or needs-bob, plus
+# privacy-boundary / security / dependencies / workflows). No AI. OFF until launch day: every
+# job is skipped unless the repository variable MAINTAINER_ENABLED is "true".
+#
+# pull_request_target so it can label pull requests from forks. It runs the base branch's
+# risk.py on the diff as text and never checks out or runs the pull request's code.
+name: maintainer-label
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  classify:
+    if: vars.MAINTAINER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Classify and label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr diff "$N" -R "$GITHUB_REPOSITORY" > /tmp/pr.diff
+          python3 scripts/maintainer/risk.py --diff /tmp/pr.diff | tee /tmp/risk.json
+          python3 - <<'EOF'
+          import json, os, subprocess
+          r = json.load(open("/tmp/risk.json"))
+          repo, n = os.environ["GITHUB_REPOSITORY"], os.environ["N"]
+          rails = {"low-risk", "needs-bob", "privacy-boundary", "security", "dependencies", "workflows"}
+          want = set(r["labels"]) & rails
+          have = set(json.loads(subprocess.check_output(
+              ["gh", "pr", "view", n, "-R", repo, "--json", "labels", "--jq", "[.labels[].name]"])))
+          for l in sorted((have & rails) - want):
+              subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/issues/{n}/labels/{l}"], check=False)
+          add = sorted(set(r["labels"]) - have)
+          if add:
+              subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{n}/labels", "--input", "-"],
+                             input=json.dumps({"labels": add}), text=True, check=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### Risk: {r['risk']}\n\n" + "".join(f"- {x}\n" for x in r["reasons"]))
+          EOF

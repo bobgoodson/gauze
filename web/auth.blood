@@ -1,0 +1,307 @@
+/// Dashboard sign-in: the password hash (Argon2id from `std.crypto`, stored in PHC form in
+/// `Settings.password_hash`), in-memory sessions and a per-address sign-in rate limit.
+namespace gauze.web
+
+/// Argon2id cost for new hashes: 19 MiB, 2 passes, 1 lane (the OWASP baseline). Small enough for
+/// a Raspberry Pi, slow enough to make guessing expensive.
+pub const HASH_MEM_KIB: u32 = 19456
+pub const HASH_ITERATIONS: u32 = 2
+/// Upper bounds accepted when reading a stored hash, so a hand-edited settings file cannot make
+/// sign-in take minutes or gigabytes.
+pub const HASH_MAX_MEM_KIB: u32 = 262144
+pub const HASH_MAX_ITERATIONS: u32 = 10
+
+/// Shortest and longest password accepted.
+pub const PASSWORD_MIN: u64 = 8
+pub const PASSWORD_MAX: u64 = 256
+
+/// Sign-in attempts allowed per client address per minute.
+pub const LOGIN_PER_MINUTE: u64 = 5
+/// Sign-in attempts allowed per minute in total from connections whose address is unknown
+/// (getpeername failed; normally never).
+pub const LOGIN_PER_MINUTE_ANY: u64 = 10
+/// Wrong passwords in a row from one address before it has to wait; each further wrong one
+/// doubles the wait, from 1 minute up to `LOGIN_LOCK_MAX_MS`.
+pub const LOGIN_FREE_FAILS: u64 = 5
+pub const LOGIN_LOCK_MAX_MS: u64 = 3600000
+/// Addresses remembered at once (the oldest are forgotten first).
+pub const LOGIN_MAX_ADDRS: u64 = 1024
+
+/// One address's recent sign-in history.
+pub struct LoginLog {
+    /// Unix milliseconds of attempts in the last minute (newest last).
+    pub recent: Vec<u64>
+    /// Wrong passwords in a row.
+    pub fails: u64
+    /// No attempts accepted before this (Unix milliseconds).
+    pub locked_until: u64
+    /// Last attempt (Unix milliseconds), for forgetting old entries.
+    pub last: u64
+}
+
+/// Name of the session cookie.
+pub const COOKIE: str = "gauze_session"
+
+/// Plain-English problem with a new password, or "" when it is acceptable.
+pub fn password_problem(pw: str) -> str {
+    if pw.len() < PASSWORD_MIN {
+        "Please use at least 8 characters for the password."
+    } else if pw.len() > PASSWORD_MAX {
+        "That password is too long (256 characters at most)."
+    } else {
+        ""
+    }
+}
+
+/// Hashes `password` with a fresh random salt, at the given cost, into PHC form:
+/// `$argon2id$v=19$m=<kib>,t=<passes>,p=1$<salt b64>$<hash b64>`. Returns "" when the system has
+/// no randomness to give (the caller reports an error).
+pub fn hash_password_with(password: str, mem_kib: u32, iterations: u32) -> str needs { std.sys.Random } {
+    let salt: Vec<u8> = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => [] }
+    if salt.len() != 16 {
+        return ""
+    }
+    let tag: Vec<u8> = try {
+        std.crypto.argon2id(std.bytes.of_str(password), salt, mem_kib, iterations, 1, 32)?
+    } catch {
+        _err => [],
+    }
+    if tag.is_empty() {
+        return ""
+    }
+    let out = "$$argon2id$$v=19$$m="
+    out.push_u64(mem_kib.to_u64())
+    out.push(",t=")
+    out.push_u64(iterations.to_u64())
+    out.push(",p=1$$")
+    out.push(std.enc.base64_str(salt, .StandardNoPad))
+    out.push("$$")
+    out.push(std.enc.base64_str(tag, .StandardNoPad))
+    out
+}
+
+/// Hashes `password` at the production cost.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } {
+    hash_password_with(password, HASH_MEM_KIB, HASH_ITERATIONS)
+}
+
+/// Reads `key=<number>` from a PHC parameter list such as `m=19456,t=2,p=1`.
+priv fn phc_param(params: str, key: str) -> u64 {
+    for part in params.split(",") {
+        if part.starts_with(key) && part.len() > key.len() && part.byte(key.len()) == '=' {
+            return try { std.num.parse_u64(part[key.len() + 1..])? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+        }
+    }
+    0
+}
+
+/// Whether `password` matches the stored PHC `hash`. Any malformed or out-of-bounds hash simply
+/// does not match. The final comparison is constant-time.
+pub fn verify_password(password: str, hash: str) -> bool {
+    let parts = hash.split("$$")
+    // "", "argon2id", "v=19", "m=..,t=..,p=..", salt, tag
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" || parts[2] != "v=19" {
+        return false
+    }
+    let m = phc_param(parts[3], "m")
+    let t = phc_param(parts[3], "t")
+    let p = phc_param(parts[3], "p")
+    if m < 8 || m > HASH_MAX_MEM_KIB.to_u64() || t < 1 || t > HASH_MAX_ITERATIONS.to_u64() || p != 1 {
+        return false
+    }
+    let salt: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(parts[4]), .StandardNoPad)? } catch { std.Malformed { .. } => [] }
+    let want: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(parts[5]), .StandardNoPad)? } catch { std.Malformed { .. } => [] }
+    if salt.len() < 8 || want.len() < 16 || want.len() > 64 {
+        return false
+    }
+    let got: Vec<u8> = try {
+        std.crypto.argon2id(std.bytes.of_str(password), salt, m.to_u32(), t.to_u32(), 1, want.len())?
+    } catch {
+        _err => [],
+    }
+    got.len() == want.len() && std.crypto.ct_eq(got, want)
+}
+
+/// One signed-in browser.
+@derive(Copy)
+pub struct Session {
+    /// Unix milliseconds after which the session is no longer accepted.
+    pub expires_ms: u64
+}
+
+/// Sessions and sign-in attempts, owned by the dashboard (lost on restart, by design).
+pub struct Auth {
+    pub sessions: Map<str, Session>
+    /// Client address -> its recent sign-in history.
+    pub attempts: Map<str, LoginLog>
+    /// Session lifetime in milliseconds.
+    pub session_ms: u64 = 2592000000
+}
+
+pub fn Auth.new(session_secs: u64) -> Auth {
+    Auth { sessions: Map.new(), attempts: Map.new(), session_ms: session_secs * 1000 }
+}
+
+/// Most sessions kept at once; the oldest are dropped first.
+pub const MAX_SESSIONS: u64 = 256
+
+/// Starts a session and returns its token (64 hex characters), or "" without randomness.
+pub fn Auth.start(mut a: Auth, now_ms: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => [] }
+    if raw.len() != 32 {
+        return ""
+    }
+    let token = std.enc.hex_str(raw)
+    a.prune(now_ms)
+    if a.sessions.len() >= MAX_SESSIONS {
+        // Drop the session closest to expiry.
+        let oldest: str = ""
+        let oldest_at: u64 = std.u64.MAX
+        a.sessions.for_each { k, s =>
+            if s.expires_ms < oldest_at {
+                oldest_at = s.expires_ms
+                oldest = k.clone()
+            }
+        }
+        let _ = a.sessions.remove(oldest)
+    }
+    a.sessions.insert(token.clone(), Session { expires_ms: now_ms + a.session_ms })
+    token
+}
+
+/// Whether `token` is a live session.
+pub fn Auth.check(a: Auth, token: str, now_ms: u64) -> bool {
+    if token.len() != 64 {
+        return false
+    }
+    match a.sessions.get_view(token) {
+        .Some(s) => s.expires_ms > now_ms,
+        .None => false,
+    }
+}
+
+/// Ends one session.
+pub fn Auth.end(mut a: Auth, token: str) {
+    let _ = a.sessions.remove(token)
+}
+
+/// Ends every session except `keep` (after a password change).
+pub fn Auth.end_others(mut a: Auth, keep: str) {
+    let kept: Option<Session> = a.sessions.lookup(keep)
+    a.sessions = Map.new()
+    if kept is .Some(s) {
+        a.sessions.insert(keep.clone(), s)
+    }
+}
+
+/// Forgets expired sessions and old attempts.
+pub fn Auth.prune(mut a: Auth, now_ms: u64) {
+    let dead: Vec<str> = []
+    a.sessions.for_each { k, s =>
+        if s.expires_ms <= now_ms {
+            dead.push(k.clone())
+        }
+    }
+    for k in dead {
+        let _ = a.sessions.remove(k)
+    }
+    // An address is forgotten an hour after its last attempt (and once any wait is over), so
+    // its back-off keeps growing while it keeps guessing.
+    let stale: Vec<str> = []
+    a.attempts.for_each { k, v =>
+        if v.last + LOGIN_LOCK_MAX_MS <= now_ms && v.locked_until <= now_ms {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        let _ = a.attempts.remove(k)
+    }
+}
+
+/// Records a sign-in attempt from `client` (its IP address, "" when unknown). Returns 0 when
+/// it may go ahead, else the number of seconds until the next attempt is allowed. Each address
+/// has its own limits, so a child guessing on one device can't lock parents out on another.
+pub fn Auth.attempt(mut a: Auth, client: str, now_ms: u64) -> u64 {
+    if a.attempts.len() >= LOGIN_MAX_ADDRS {
+        a.prune(now_ms)
+        if a.attempts.len() >= LOGIN_MAX_ADDRS {
+            // Forget the address heard from least recently.
+            let oldest: str = ""
+            let at: u64 = std.u64.MAX
+            a.attempts.for_each { k, v =>
+                if v.last < at {
+                    at = v.last
+                    oldest = k.clone()
+                }
+            }
+            let _ = a.attempts.remove(oldest)
+        }
+    }
+    let log = a.attempts.lookup(client) ?? LoginLog { recent: [], fails: 0, locked_until: 0, last: 0 }
+    if log.locked_until > now_ms {
+        return (log.locked_until - now_ms + 999) / 1000
+    }
+    let recent: Vec<u64> = []
+    for i in 0..log.recent.len() {
+        let t = log.recent[i]
+        if t + 60000 > now_ms {
+            recent.push(t)
+        }
+    }
+    let limit = if client.is_empty() { LOGIN_PER_MINUTE_ANY } else { LOGIN_PER_MINUTE }
+    if recent.len() >= limit {
+        let wait_ms = recent[0] + 60000 - now_ms
+        log.recent = recent
+        a.attempts.insert(client.clone(), log)
+        return (wait_ms + 999) / 1000
+    }
+    recent.push(now_ms)
+    log.recent = recent
+    log.last = now_ms
+    a.attempts.insert(client.clone(), log)
+    0
+}
+
+/// Records a wrong password from `client`: after `LOGIN_FREE_FAILS` in a row it must wait 1
+/// minute, then 2, 4, ... up to an hour.
+pub fn Auth.failed(mut a: Auth, client: str, now_ms: u64) {
+    let log = a.attempts.lookup(client) ?? LoginLog { recent: [], fails: 0, locked_until: 0, last: now_ms }
+    log.fails += 1
+    log.last = now_ms
+    if log.fails >= LOGIN_FREE_FAILS {
+        let doublings = if log.fails - LOGIN_FREE_FAILS > 6 { 6 } else { log.fails - LOGIN_FREE_FAILS }
+        let wait = 60000 * (1u64 << doublings)
+        log.locked_until = now_ms + if wait > LOGIN_LOCK_MAX_MS { LOGIN_LOCK_MAX_MS } else { wait }
+    }
+    a.attempts.insert(client.clone(), log)
+}
+
+/// Records a right password from `client`: its count starts again.
+pub fn Auth.succeeded(mut a: Auth, client: str) {
+    let _ = a.attempts.remove(client)
+}
+
+/// The session token from a `Cookie` header value, or "".
+pub fn cookie_token(cookie: str) -> str {
+    for part in cookie.split(";") {
+        let p = part.trim()
+        let prefix = "$COOKIE="
+        if p.starts_with(prefix) {
+            return p[prefix.len()..].clone()
+        }
+    }
+    ""
+}
+
+/// The `Set-Cookie` value for a new session.
+pub fn session_cookie(token: str, max_age_secs: u64) -> str {
+    "$COOKIE=$token; HttpOnly; SameSite=Strict; Path=/; Max-Age=$max_age_secs"
+}
+
+/// The `Set-Cookie` value that removes the session cookie.
+pub fn clear_cookie() -> str {
+    "$COOKIE=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+}

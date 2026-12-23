@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/gauze
+/dist/
+/bench/results/raw/
+*.dSYM
+.DS_Store
+/.maintainer/
+__pycache__/

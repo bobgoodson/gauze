@@ -1,0 +1,120 @@
+namespace gauze
+
+priv fn base_settings() -> gauze.config.Settings {
+    let s = gauze.config.defaults()
+    s.devices = []
+    s
+}
+
+priv fn nb(ip: str, mac: str) -> Neighbour {
+    Neighbour { ip: ip.clone(), mac: mac.clone() }
+}
+
+test "a new client with a known MAC becomes a named device on the default profile" {
+    let s = base_settings()
+    let .Some(out) = discover(s, ["192.168.1.20"], [nb("192.168.1.20", "a4:5e:60:00:00:01")], [], [], 100) else { assert false; return }
+    assert out.devices.len() == 1
+    let d = out.devices[0].clone()
+    assert d.id == "a4:5e:60:00:00:01"
+    assert d.mac == "a4:5e:60:00:00:01"
+    assert d.name == "New device (Apple)"
+    assert d.ips == ["192.168.1.20"]
+    assert d.profile == ""
+    assert d.first_seen == 100
+    // Nothing new the second time.
+    assert discover(out, ["192.168.1.20"], [nb("192.168.1.20", "a4:5e:60:00:00:01")], [], [], 200).is_none()
+}
+
+test "DHCP lease hostnames name devices" {
+    let s = base_settings()
+    let leases: Vec<gauze.store.Lease> = [gauze.store.Lease { mac: "b8:27:eb:00:00:02", ip: "192.168.1.30", hostname: "kids-pi", expires: 0 }]
+    let .Some(out) = discover(s, ["192.168.1.30"], [nb("192.168.1.30", "b8:27:eb:00:00:02")], leases, [], 1) else { assert false; return }
+    assert out.devices[0].name == "kids pi"
+}
+
+test "IPv6 addresses of a known device are attached so its profile follows it" {
+    let s = base_settings()
+    s.devices.push(gauze.config.Device { id: "a4:5e:60:00:00:01", name: "Emma's iPad", mac: "a4:5e:60:00:00:01", ips: ["192.168.1.20"], profile: "kids" })
+    let neigh: Vec<Neighbour> = [nb("192.168.1.20", "a4:5e:60:00:00:01"), nb("fd4c:6ea::54", "a4:5e:60:00:00:01"), nb("fe80::1", "a4:5e:60:00:00:01")]
+    let .Some(out) = discover(s, ["fd4c:6ea:0:0:0:0:0:54"], neigh, [], [], 1) else { assert false; return }
+    assert out.devices.len() == 1
+    let d = out.devices[0].clone()
+    assert d.profile == "kids"
+    assert d.ips[0] == "192.168.1.20"
+    assert d.ips.contains("fd4c:6ea:0:0:0:0:0:54")
+    assert d.ips.contains("fe80:0:0:0:0:0:0:1")
+    assert d.ips.len() == 3
+}
+
+test "a device's address list is capped, newest kept" {
+    let s = base_settings()
+    s.devices.push(gauze.config.Device { id: "a4:5e:60:00:00:01", name: "Phone", mac: "a4:5e:60:00:00:01", ips: ["192.168.1.20"], profile: "kids" })
+    let neigh: Vec<Neighbour> = []
+    for i in 1..30 {
+        neigh.push(nb("fd00::$i", "a4:5e:60:00:00:01"))
+    }
+    let .Some(out) = discover(s, [], neigh, [], [], 1) else { assert false; return }
+    let ips = out.devices[0].ips.clone()
+    assert ips.len() == DEVICE_IPS_MAX
+    assert ips[0] == "192.168.1.20"
+    assert ips.contains("fd00:0:0:0:0:0:0:29")
+}
+
+test "an address that moved to another device leaves the old one; profiles stay" {
+    let s = base_settings()
+    s.devices.push(gauze.config.Device { id: "a4:5e:60:00:00:01", name: "Old", mac: "a4:5e:60:00:00:01", ips: ["192.168.1.20"], profile: "kids" })
+    s.devices.push(gauze.config.Device { id: "b8:27:eb:00:00:02", name: "Pi", mac: "b8:27:eb:00:00:02", ips: [], profile: "devices" })
+    let .Some(out) = discover(s, ["192.168.1.20"], [nb("192.168.1.20", "b8:27:eb:00:00:02")], [], [], 1) else { assert false; return }
+    assert out.devices[0].ips.is_empty()
+    assert out.devices[0].profile == "kids"
+    assert out.devices[1].ips == ["192.168.1.20"]
+    assert out.devices[1].profile == "devices"
+}
+
+test "unknown MAC: an ip device, upgraded in place when the MAC appears" {
+    let s = base_settings()
+    let .Some(a) = discover(s, ["192.168.1.40", "127.0.0.1", "fd00::9", "junk"], [], [], [], 1) else { assert false; return }
+    assert a.devices.len() == 1
+    assert a.devices[0].id == "ip:192.168.1.40"
+    let b0 = a.clone()
+    b0.devices[0].profile = "teen"
+    b0.devices[0].name = "Sam's laptop"
+    let .Some(b) = discover(b0, ["192.168.1.40"], [nb("192.168.1.40", "00:11:22:33:44:55")], [], [], 2) else { assert false; return }
+    assert b.devices.len() == 1
+    assert b.devices[0].id == "00:11:22:33:44:55"
+    assert b.devices[0].name == "Sam's laptop"
+    assert b.devices[0].profile == "teen"
+}
+
+test "this machine is named, and names never clash" {
+    let s = base_settings()
+    let .Some(a) = discover(s, ["192.168.1.2"], [], [], ["192.168.1.2"], 1) else { assert false; return }
+    assert a.devices[0].name == "This computer (Gauze)"
+    let .Some(b) = discover(a, ["192.168.1.21", "192.168.1.22"], [nb("192.168.1.21", "a4:5e:60:00:00:01"), nb("192.168.1.22", "a4:5e:60:00:00:02")], [], [], 1) else { assert false; return }
+    assert b.devices[1].name == "New device (Apple)"
+    assert b.devices[2].name == "New device (Apple) 2"
+}
+
+test "the device list is bounded" {
+    let s = base_settings()
+    let clients: Vec<str> = []
+    for i in 0..600 {
+        clients.push("10.0.${i / 250}.${i % 250 + 1}")
+    }
+    let .Some(out) = discover(s, clients, [], [], [], 1) else { assert false; return }
+    assert out.devices.len() == DEVICES_MAX
+}
+
+test "parse_gateway reads macOS, ip route and /proc/net/route" {
+    let mac = """
+   route to: default
+destination: default
+    gateway: 192.168.1.254
+  interface: en0
+"""
+    assert parse_gateway(mac) == "192.168.1.254"
+    assert parse_gateway("default via 10.0.0.1 dev eth0 proto dhcp metric 100") == "10.0.0.1"
+    assert parse_gateway("Iface\tDestination\tGateway \tFlags\nwlan0\t00000000\t0101A8C0\t0003\n") == "192.168.1.1"
+    assert parse_gateway("") == ""
+    assert parse_gateway("gateway: nonsense") == ""
+}

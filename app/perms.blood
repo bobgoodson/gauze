@@ -1,0 +1,70 @@
+/// Who can read Gauze's files: the data folder and the service log are tightened to the
+/// account Gauze runs as on every start.
+namespace gauze
+
+/// Sets `path` itself (never a symbolic link's target: opened with O_NOFOLLOW, then `fchmod`)
+/// to `mode` when it grants anything to group or others. True when it changed something.
+/// Best-effort: anything not ours to change is left alone.
+pub fn tighten_path(path: str, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return false } }
+    if st.kind is .Symlink || st.mode == 0 { return false }
+    if (st.mode.to_u64() & 63) == 0 { return false }
+    let changed = try {
+        let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+        let raw = std.os.into_raw(move fd)
+        let ok = try { std.os.fchmod(raw, mode)?; true } catch { std.os.Errno { .. } => false }
+        let _ = try std.os.close(std.os.from_raw(raw))
+        ok
+    } catch { std.os.Errno { .. } => false }
+    changed
+}
+
+/// Makes the data folder readable only by Gauze's account: folders 0700, files 0600, where
+/// they are looser (symbolic links are skipped, not followed). Returns how many were changed.
+pub fn tighten_tree(dir: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    tighten_in(dir, 0)
+}
+
+priv fn tighten_in(dir: str, depth: u64) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let n: u64 = if tighten_path(dir, 448) { 1 } else { 0 }
+    if depth > 4 { return n }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return n } }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            n += tighten_in(path, depth + 1)
+        } else if e.kind is .File {
+            if tighten_path(path, 384) { n += 1 }
+        }
+    }
+    n
+}
+
+/// The log files a launchd plist names (`StandardOutPath`, `StandardErrorPath`).
+pub fn plist_logs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["StandardOutPath", "StandardErrorPath"] {
+        let tag = "<key>$key</key>"
+        let .Ok(at) = try text.find(tag) else { continue }
+        let rest: str = text[at + tag.len()..]
+        let .Ok(open) = try rest.find("<string>") else { continue }
+        let .Ok(close) = try rest.find("</string>") else { continue }
+        if close <= open + 8 { continue }
+        let v: str = rest[open + 8..close]
+        let path = v.trim()
+        if path.starts_with("/") && !out.contains(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// On every start: tightens the data folder, and on macOS the service's log file(s) named in
+/// the installed plist (so the setup code printed there is readable only by root).
+pub fn tighten_files(dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let n = tighten_tree(dir)
+    if n > 0 { note("tightened permissions on $n file(s) in $dir (readable only by this account now)") }
+    if std.os.target() is .Linux { return }
+    let plist = std.sys.Fs.read_text(PLIST_PATH) ?? ""
+    for log in plist_logs(plist) {
+        if tighten_path(log, 384) { note("tightened permissions on $log") }
+    }
+}

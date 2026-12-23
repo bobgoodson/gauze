@@ -1,0 +1,337 @@
+/// The answer cache: upstream answers by (name, type, class, DO, CD), bounded by
+/// `settings.cache_entries` with least-recently-used eviction. Answers keep their upstream
+/// bytes; `gauze.dns.reuse` patches the ID, the client's letter case and the TTLs on the way out.
+/// Expired entries stay until evicted so they can be served stale (TTL 30) when every upstream
+/// fails: the house keeps working when the internet hiccups.
+namespace gauze.core
+
+priv const NIL: u32 = 0xffff_ffff
+
+/// Expired answers older than this (seconds past expiry) are never served stale (RFC 8767
+/// suggests one to three days).
+pub const STALE_MAX_S: u64 = 86400
+
+/// The TTL a stale answer is served with.
+pub const STALE_TTL: u32 = 30
+
+/// Negative answers (NXDOMAIN / no data) are cached at most this long.
+pub const NEGATIVE_MAX_TTL: u32 = 3600
+
+priv struct Slot {
+    key: str
+    msg: Vec<u8>
+    stored_ns: u64
+    /// Seconds the entry is fresh for (clamped).
+    ttl: u32
+    /// The answer's own smallest TTL (unclamped), used to serve it stale at `STALE_TTL`.
+    orig_min: u32
+    /// The answer's CNAME / DNAME / HTTPS-alias targets, re-checked against the asking
+    /// device's profile on every hit (`chain_targets`). Usually empty.
+    chain: Vec<str>
+    /// Private addresses were removed from this answer (DNS rebinding protection), so a device
+    /// exempt from that must not be given it.
+    stripped: bool
+    prev: u32
+    next: u32
+}
+
+/// An LRU answer cache. Wrap it in `Shared<Mutex<Cache>>`; every operation is short.
+pub struct Cache {
+    priv map: std.SecureMap<str, u32>
+    priv slots: Vec<Slot>
+    /// Most recently used.
+    priv head: u32
+    /// Least recently used (evicted first).
+    priv tail: u32
+    priv cap: u64
+    pub hits: u64
+    pub misses: u64
+    pub stale_hits: u64
+    pub evictions: u64
+    /// Monotonic ns of the next sweep of long-expired entries.
+    priv sweep_next: u64
+}
+
+
+/// What a cache lookup found.
+@derive(Copy, Eq, Show)
+pub enum Lookup {
+    /// A fresh answer was written to `out`.
+    Fresh
+    /// An expired answer was written to `out` (only when stale answers were allowed).
+    Stale
+    /// Nothing usable; `out` is empty.
+    Miss
+}
+
+/// A cache holding at most `cap` answers (0 = caching off). The hash key is random per process,
+/// so clients cannot pick names that collide.
+pub fn Cache.new(cap: u64) -> Cache needs { std.sys.Random } fails { std.sys.IoError } {
+    Cache {
+        map: std.SecureMap.new()?
+        slots: []
+        head: NIL
+        tail: NIL
+        cap
+        hits: 0
+        misses: 0
+        stale_hits: 0
+        evictions: 0
+        sweep_next: 0
+    }
+}
+
+pub fn Cache.len(c: Cache) -> u64 { c.slots.len() }
+
+pub fn Cache.capacity(c: Cache) -> u64 { c.cap }
+
+/// Changes the bound; shrinking evicts the least recently used answers at once.
+pub fn Cache.set_capacity(mut c: Cache, cap: u64) {
+    c.cap = cap
+    if c.slots.len() > cap {
+        // Rebuild from the most recent entries; rare (a settings change), so simplicity wins.
+        let keep: Vec<Slot> = []
+        let i = c.head
+        while i != NIL && keep.len() < cap {
+            let s = c.slots[i.to_u64()].clone()
+            i = s.next
+            keep.push(s)
+        }
+        c.slots = []
+        c.map.clear()
+        c.head = NIL
+        c.tail = NIL
+        let n = keep.len()
+        // `keep` is newest first: insert oldest first so the newest ends up at the head.
+        for j in 0..n {
+            let s = keep[n - 1 - j].clone()
+            let idx = c.slots.len().to_u32()
+            c.map.insert(s.key.clone(), idx)
+            c.slots.push(Slot { prev: NIL, next: NIL, ..s })
+            link_front(mut c, idx)
+        }
+    }
+}
+
+/// Drops every answer (keeps the counters).
+pub fn Cache.clear(mut c: Cache) {
+    c.slots = []
+    c.map.clear()
+    c.head = NIL
+    c.tail = NIL
+}
+
+/// The cache key for a query: lower-case name, type, class, and the DO and CD bits (a client
+/// asking for DNSSEC records must not get an answer cached without them, and vice versa).
+pub fn cache_key(q: gauze.dns.Query) -> str {
+    let k: str = q.question.name.clone()
+    k.push("|")
+    std.text.push_u64(mut k, q.question.qtype.to_u64())
+    k.push("|")
+    std.text.push_u64(mut k, q.question.qclass.to_u64())
+    let do_bit = if q.edns is .Some(e) { e.do_bit } else { false }
+    k.push(if do_bit { "|d" } else { "|-" })
+    k.push(if q.cd { "c" } else { "-" })
+    k
+}
+
+/// Answers `q` (whose wire bytes are `raw`) from the entry under `key` into `out`, fitting
+/// `limit` bytes. A fresh entry is answered with its TTLs counted down; an expired one only when
+/// `allow_stale` (and not older than `STALE_MAX_S` past expiry), with TTLs of about
+/// `STALE_TTL`. A malformed entry is dropped.
+pub fn Cache.answer(mut c: Cache, key: str, q: gauze.dns.Query, raw: [u8], limit: u64, now_ns: u64, allow_stale: bool, mut out: std.bytes.Bytes) -> Lookup {
+    out.clear()
+    if now_ns >= c.sweep_next { let _ = c.sweep(now_ns) }
+    let .Some(iv) = c.map.get_cloned_str(key) else {
+        c.misses += 1
+        return Lookup.Miss
+    }
+    let idx: u32 = iv
+    let i = idx.to_u64()
+    let age_s: u64 = if now_ns > c.slots[i].stored_ns { (now_ns - c.slots[i].stored_ns) / 1_000_000_000 } else { 0 }
+    let ttl = c.slots[i].ttl.to_u64()
+    let fresh = age_s < ttl
+    if !fresh {
+        if !allow_stale || age_s - ttl > STALE_MAX_S {
+            c.misses += 1
+            return Lookup.Miss
+        }
+    }
+    let elapsed: u32 = if fresh {
+        age_s.to_u32()
+    } else {
+        let m = c.slots[i].orig_min
+        if m > STALE_TTL { m - STALE_TTL } else { 0 }
+    }
+    let ok = try {
+        gauze.dns.reuse(c.slots[i].msg, q, raw, elapsed, limit, mut out)?
+        true
+    } catch {
+        gauze.dns.Bad { .. } => false,
+    }
+    if !ok {
+        out.clear()
+        remove_slot(mut c, idx)
+        c.misses += 1
+        return Lookup.Miss
+    }
+    unlink(mut c, idx)
+    link_front(mut c, idx)
+    if fresh {
+        c.hits += 1
+        Lookup.Fresh
+    } else {
+        c.stale_hits += 1
+        Lookup.Stale
+    }
+}
+
+/// True when `key`'s answer had private addresses removed (DNS rebinding protection).
+pub fn Cache.stripped(c: Cache, key: str) -> bool {
+    let .Some(idx) = c.map.get_cloned_str(key) else { return false }
+    c.slots[idx.to_u64()].stripped
+}
+
+/// How often long-expired answers are swept out of memory.
+pub const SWEEP_EVERY_NS: u64 = 60_000_000_000
+
+/// Removes every answer that expired more than `STALE_MAX_S` ago (it can't even be served
+/// stale), with its alias targets, so names don't linger in memory. Called by `answer` once a
+/// minute; returns how many went.
+pub fn Cache.sweep(mut c: Cache, now_ns: u64) -> u64 {
+    c.sweep_next = now_ns + SWEEP_EVERY_NS
+    let gone: u64 = 0
+    let i = c.slots.len()
+    while i > 0 {
+        i -= 1
+        let s = c.slots[i]
+        let age_s: u64 = if now_ns > s.stored_ns { (now_ns - s.stored_ns) / 1_000_000_000 } else { 0 }
+        if age_s > s.ttl.to_u64() + STALE_MAX_S {
+            remove_slot(mut c, i.to_u32())
+            gone += 1
+        }
+    }
+    gone
+}
+
+/// The alias targets stored with `key`'s answer (empty when none, or no entry).
+pub fn Cache.chain(c: Cache, key: str) -> Vec<str> {
+    let .Some(idx) = c.map.get_cloned_str(key) else { return [] }
+    let s = c.slots[idx.to_u64()]
+    if s.chain.is_empty() { [] } else { s.chain.clone() }
+}
+
+/// A copy of the fresh message under `key` and its age in seconds (for answers Gauze builds
+/// from cached records, such as safe-search rewrites).
+pub fn Cache.get_message(c: Cache, key: str, now_ns: u64) -> Option<(Vec<u8>, u32)> {
+    let .Some(idx) = c.map.get_cloned_str(key) else { return .None }
+    let s = c.slots[idx.to_u64()]
+    let age_s: u64 = if now_ns > s.stored_ns { (now_ns - s.stored_ns) / 1_000_000_000 } else { 0 }
+    if age_s >= s.ttl.to_u64() { return .None }
+    .Some((s.msg.clone(), age_s.to_u32()))
+}
+
+/// True when a fresh entry exists under `key` (does not touch the LRU order).
+pub fn Cache.has_fresh(c: Cache, key: str, now_ns: u64) -> bool {
+    let .Some(iv) = c.map.get_cloned_str(key) else { return false }
+    let idx: u32 = iv
+    let s = c.slots[idx.to_u64()]
+    let age_s: u64 = if now_ns > s.stored_ns { (now_ns - s.stored_ns) / 1_000_000_000 } else { 0 }
+    age_s < s.ttl.to_u64()
+}
+
+/// Stores `msg` (an upstream answer already validated by `gauze.dns.parse_answer`) under `key`
+/// for `ttl` seconds; `orig_min` is the answer's own smallest TTL. Replaces an existing entry;
+/// evicts the least recently used one when full.
+pub fn Cache.insert(mut c: Cache, key: str, msg: [u8], ttl: u32, orig_min: u32, now_ns: u64) {
+    c.put(key, msg, ttl, orig_min, now_ns, [], false)
+}
+
+/// `insert` with the answer's alias targets (see `Cache.chain`) and whether private addresses
+/// were stripped from it (see `Cache.stripped`).
+pub fn Cache.put(mut c: Cache, key: str, msg: [u8], ttl: u32, orig_min: u32, now_ns: u64, chain: Vec<str>, stripped: bool) {
+    if c.cap == 0 || ttl == 0 { return }
+    if c.map.get_cloned_str(key) is .Some(iv) {
+        let idx: u32 = iv
+        let i = idx.to_u64()
+        c.slots[i].msg = std.slice.to_vec(msg)
+        c.slots[i].stored_ns = now_ns
+        c.slots[i].ttl = ttl
+        c.slots[i].orig_min = orig_min
+        c.slots[i].chain = chain.clone()
+        c.slots[i].stripped = stripped
+        unlink(mut c, idx)
+        link_front(mut c, idx)
+        return
+    }
+    if c.slots.len() >= c.cap && c.tail != NIL {
+        // Reuse the least recently used slot.
+        let idx = c.tail
+        let i = idx.to_u64()
+        unlink(mut c, idx)
+        let _ = c.map.remove(c.slots[i].key)
+        c.evictions += 1
+        c.slots[i] = Slot { key: key.clone(), msg: std.slice.to_vec(msg), stored_ns: now_ns, ttl, orig_min, chain: chain.clone(), stripped, prev: NIL, next: NIL }
+        c.map.insert(key.clone(), idx)
+        link_front(mut c, idx)
+        return
+    }
+    let idx = c.slots.len().to_u32()
+    c.slots.push(Slot { key: key.clone(), msg: std.slice.to_vec(msg), stored_ns: now_ns, ttl, orig_min, chain: chain.clone(), stripped, prev: NIL, next: NIL })
+    c.map.insert(key.clone(), idx)
+    link_front(mut c, idx)
+}
+
+/// The TTL to cache an upstream answer for: its smallest record TTL clamped to
+/// `[min_ttl, max_ttl]`; negative answers (NXDOMAIN, or NOERROR with no answer records) at most
+/// `NEGATIVE_MAX_TTL` (not at all without an SOA); 0 (do not cache) for SERVFAIL,
+/// REFUSED and other errors, and for truncated answers.
+pub fn cache_ttl(a: gauze.dns.Answer, min_ttl: u32, max_ttl: u32) -> u32 {
+    if a.truncated { return 0 }
+    let negative = a.rcode == gauze.dns.RCODE_NXDOMAIN || (a.rcode == gauze.dns.RCODE_NOERROR && a.answers.is_empty())
+    if a.rcode != gauze.dns.RCODE_NOERROR && a.rcode != gauze.dns.RCODE_NXDOMAIN { return 0 }
+    if negative {
+        // No SOA to take a TTL from: don't cache.
+        if a.min_ttl == 0 { return 0 }
+        let t = a.min_ttl
+        let t2 = if t > NEGATIVE_MAX_TTL { NEGATIVE_MAX_TTL } else { t }
+        return if t2 > max_ttl { max_ttl } else { t2 }
+    }
+    let t = a.min_ttl
+    let lo = if t < min_ttl { min_ttl } else { t }
+    if lo > max_ttl { max_ttl } else { lo }
+}
+
+priv fn remove_slot(mut c: Cache, idx: u32) {
+    // Move the last slot into `idx` so the vector stays dense.
+    unlink(mut c, idx)
+    let _ = c.map.remove(c.slots[idx.to_u64()].key)
+    let last = (c.slots.len() - 1).to_u32()
+    if idx != last {
+        unlink(mut c, last)
+        let moved = c.slots[last.to_u64()].clone()
+        c.slots[idx.to_u64()] = moved
+        c.map.insert(c.slots[idx.to_u64()].key.clone(), idx)
+        link_front(mut c, idx)
+    }
+    c.slots.truncate(last.to_u64())
+}
+
+priv fn unlink(mut c: Cache, idx: u32) {
+    let i = idx.to_u64()
+    let p = c.slots[i].prev
+    let n = c.slots[i].next
+    if p != NIL { c.slots[p.to_u64()].next = n } else if c.head == idx { c.head = n }
+    if n != NIL { c.slots[n.to_u64()].prev = p } else if c.tail == idx { c.tail = p }
+    c.slots[i].prev = NIL
+    c.slots[i].next = NIL
+}
+
+priv fn link_front(mut c: Cache, idx: u32) {
+    let i = idx.to_u64()
+    c.slots[i].prev = NIL
+    c.slots[i].next = c.head
+    if c.head != NIL { c.slots[c.head.to_u64()].prev = idx }
+    c.head = idx
+    if c.tail == NIL { c.tail = idx }
+}

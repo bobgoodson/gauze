@@ -1,0 +1,66 @@
+/// `blood bench -k dns` micro-benchmarks for the hot path: every query is parsed, and a
+/// blocked one is answered with `write_blocked`; a cache hit goes through `reuse`.
+namespace gauze.dns
+
+priv const BENCH_Q: str = "51950120000100000000000103777777076578616d706c6503636f6d00000100010000291000000000000000"
+priv const BENCH_LONG_Q: str = "199501200001000000000001146164732d747261636b696e672d736572766963650a6d792d636f6d70616e790b6578616d706c652d636f6d03636f6d00000100010000291000000000000000"
+priv const BENCH_R: str = "519581a0000100020000000103777777076578616d706c6503636f6d0000010001c00c00010001000000180004ac4293f3c00c000100010000001800046814179a00002904d0000000000000"
+
+pub fn bench_dns_parse_query(mut b: std.perf.Bencher) -> u64 {
+    let m: Vec<u8> = std.text.from_hex(BENCH_Q) ?? []
+    let acc: u64 = 0
+    while b.step() {
+        let r = try parse_query(m)
+        if r is .Ok(q) { acc = acc.wrapping_add(q.question.qtype.to_u64()) }
+    }
+    acc
+}
+
+pub fn bench_dns_parse_query_long_name(mut b: std.perf.Bencher) -> u64 {
+    let m: Vec<u8> = std.text.from_hex(BENCH_LONG_Q) ?? []
+    let acc: u64 = 0
+    while b.step() {
+        let r = try parse_query(m)
+        if r is .Ok(q) { acc = acc.wrapping_add(q.question.name.len()) }
+    }
+    acc
+}
+
+pub fn bench_dns_parse_and_block(mut b: std.perf.Bencher) -> u64 {
+    let m: Vec<u8> = std.text.from_hex(BENCH_Q) ?? []
+    let out = std.bytes.Bytes.with_capacity(512)
+    let acc: u64 = 0
+    while b.step() {
+        let r = try parse_query(m)
+        if r is .Ok(q) {
+            write_blocked(q, .NxDomain, 60, mut out)
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_dns_parse_and_reuse(mut b: std.perf.Bencher) -> u64 {
+    let m: Vec<u8> = std.text.from_hex(BENCH_Q) ?? []
+    let cached: Vec<u8> = std.text.from_hex(BENCH_R) ?? []
+    let out = std.bytes.Bytes.with_capacity(1232)
+    let acc: u64 = 0
+    while b.step() {
+        let r = try parse_query(m)
+        if r is .Ok(q) {
+            let ok = try reuse(cached, q, m, 3, 1232, mut out)
+            if ok.is_ok() { acc = acc.wrapping_add(out.len()) }
+        }
+    }
+    acc
+}
+
+pub fn bench_dns_parse_answer(mut b: std.perf.Bencher) -> u64 {
+    let cached: Vec<u8> = std.text.from_hex(BENCH_R) ?? []
+    let acc: u64 = 0
+    while b.step() {
+        let r = try parse_answer(cached)
+        if r is .Ok(a) { acc = acc.wrapping_add(a.min_ttl.to_u64()) }
+    }
+    acc
+}

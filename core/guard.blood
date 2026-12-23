@@ -1,0 +1,384 @@
+namespace gauze.core
+
+// DNS rebinding protection (as dnsmasq's `stop-dns-rebind`): a public name must not resolve to
+// an address inside the home network, or a web page could use it to reach the router or other
+// devices from the browser. Such addresses are dropped from upstream answers; what is left is
+// answered, or "no data" when nothing is.
+
+/// Public names known to resolve into private ranges by design (Plex's TLS-to-LAN names).
+priv const REBIND_BUILTIN: [str; 1] = ["plex.direct"]
+
+/// True when a 4- or 16-byte address is private, loopback, link-local, CGNAT or unspecified
+/// (IPv4-mapped IPv6 addresses count as their IPv4 address).
+pub fn is_rebind_addr(a: [u8]) -> bool {
+    if a.len() == 4 { return is_rebind_v4(a[0], a[1]) }
+    if a.len() != 16 { return false }
+    let zero10 = true
+    for i in 0..10 { if a[i] != 0 { zero10 = false } }
+    if zero10 && a[10] == 0xff && a[11] == 0xff { return is_rebind_v4(a[12], a[13]) }
+    if zero10 && a[10] == 0 && a[11] == 0 && a[12] == 0 && a[13] == 0 && a[14] == 0 {
+        // :: and ::1
+        return a[15] <= 1
+    }
+    // fc00::/7 (unique local), fe80::/10 (link-local)
+    (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
+}
+
+priv fn is_rebind_v4(a: u8, b: u8) -> bool {
+    a == 0 || a == 10 || a == 127
+        || (a == 100 && (b & 0xc0) == 64)
+        || (a == 169 && b == 254)
+        || (a == 172 && (b & 0xf0) == 16)
+        || (a == 192 && b == 168)
+}
+
+/// True when `name` is `suffix` or a name under it.
+pub fn name_under(name: str, suffix: str) -> bool {
+    let n: [u8] = name
+    let s: [u8] = suffix
+    if s.len() == 0 || n.len() < s.len() { return false }
+    if !name.ends_with(suffix) { return false }
+    n.len() == s.len() || n[n.len() - s.len() - 1] == '.'
+}
+
+priv fn under_any(name: str, list: [str]) -> bool {
+    for s in list { if name_under(name, s) { return true } }
+    false
+}
+
+/// How a name stands against rebinding protection.
+@derive(Copy, Eq)
+pub enum RebindExempt {
+    /// Filter it.
+    No
+    /// Exempt for everyone (built-in, `rebind_allow`, the global allow list).
+    All
+    /// Exempt only for this device's profile (its allow list, or an allow rule policy
+    /// reported): don't cache the answer.
+    Profile
+}
+
+/// Whether `name`, asked by a device with profile `profile`, keeps private addresses.
+pub fn rebind_exempt(w: Worker, profile: u64, reason: gauze.policy.Reason, name: str) -> RebindExempt {
+    if under_any(name, REBIND_BUILTIN) || under_any(name, w.rebind_allow) { return RebindExempt.All }
+    // `Allowed` can come from the profile's list as well as the global one: this device only.
+    if reason == gauze.policy.Reason.Allowed { return RebindExempt.Profile }
+    if profile < w.profile_allow.len() && under_any(name, w.profile_allow[profile]) { return RebindExempt.Profile }
+    RebindExempt.No
+}
+
+/// Number of A/AAAA records in `a` that point into private ranges.
+pub fn rebind_count(a: gauze.dns.Answer) -> u64 {
+    let n: u64 = 0
+    for r in a.answers {
+        if (r.rtype == gauze.dns.TYPE_A || r.rtype == gauze.dns.TYPE_AAAA) && is_rebind_addr(r.rdata) { n += 1 }
+    }
+    n
+}
+
+/// Rewrites `resp` (the upstream answer `a` to `q`) without the private addresses: the CNAME
+/// chain and the public addresses stay; with none left it is NOERROR / no data. The TTL is the
+/// smallest of what is kept (no data: the answer's own TTL, 60 s when it had none, at most 300).
+pub fn strip_rebind(q: gauze.dns.Query, a: gauze.dns.Answer, mut resp: std.bytes.Bytes) {
+    let kept: Vec<gauze.dns.Record> = []
+    let addrs: u64 = 0
+    let ttl: u32 = std.u32.MAX
+    for r in a.answers {
+        let is_addr = r.rtype == gauze.dns.TYPE_A || r.rtype == gauze.dns.TYPE_AAAA
+        if is_addr && is_rebind_addr(r.rdata) { continue }
+        // Only the chain and the asked type survive (signatures no longer match anyway).
+        if r.rtype != gauze.dns.TYPE_CNAME && r.rtype != q.question.qtype { continue }
+        if is_addr { addrs += 1 }
+        if r.ttl < ttl { ttl = r.ttl }
+        kept.push(r.clone())
+    }
+    if addrs == 0 {
+        let t: u32 = if a.min_ttl == 0 || a.min_ttl == std.u32.MAX { 60 } else if a.min_ttl > 300 { 300 } else { a.min_ttl }
+        gauze.dns.write_addrs(q, [], t, mut resp)
+    } else if kept[0].rtype == gauze.dns.TYPE_CNAME && kept[0].name == q.question.name {
+        let target = kept[0].target.clone()
+        let first_ttl = kept[0].ttl
+        let rest: Vec<gauze.dns.Record> = []
+        for i in 1..kept.len() { rest.push(kept[i].clone()) }
+        gauze.dns.write_cname(q, target, rest, first_ttl, mut resp)
+    } else {
+        let list: Vec<Vec<u8>> = []
+        for r in kept { if r.rtype == q.question.qtype { list.push(r.rdata.clone()) } }
+        gauze.dns.write_addrs(q, list, ttl, mut resp)
+    }
+    // Answers relayed from upstream are not authoritative.
+    if resp.len() >= 3 { resp.set(2, resp.byte(2) & 0xfb) }
+}
+
+/// True when the profile has its own allow list (so rebinding exemptions can differ by device).
+pub fn Worker.has_profile_allow(w: Worker, profile: u64) -> bool {
+    profile < w.profile_allow.len() && !w.profile_allow[profile].is_empty()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-client UDP rate limit
+
+/// What the rate limiter says about one UDP query.
+@derive(Copy, Eq)
+pub enum RateVerdict {
+    Ok
+    /// Over the limit: send an empty truncated answer (every other refused query).
+    Slip
+    /// Over the limit: no reply.
+    Drop
+}
+
+/// How often a full bucket table is swept of idle clients.
+pub const RATE_SWEEP_NS: u64 = 1_000_000_000
+
+/// Refills `b` for `now_ns` and takes one query from it.
+priv fn bucket_take(mut b: Bucket, now_ns: u64, cfg: ServerConfig) -> RateVerdict {
+    let full = (if cfg.rate_burst == 0 { 1 } else { cfg.rate_burst }) * 1000
+    let gap = if now_ns > b.at_ns { now_ns - b.at_ns } else { 0 }
+    let dt = if gap > 10_000_000_000 { 10_000_000_000 } else { gap }
+    let m = b.milli + dt * cfg.rate_qps / 1_000_000
+    b.milli = if m > full { full } else { m }
+    b.at_ns = now_ns
+    if b.milli >= 1000 {
+        b.milli -= 1000
+        RateVerdict.Ok
+    } else {
+        b.over += 1
+        if (b.over & 1) == 1 { RateVerdict.Slip } else { RateVerdict.Drop }
+    }
+}
+
+/// True when `b` would be full again at `now_ns` (an idle client: forgetting it changes nothing).
+priv fn bucket_idle(b: Bucket, now_ns: u64, cfg: ServerConfig) -> bool {
+    let full = (if cfg.rate_burst == 0 { 1 } else { cfg.rate_burst }) * 1000
+    let gap = if now_ns > b.at_ns { now_ns - b.at_ns } else { 0 }
+    let dt = if gap > 10_000_000_000 { 10_000_000_000 } else { gap }
+    b.milli + dt * cfg.rate_qps / 1_000_000 >= full
+}
+
+/// Takes one query from `key`'s bucket. `cfg.rate_qps == 0` disables the limit. When the table
+/// is full, idle buckets are swept out (at most once a second); if it is still full, new
+/// clients share one overflow bucket, so a flood of spoofed addresses can neither reset the
+/// buckets of real clients nor escape the limit.
+pub fn rate_take(mut l: Live, key: str, now_ns: u64, cfg: ServerConfig) -> RateVerdict {
+    if cfg.rate_qps == 0 { return RateVerdict.Ok }
+    let i: Option<u64> = l.rate.index_of_str_opt(key)
+    if i is .Some(k) {
+        let r: RateVerdict = RateVerdict.Ok
+        l.rate.with_value_mut(k, { mut b => r = bucket_take(mut b, now_ns, cfg) })
+        return r
+    }
+    if l.rate.len() >= RATE_CLIENTS_MAX && now_ns >= l.rate_sweep_at {
+        l.rate_sweep_at = now_ns + RATE_SWEEP_NS
+        l.rate.retain { _, b => !bucket_idle(b, now_ns, cfg) }
+    }
+    if l.rate.len() >= RATE_CLIENTS_MAX {
+        return bucket_take(mut l.rate_overflow, now_ns, cfg)
+    }
+    let full = (if cfg.rate_burst == 0 { 1 } else { cfg.rate_burst }) * 1000
+    l.rate.insert(key.clone(), Bucket { milli: full - 1000, at_ns: now_ns, over: 0 })
+    RateVerdict.Ok
+}
+
+/// This machine (loopback, its own addresses) and the router are never rate limited.
+pub fn rate_exempt(l: Live, w: Worker, client: [u8]) -> bool {
+    if client.len() == 4 && client[0] == 127 { return true }
+    if client.len() == 16 {
+        let lo = true
+        for i in 0..15 { if client[i] != 0 { lo = false } }
+        if lo && client[15] == 1 { return true }
+    }
+    for a in l.self_addrs { if a == client { return true } }
+    w.router_bytes == client
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answer chains
+
+/// At most this many CNAME / DNAME hops are followed (and checked against the filter).
+pub const CHAIN_MAX: u64 = 8
+
+/// The records of `answers` that belong to `start`'s answer: records owned by `start` or by a
+/// name its CNAME chain reaches (at most `CHAIN_MAX` hops), of type `qtype` or CNAME. Anything
+/// else an upstream put in (unrelated names) is dropped. Names compare lower-cased.
+pub fn chain_records(answers: [gauze.dns.Record], start: str, qtype: u16) -> Vec<gauze.dns.Record> {
+    let names: Vec<str> = [std.text.ascii_lower_str(start)]
+    let taken: Vec<bool> = []
+    for _ in answers { taken.push(false) }
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..answers.len() {
+            if taken[i] { continue }
+            let r = answers[i]
+            if r.rtype != qtype && r.rtype != gauze.dns.TYPE_CNAME { continue }
+            let owner = std.text.ascii_lower_str(r.name)
+            let found = false
+            for n in names { if n == owner { found = true } }
+            if !found { continue }
+            if r.rtype == gauze.dns.TYPE_CNAME {
+                if names.len() > CHAIN_MAX { continue }
+                names.push(std.text.ascii_lower_str(r.target))
+            }
+            taken[i] = true
+            grew = true
+        }
+    }
+    let out: Vec<gauze.dns.Record> = []
+    for i in 0..answers.len() { if taken[i] { out.push(answers[i].clone()) } }
+    out
+}
+
+/// The names an answer's CNAME, DNAME and HTTPS / SVCB records lead to, in order (at most
+/// `CHAIN_MAX`), lower-cased.
+pub fn chain_targets(answers: [gauze.dns.Record]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in answers {
+        if out.len() >= CHAIN_MAX { break }
+        if (r.rtype == gauze.dns.TYPE_CNAME || r.rtype == gauze.dns.TYPE_DNAME) && r.target != "" {
+            out.push(std.text.ascii_lower_str(r.target))
+        } else if r.rtype == gauze.dns.TYPE_HTTPS || r.rtype == gauze.dns.TYPE_SVCB {
+            let t = svcb_target(r.rdata)
+            if t != "" { out.push(t) }
+        }
+    }
+    out
+}
+
+/// The TargetName of HTTPS / SVCB record data (RFC 9460: priority, then an uncompressed name),
+/// lower-cased; "" for the root (".", meaning the owner itself) or anything malformed or not
+/// plain letters, digits, '-' and '_'.
+pub fn svcb_target(rdata: [u8]) -> str {
+    let n = rdata.len()
+    let at: u64 = 2
+    let out: str = ""
+    while at < n {
+        let len = rdata[at].to_u64()
+        if len == 0 { return out }
+        if len > 63 || at + 1 + len > n || out.len() + len + 1 > 253 { return "" }
+        if out.len() > 0 { out.push_byte('.') }
+        for i in 0..len {
+            let b = rdata[at + 1 + i]
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if !((lb >= 'a' && lb <= 'z') || (lb >= '0' && lb <= '9') || lb == '-' || lb == '_') { return "" }
+            out.push_byte(lb)
+        }
+        at += 1 + len
+    }
+    ""
+}
+
+/// CNAME cloaking: the first of `targets` that the filter blocks for `profile` (the same rules
+/// as a direct query), with the block reason.
+pub fn cloaked(live: view Shared<Mutex<Live>>, profile: u64, qtype: u16, targets: [str], now_ms: u64) -> Option<gauze.policy.Reason> {
+    Shared.with_mutex(live) { l =>
+        let now = gauze.policy.now_at(now_ms / 1000, l.settings.utc_offset_min)
+        let found: Option<gauze.policy.Reason> = .None
+        for t in targets {
+            if found.is_some() { break }
+            let hit = l.index.lookup(t)
+            let d = gauze.policy.decide(l.policy, profile, t, qtype, hit, now)
+            if d is gauze.policy.Decision.Block { reason } { found = .Some(reason) }
+        }
+        found
+    }
+}
+
+/// Whether alias targets are checked for a query that passed with `reason`: not when an allow
+/// rule let the name through or filtering is off.
+pub fn checks_chain(reason: gauze.policy.Reason) -> bool {
+    reason != gauze.policy.Reason.Allowed && reason != gauze.policy.Reason.ProtectionOff
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who may ask
+
+/// True when `client` (4 or 16 bytes) is in the home's ranges: private, loopback, link-local,
+/// CGNAT, unique-local, unspecified, inside one of `home_nets` (the app's list of this
+/// machine's networks), or the same /24 (IPv4) or /64 (IPv6) as one of this machine's own
+/// addresses.
+pub fn is_home_client(client: [u8], self_addrs: [Vec<u8>], home_nets: [HomeNet]) -> bool {
+    if is_rebind_addr(client) { return true }
+    for n in home_nets { if n.contains(client) { return true } }
+    for a in self_addrs {
+        if a.len() == client.len() {
+            let n: u64 = if a.len() == 4 { 3 } else { 8 }
+            let same = true
+            for i in 0..n { if a[i] != client[i] { same = false } }
+            if same { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// TTL cap
+
+/// Lowers every record TTL in `msg` (a DNS message) above `max` to `max`, in place. The OPT
+/// record is left alone (its TTL field holds flags). Stops quietly at anything malformed.
+pub fn cap_ttls(mut msg: std.bytes.Bytes, max: u32) {
+    let n = msg.len()
+    if n < 12 { return }
+    let qd = (msg.byte(4).to_u64() << 8) | msg.byte(5).to_u64()
+    let rr = ((msg.byte(6).to_u64() << 8) | msg.byte(7).to_u64()) + ((msg.byte(8).to_u64() << 8) | msg.byte(9).to_u64()) + ((msg.byte(10).to_u64() << 8) | msg.byte(11).to_u64())
+    let at: u64 = 12
+    for _ in 0..qd {
+        let .Some(e) = name_skip(msg, at) else { return }
+        at = e + 4
+    }
+    for _ in 0..rr {
+        let .Some(e) = name_skip(msg, at) else { return }
+        if e + 10 > n { return }
+        let rtype = (msg.byte(e).to_u64() << 8) | msg.byte(e + 1).to_u64()
+        if rtype != gauze.dns.TYPE_OPT.to_u64() {
+            let t = (msg.byte(e + 4).to_u32() << 24) | (msg.byte(e + 5).to_u32() << 16) | (msg.byte(e + 6).to_u32() << 8) | msg.byte(e + 7).to_u32()
+            // TTLs with the top bit set count as 0 (RFC 2181) and are left for the reader.
+            if t > max && (t & 0x8000_0000) == 0 {
+                msg.set(e + 4, (max >> 24).to_u8())
+                msg.set(e + 5, ((max >> 16) & 0xff).to_u8())
+                msg.set(e + 6, ((max >> 8) & 0xff).to_u8())
+                msg.set(e + 7, (max & 0xff).to_u8())
+            }
+        }
+        let rdlen = (msg.byte(e + 8).to_u64() << 8) | msg.byte(e + 9).to_u64()
+        at = e + 10 + rdlen
+    }
+}
+
+/// The offset just past the (possibly compressed) name at `at`, or `.None` when malformed.
+priv fn name_skip(msg: std.bytes.Bytes, at: u64) -> Option<u64> {
+    let p = at
+    let n = msg.len()
+    let labels: u64 = 0
+    while p < n && labels < 128 {
+        let b = msg.byte(p)
+        if b == 0 { return .Some(p + 1) }
+        if (b & 0xc0) == 0xc0 { return if p + 2 <= n { .Some(p + 2) } else { .None } }
+        if (b & 0xc0) != 0 { return .None }
+        p = p + 1 + b.to_u64()
+        labels += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cache misses in flight
+
+/// Counts one more cache miss waiting on upstreams for client `who`; false (nothing counted)
+/// when the client or the house is at its cap.
+pub fn miss_begin(mut l: Live, who: str, cfg: ServerConfig) -> bool {
+    let total_cap: u64 = if cfg.misses_total > 0 { cfg.misses_total } else if cfg.workers > 5 { cfg.workers - 4 } else { 1 }
+    if l.misses_total >= total_cap { return false }
+    let mine: u64 = l.misses.get_cloned_str(who) ?? 0
+    if mine >= cfg.misses_per_client { return false }
+    l.misses.insert(who.clone(), mine + 1)
+    l.misses_total += 1
+    true
+}
+
+/// Undoes one `miss_begin` for `who`.
+pub fn miss_end(mut l: Live, who: str) {
+    let mine: u64 = l.misses.get_cloned_str(who) ?? 0
+    if mine <= 1 { let _ = l.misses.remove(who) } else { l.misses.insert(who.clone(), mine - 1) }
+    if l.misses_total > 0 { l.misses_total -= 1 }
+}

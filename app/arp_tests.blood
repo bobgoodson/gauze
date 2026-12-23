@@ -1,0 +1,126 @@
+namespace gauze
+
+test "macOS arp -an output" {
+    let text = """
+? (192.168.1.1) at a4:2b:b0:c:1:5e on en0 ifscope [ethernet]
+? (192.168.1.23) at (incomplete) on en0 ifscope [ethernet]
+? (192.168.1.40) at 3c:7:54:aa:bb:cc on en0 ifscope [ethernet]
+? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]
+? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]
+router.home (192.168.1.1) at a4:2b:b0:c:1:5e on en0 ifscope [ethernet]
+"""
+    let n = parse_neighbours(text)
+    assert n.len() == 2
+    assert n[0] == Neighbour { ip: "192.168.1.1", mac: "a4:2b:b0:0c:01:5e" }
+    assert n[1] == Neighbour { ip: "192.168.1.40", mac: "3c:07:54:aa:bb:cc" }
+}
+
+test "Linux arp -an output" {
+    let text = """
+? (10.0.0.1) at 00:1a:2b:3c:4d:5e [ether] on eth0
+? (10.0.0.9) at <incomplete> on eth0
+? (10.0.0.7) at B8:27:EB:01:02:03 [ether] PERM on eth0
+"""
+    let n = parse_neighbours(text)
+    assert n.len() == 2
+    assert n[1].mac == "b8:27:eb:01:02:03"
+}
+
+test "/proc/net/arp" {
+    let text = """
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.0.1      0x1         0x2         10:68:3f:aa:bb:cc     *        wlan0
+192.168.0.50     0x1         0x0         00:00:00:00:00:00     *        wlan0
+192.168.0.60     0x1         0x2         00:00:00:00:00:00     *        wlan0
+"""
+    let n = parse_neighbours(text)
+    assert n.len() == 1
+    assert n[0].ip == "192.168.0.1"
+    assert n[0].mac == "10:68:3f:aa:bb:cc"
+}
+
+test "ip neigh output" {
+    let text = """
+192.168.0.1 dev eth0 lladdr 10:68:3f:aa:bb:cc REACHABLE
+192.168.0.9 dev eth0  FAILED
+fe80::1 dev eth0 lladdr 10:68:3f:aa:bb:cc router STALE
+192.168.0.8 dev eth0 lladdr 50:c7:bf:00:00:01 STALE
+"""
+    let n = parse_neighbours(text)
+    assert n.len() == 3
+    assert n[1] == Neighbour { ip: "fe80::1", mac: "10:68:3f:aa:bb:cc" }
+    assert n[2].mac == "50:c7:bf:00:00:01"
+}
+
+test "hostile neighbour text never traps" {
+    let junk = ["", "?", "? (", "? () at", "? (1.2.3.4) at :::::", "? (999.1.1.1) at aa:bb:cc:dd:ee:ff on x", "a 0x 0x", "1 0x1 0x2", "\u{0}\u{1}", "? (1.2.3.4) at gg:hh:ii:jj:kk:ll", "x lladdr"]
+    for j in junk {
+        assert parse_neighbours(j).is_empty()
+    }
+}
+
+test "normalize_mac pads and lower-cases" {
+    assert normalize_mac("A4-2B-B0-0C-01-5E") == .Some("a4:2b:b0:0c:01:5e")
+    assert normalize_mac("0:1:2:3:4:5") == .Some("00:01:02:03:04:05")
+    assert normalize_mac("a4:2b:b0:0c:01") == .None
+    assert normalize_mac("a4:2b:b0:0c:01:5e:ff") == .None
+    assert normalize_mac("a4:2b:b0:0c:01:5ee") == .None
+    assert normalize_mac("") == .None
+}
+
+test "private and multicast addresses" {
+    assert private_mac("da:a1:19:00:00:01")
+    assert private_mac("7e:00:00:00:00:01")
+    assert !private_mac("a4:5e:60:00:00:01")
+    assert !usable_mac("01:00:5e:00:00:fb")
+    assert !usable_mac("ff:ff:ff:ff:ff:ff")
+    assert usable_mac("a4:5e:60:00:00:01")
+}
+
+test "vendor lookup and first names" {
+    assert vendor_of("b8:27:eb:12:34:56") == "Raspberry Pi"
+    assert vendor_of("a4:5e:60:12:34:56") == "Apple"
+    assert vendor_of("00:09:bf:00:00:00") == "Nintendo"
+    assert vendor_of("12:34:56:78:9a:bc") == ""
+    assert vendor_of("") == ""
+    assert device_name("a4:5e:60:12:34:56", "") == "New device (Apple)"
+    assert device_name("a4:5e:60:12:34:56", "Emmas-iPad") == "Emmas iPad"
+    assert device_name("da:a1:19:00:00:01", "") == "New device (private Wi-Fi address)"
+    assert device_name("00:11:22:33:44:55", "") == "New device"
+    assert device_name("", "") == "New device"
+}
+
+test "clean_hostname drops odd bytes and stays short" {
+    assert clean_hostname("<script>x") == "scriptx"
+    assert clean_hostname("  ") == ""
+    assert clean_hostname("a-very-long-host-name-that-goes-on-and-on-and-on").len() <= 40
+}
+
+test "unique_name numbers clashes" {
+    assert unique_name("New device (Apple)", []) == "New device (Apple)"
+    assert unique_name("iPad", ["iPad"]) == "iPad 2"
+    assert unique_name("iPad", ["iPad", "iPad 2"]) == "iPad 3"
+}
+
+test "the OUI table has well-formed prefixes and no duplicates" {
+    let seen: Vec<str> = []
+    for e in OUI {
+        assert e.0.len() == 8
+        assert normalize_mac("${e.0}:00:00:00") == .Some("${e.0}:00:00:00")
+        assert !seen.contains(e.0)
+        seen.push(e.0.clone())
+    }
+}
+
+test "macOS ndp -an output (IPv6)" {
+    let text = """
+Neighbor                                Linklayer Address  Netif Expire    St Flgs Prbs
+fd4c:6ea:8c3:2033:54:290f:3c9c:fdf0     a:65:be:cd:8a:ad     en0 20h12m4s  S
+fd4c:6ea:8c3:2033:459:9c70:38be:f049    (incomplete)         en1 expired   N
+fe80::1c2b:3aff:fe11:2233%en0           a4:5e:60:11:22:33    en0 permanent R
+"""
+    let n = parse_neighbours(text)
+    assert n.len() == 2
+    assert n[0] == Neighbour { ip: "fd4c:6ea:8c3:2033:54:290f:3c9c:fdf0", mac: "0a:65:be:cd:8a:ad" }
+    assert n[1] == Neighbour { ip: "fe80::1c2b:3aff:fe11:2233", mac: "a4:5e:60:11:22:33" }
+}

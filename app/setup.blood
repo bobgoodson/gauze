@@ -1,0 +1,230 @@
+/// The setup code (proof that whoever finishes setup in the dashboard can see this machine),
+/// `gauze reset-password`, and the DNS watchdog.
+namespace gauze
+
+/// The file in the data folder holding the current setup code (mode 0600; removed once setup
+/// is done), so `gauze status` can show it again.
+pub const SETUP_FILE: str = "setup-code.txt"
+/// Dropped into the data folder by `gauze reset-password` for a running Gauze to act on.
+pub const RESET_FILE: str = "reset-password"
+
+/// Setup needs a code while it is unfinished, or after a password reset (no password set).
+pub fn needs_code(s: gauze.config.Settings) -> bool {
+    !s.setup_done || s.password_hash.is_empty()
+}
+
+/// Six digits from four random bytes; `.None` for the few values that would bias the result
+/// (the caller draws again).
+pub fn code_from(b: [u8]) -> Option<str> {
+    if b.len() < 4 { return .None }
+    let v = b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()
+    if v >= 4294000000 { return .None }
+    let n = v % 1000000
+    let s = ""
+    loop (d: u64 = 100000) {
+        if d == 0 { break }
+        s.push_u64((n / d) % 10)
+        continue(d / 10)
+    }
+    .Some(s)
+}
+
+/// A fresh, uniformly random 6-digit code.
+pub fn new_setup_code() -> str needs { std.sys.Random } {
+    loop (tries: u64 = 0) {
+        let b = std.sys.Random.bytes(4) ?? []
+        if code_from(b.view_of()) is .Some(c) { break c.clone() }
+        if tries > 64 { break "000000" }
+        continue(tries + 1)
+    }
+}
+
+/// `482913` -> `482 913` (easier to read out and type).
+pub fn show_code(c: str) -> str {
+    if c.len() != 6 { return c.clone() }
+    let a: str = c[0..3]
+    let b: str = c[3..6]
+    "${a.clone()} ${b.clone()}"
+}
+
+/// The line printed on the console.
+pub fn code_line(c: str) -> str {
+    "Setup code: ${show_code(c)} — you'll need it in the dashboard"
+}
+
+/// Saves the code for `gauze status` (0600).
+pub fn write_code(dir: str, code: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let failed = try { gauze.store.write_private(std.path.join(dir, SETUP_FILE), std.bytes.of_str("$code\n").view_of())?; "" } catch { gauze.store.StoreError { what } => what }
+    if !failed.is_empty() { note("could not save the setup code: $failed") }
+}
+
+/// The saved code, empty when there is none.
+pub fn read_code(dir: str) -> str needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(std.path.join(dir, SETUP_FILE)) ?? ""
+    let c = t.trim()
+    if c.len() == 6 { c } else { "" }
+}
+
+/// Removes the saved code (setup is done).
+pub fn remove_code(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(std.path.join(dir, SETUP_FILE))
+}
+
+/// Housekeeping: acts on a `gauze reset-password` request, and drops the code once setup is
+/// done. Called every second.
+pub fn tend_setup(dir: str, live: view Shared<Mutex<gauze.core.Live>>) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let reset = std.path.join(dir, RESET_FILE)
+    if std.sys.Fs.exists(reset) ?? false {
+        let _ = try std.sys.Fs.remove(reset)
+        let code = new_setup_code()
+        let problems = Shared.with_mutex(live) { mut l =>
+            let s = l.settings.clone()
+            s.password_hash = ""
+            let p = l.apply_settings(s)
+            if p.is_empty() { l.setup_code = code.clone() }
+            p
+        }
+        if problems.is_empty() {
+            write_code(dir, code)
+            note("the dashboard password was reset from this machine")
+            note(code_line(code))
+        } else {
+            note("could not reset the password: ${std.text.join(problems, "; ")}")
+        }
+        return
+    }
+    let done = Shared.with_mutex(live) { mut l =>
+        if !l.setup_code.is_empty() && !needs_code(l.settings) {
+            l.setup_code = ""
+            true
+        } else {
+            false
+        }
+    }
+    if done {
+        remove_code(dir)
+        note("setup finished; the setup code is no longer needed")
+    }
+}
+
+/// `gauze reset-password`: clears the dashboard password so a parent can set a new one in the
+/// dashboard with a fresh setup code. Needs write access to the data folder (sudo for the
+/// system service). Settings, devices and history are kept.
+pub fn reset_password(args: Args) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let dir = data_dir(args)
+    if !(std.sys.Fs.exists(std.path.join(dir, gauze.store.SETTINGS_FILE)) ?? false) {
+        std.sys.Stdio.eprintln("gauze: no Gauze settings in $dir (use --data DIR, or sudo for the system service)")
+        return EXIT_FAIL
+    }
+    let .Some(loaded) = load(dir) else { return EXIT_FAIL }
+    let s = loaded.settings.clone()
+    if !args.dns.is_empty() { s.dns_listen = args.dns.clone() }
+    let running = false
+    for a in s.dns_listen {
+        if (try probe_dns(a, s.local_name)).is_ok() { running = true }
+    }
+    if running {
+        // Ask the running Gauze: it holds the settings in memory and would save over an edit.
+        let old = read_code(dir)
+        let asked = try { gauze.store.write_private(std.path.join(dir, RESET_FILE), std.bytes.of_str("reset\n").view_of())?; true } catch {
+            gauze.store.StoreError { what } => {
+                std.sys.Stdio.eprintln("gauze: cannot write to $dir ($what). Try: sudo gauze reset-password")
+                false
+            },
+        }
+        if !asked { return EXIT_FAIL }
+        let code = loop (i: u64 = 0) {
+            let c = read_code(dir)
+            if !c.is_empty() && c != old { break c }
+            if i >= 100 { break "" }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue(i + 1)
+        }
+        if code.is_empty() {
+            std.sys.Stdio.eprintln("gauze: the running Gauze didn't respond; is this its data folder ($dir)?")
+            return EXIT_FAIL
+        }
+        say("The dashboard password has been cleared.")
+        say(code_line(code))
+        say("Open the dashboard and choose a new password.")
+        return EXIT_OK
+    }
+    s.password_hash = ""
+    let disk = loaded.settings.clone()
+    disk.password_hash = ""
+    let saved = try { gauze.store.save_settings(dir, disk)?; "" } catch { gauze.store.StoreError { what } => what }
+    if !saved.is_empty() {
+        std.sys.Stdio.eprintln("gauze: could not save settings: $saved. Try: sudo gauze reset-password")
+        return EXIT_FAIL
+    }
+    let code = new_setup_code()
+    write_code(dir, code)
+    say("The dashboard password has been cleared. Gauze isn't running; when it starts it will")
+    say("print a new setup code (also shown by `gauze status`). Open the dashboard and choose a")
+    say("new password.")
+    EXIT_OK
+}
+
+/// One DNS question over UDP to `addr`; true when any reply with our id comes back within
+/// `timeout_ms`.
+pub fn udp_probe(addr: std.sys.SocketAddr, name: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fam = if addr is .V4 { .. } { std.sys.IpFamily.V4 } else { std.sys.IpFamily.V6 }
+    let r = try {
+        let fd = std.sys.Net.socket(fam, std.sys.SockKind.Datagram)?
+        let ok = try {
+            let q = dns_query(0x7764, name, 1)
+            let _ = std.sys.Net.send_to(fd, addr, q.view_of())?
+            std.sys.Net.set_nonblocking(fd, true)?
+            let start = std.sys.Clock.now()
+            loop {
+                let buf = std.bytes.Bytes.new()
+                let got = try { std.sys.Net.recv_from(fd, mut buf, 4096)?; true } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is .WouldBlock) { break false }
+                        false
+                    },
+                }
+                if got {
+                    if dns_reply(buf.view_of()) is .Some(rep) && rep.id == 0x7764 { break true }
+                }
+                if (std.sys.Clock.now() - start) / 1000000 > timeout_ms { break false }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+        ok
+    } catch { std.sys.IoError { .. } => false }
+    r
+}
+
+/// How many failed self-checks in a row make the watchdog give up.
+pub const WATCHDOG_STRIKES: u64 = 3
+
+/// Every 10 seconds, asks each DNS listener (over UDP) for Gauze's own name, which is answered
+/// locally and needs no upstream. After `WATCHDOG_STRIKES` failures in a row on any address the
+/// process exits with status 3 so launchd/systemd start a fresh one within a second.
+pub fn watchdog(addrs: Vec<str>, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let targets: Vec<std.sys.SocketAddr> = []
+    for a in addrs {
+        if dial_addr(a) is .Some(t) { targets.push(t) }
+    }
+    if targets.is_empty() { return }
+    std.sys.Clock.sleep(std.time.seconds(10))
+    let strikes: Vec<u64> = Vec.filled(targets.len(), 0u64)
+    loop {
+        for i in 0..targets.len() {
+            if udp_probe(targets[i], name, 3000) {
+                strikes[i] = 0
+            } else {
+                strikes[i] += 1
+                note("watchdog: no DNS answer on ${addrs[i]} (${strikes[i]} of $WATCHDOG_STRIKES)")
+                if strikes[i] >= WATCHDOG_STRIKES {
+                    note("watchdog: the DNS server on ${addrs[i]} stopped answering; exiting so the service manager restarts Gauze")
+                    std.os.exit(3)
+                }
+            }
+        }
+        if strikes.len() == 0 { break }
+        std.sys.Clock.sleep(std.time.seconds(10))
+    }
+}

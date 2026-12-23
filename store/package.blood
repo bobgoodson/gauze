@@ -1,0 +1,12 @@
+Package {
+    name: "gauze_store"
+    version: "0.1.0"
+    // The only Gauze library that touches the disk: settings, list cache, leases, daily
+    // summaries, and the query log (only when the user turns it on).
+    caps: [.Fs, .Clock, .Env]
+    deps: [
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_policy", caps: [] }
+        Dep { name: "gauze_filter", caps: [] }
+    ]
+}

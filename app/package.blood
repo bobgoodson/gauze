@@ -1,0 +1,20 @@
+Package {
+    name: "gauze"
+    version: "0.1.0"
+    entry: "gauze.main"
+    // Only for SO_BROADCAST in DHCP takeover mode (gauze.dhcp.Broadcast.Libc).
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gauze_dns", caps: [] }
+        Dep { name: "gauze_filter", caps: [] }
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_policy", caps: [] }
+        Dep { name: "gauze_tls", caps: [] }
+        Dep { name: "gauze_tls_io", caps: [.Net] }
+        Dep { name: "gauze_core", caps: [.Net, .Clock, .Random, .Scheduler] }
+        Dep { name: "gauze_web", caps: [.Net, .Clock, .Random, .Scheduler] }
+        Dep { name: "gauze_peer", caps: [], allow_ffi: true }
+        Dep { name: "gauze_store", caps: [.Fs, .Clock, .Env] }
+        Dep { name: "gauze_dhcp", caps: [.Net, .Clock] }
+    ]
+}

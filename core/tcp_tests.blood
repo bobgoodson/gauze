@@ -1,0 +1,154 @@
+namespace gauze.core
+
+// DNS-over-TCP connection handling, driven one step at a time on SimNet sockets.
+
+/// A server-side TcpClient for a fresh SimNet connection, with the client end.
+priv fn tcp_pair(listener: std.os.Fd, peer: str, now: u64) -> (TcpClient, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let pa = std.sys.SocketAddr.parse(peer)?
+    let port = std.sys.Net.local_port(listener)?
+    let cl = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(sv) = move accepted else {
+        std.sys.Net.close_quiet(move cl)
+        fail std.sys.io(std.sys.IoKind.Invalid, "accept")
+    }
+    let _ = try std.sys.Net.set_nonblocking(sv, true)
+    let _ = try std.sys.Net.set_nonblocking(cl, true)
+    let t = TcpClient { fd: sv, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, last_ns: now, peer: pa }
+    (t, cl)
+}
+
+priv fn tcp_close(move t: TcpClient) needs { std.sys.Net } {
+    let TcpClient { fd, .. } = move t
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_clients(move v: Vec<TcpClient>) needs { std.sys.Net } {
+    v.drain_with { move c => tcp_close(move c) }
+}
+
+priv fn close_fds(move v: Vec<std.os.Fd>) needs { std.sys.Net } {
+    v.drain_with { move e => std.sys.Net.close_quiet(move e) }
+}
+
+priv fn framed_query(id: u16, name: str, mut out: std.bytes.Bytes) fails { gauze.dns.Bad } {
+    let q = std.bytes.Bytes.new()
+    build_query(id, name, gauze.dns.TYPE_A, false, false, mut q)?
+    gauze.dns.push_framed(q, mut out)
+}
+
+test "TCP: trickled bytes don't reset the idle timer, complete queries do" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let idle: u64 = 10_000_000_000
+        let (t, cl) = tcp_pair(l, "192.168.1.20:5000", std.sys.Clock.now())?
+        defer tcp_close(move t)
+        defer std.sys.Net.close_quiet(move cl)
+        let out = std.bytes.Bytes.new()
+        let q = std.bytes.Bytes.new()
+        framed_query(1, "x.blocked.test", mut q)?
+        // One byte every 4 s: after 12 s the connection is closed although bytes kept coming.
+        let keep = true
+        for k in 0..3u64 {
+            std.sys.Net.send(cl, q.view_range(k, k + 1))?
+            std.sim.ClockCtrl.advance(4_000_000_000)
+            let (kp, _) = tcp_step(mut t, live, cache, mut w, mut out, std.sys.Clock.now(), idle)
+            keep = kp
+        }
+        assert !keep
+        // A complete query resets it.
+        let (t2, cl2) = tcp_pair(l, "192.168.1.20:5001", std.sys.Clock.now())?
+        defer tcp_close(move t2)
+        defer std.sys.Net.close_quiet(move cl2)
+        std.sim.ClockCtrl.advance(9_000_000_000)
+        std.sys.Net.send(cl2, q)?
+        let (k1, _) = tcp_step(mut t2, live, cache, mut w, mut out, std.sys.Clock.now(), idle)
+        std.sim.ClockCtrl.advance(9_000_000_000)
+        let (k2, _) = tcp_step(mut t2, live, cache, mut w, mut out, std.sys.Clock.now(), idle)
+        assert k1 && k2
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(cl2, mut got, 65536)?
+        assert gauze.dns.frame_ready(got)
+    }
+}
+
+test "TCP: pipelined queries are answered in bounded slices and all get answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let live = live_new(test_settings(1))
+        defer Shared.release_mutex(move live)
+        let cache = Shared.new_mutex(Cache.new(100)?)
+        defer Shared.release_mutex(move cache)
+        let w = Worker.new(gauze.tls.TrustStore.new(), test_cfg())
+        defer Worker.close(move w)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let (t, cl) = tcp_pair(l, "192.168.1.20:5000", std.sys.Clock.now())?
+        defer tcp_close(move t)
+        defer std.sys.Net.close_quiet(move cl)
+        let all = std.bytes.Bytes.new()
+        for i in 0..3000u64 { framed_query(i.to_u16(), "x.blocked.test", mut all)? }
+        let out = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        let sent: u64 = 0
+        let answers: u64 = 0
+        let most: u64 = 0
+        let steps: u64 = 0
+        while answers < 3000 && steps < 100000 {
+            steps += 1
+            if sent < all.len() {
+                let end = if sent + 4096 < all.len() { sent + 4096 } else { all.len() }
+                let r = try std.sys.Net.send(cl, all.view_range(sent, end))
+                if r.is_ok() { sent = end }
+            }
+            let (keep, _) = tcp_step(mut t, live, cache, mut w, mut out, std.sys.Clock.now(), 10_000_000_000)
+            assert keep
+            if t.tx.len() > most { most = t.tx.len() }
+            assert t.rx.len() <= 65537
+            // The client reads slowly.
+            if steps % 3 == 0 {
+                let _ = try std.sys.Net.recv_upto(cl, mut got, 8192)
+                while gauze.dns.frame_ready(got) {
+                    let n = gauze.dns.frame_len(got) ?? 0
+                    got.consume(n + 2)
+                    answers += 1
+                }
+            }
+        }
+        assert answers == 3000
+        assert most <= TCP_TX_PAUSE + 70000
+    }
+}
+
+test "TCP: the quietest connection makes room, per device and overall" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l)
+        let conns: Vec<TcpClient> = Vec.new_linear()
+        defer close_clients(move conns)
+        let ends: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_fds(move ends)
+        for (peer, at) in [("10.0.0.1:1", 50u64), ("10.0.0.2:1", 10u64), ("10.0.0.1:2", 30u64), ("10.0.0.2:2", 40u64)] {
+            let (t, cl) = tcp_pair(l, peer, at)?
+            conns.push_linear(t)
+            ends.push_linear(cl)
+        }
+        evict_quietest(mut conns, .Some([10, 0, 0, 1]))
+        assert conns.len() == 3
+        let left: Vec<u64> = []
+        for k in 0..conns.len() { left.push(conns[k].last_ns) }
+        left.sort()
+        assert left == [10, 40, 50]
+        evict_quietest(mut conns, .None)
+        let left2: Vec<u64> = []
+        for k in 0..conns.len() { left2.push(conns[k].last_ns) }
+        left2.sort()
+        assert left2 == [40, 50]
+    }
+}

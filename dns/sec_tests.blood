@@ -1,0 +1,365 @@
+namespace gauze.dns
+
+// Security review cases (23 Dec 2026): repros for the review's findings, worst-case inputs,
+// and a structured fuzzer that aims compression pointers everywhere.
+
+priv fn sx(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn mk(id: u16, flags: u16, qd: u16, an: u16, ns: u16, ar: u16, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(id)
+    b.push_u16_be(flags)
+    b.push_u16_be(qd)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+// SEC-1: reuse must not case-fold QTYPE/QCLASS bytes: a cached answer for type 0x0061 is not
+// an answer for type 0x0041 (HTTPS).
+test "sec: reuse compares qtype and qclass exactly" {
+    // query: "a" type 0x0041 class IN
+    let qm = mk(1, 0x0100, 1, 0, 0, 0, sx("01610000410001"))
+    let q = parse_query(qm)?
+    // cached answer: "a" type 0x0061 class IN, one TXT-ish record of type 0x61
+    let cm = mk(9, 0x8180, 1, 1, 0, 0, sx("01610000610001c00c006100010000003c0001ff"))
+    let a = parse_answer(cm)?
+    assert a.question.qtype == 0x61 && q.question.qtype == 0x41
+    let out = std.bytes.Bytes.new()
+    let r = try reuse(cm, q, qm, 0, 512, mut out)
+    assert r is .Err(Bad { kind: .BadName })
+    // class too: 0x0041 vs 0x0061
+    let qm2 = mk(1, 0x0100, 1, 0, 0, 0, sx("01610000010041"))
+    let q2 = parse_query(qm2)?
+    let cm2 = mk(9, 0x8180, 1, 0, 0, 0, sx("01610000010061"))
+    let r2 = try reuse(cm2, q2, qm2, 0, 512, mut out)
+    assert r2 is .Err(Bad { kind: .BadName })
+    // The name itself still matches across letter case.
+    let qm3 = mk(1, 0x0100, 1, 0, 0, 0, sx("01410000610001"))
+    let q3 = parse_query(qm3)?
+    reuse(cm, q3, qm3, 0, 512, mut out)?
+    assert out.view_of()[12..19] == qm3[12..19]
+}
+
+// SEC-2: an OPT that is not the last record: reuse drops it (and the additional records after
+// it) and adds its own.
+test "sec: OPT not last is reusable" {
+    let body = sx("016100000100010000290200000000000000c00c0001000100000e1000040a000001")
+    let cm = mk(9, 0x8180, 1, 0, 0, 2, body)
+    let a = parse_answer(cm)?
+    assert a.has_opt
+    let qm = mk(1, 0x0100, 1, 0, 0, 0, sx("01610000010001"))
+    let q = parse_query(qm)?
+    let out = std.bytes.Bytes.new()
+    reuse(cm, q, qm, 0, 512, mut out)?
+    let back = parse_answer(out)?
+    assert !back.has_opt
+    assert rd16(out, OFF_AR) == 0
+    assert out.len() == 12 + 7
+    // With EDNS from the client, our OPT is the only additional record.
+    let qe = mk(1, 0x0100, 1, 0, 0, 1, sx("0161000001000100002904d0000000000000"))
+    let q2 = parse_query(qe)?
+    reuse(cm, q2, qe, 0, 512, mut out)?
+    assert parse_answer(out)?.has_opt
+    assert rd16(out, OFF_AR) == 1
+    // Records before the OPT survive.
+    let body2 = sx("01610000010001c00c0001000100000e1000040a0000010000290200000000000000")
+    let cm2 = mk(9, 0x8180, 1, 0, 0, 2, body2)
+    reuse(cm2, q, qm, 0, 512, mut out)?
+    assert rd16(out, OFF_AR) == 1
+    assert (try parse_answer(out)).is_ok()
+}
+
+// SEC-3: a tiny answer claiming 65535 records each section: must fail Short without trapping.
+test "sec: huge counts on a tiny answer" {
+    let cm = mk(9, 0x8180, 1, 0xFFFF, 0xFFFF, 0xFFFF, sx("01610000010001"))
+    let r = try parse_answer(cm)
+    assert r.is_err()
+    let qm = mk(1, 0x0100, 1, 0xFFFF, 0xFFFF, 0xFFFF, sx("01610000010001"))
+    assert (try parse_query(qm)).is_err()
+}
+
+/// A 64 KB answer: a 250-byte name of bytes that all escape, then thousands of CNAME records
+/// whose owner and RDATA are 2-byte pointers to it.
+priv fn expansion_msg() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(9)
+    b.push_u16_be(0x8180)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_bytes(sx("01610000050001"))
+    // first record: owner root, type TXT-ish NULL (10), rdata = the long name, so it lives at
+    // a fixed offset for pointers.
+    b.push_byte(0)
+    b.push_u16_be(10)
+    b.push_u16_be(1)
+    b.push_u32_be(60)
+    b.push_u16_be(251)
+    let name_at = b.len()
+    for _ in 0..4u64 {
+        b.push_byte(61)
+        for _ in 0..61u64 { b.push_byte(0xFF) }
+    }
+    b.push_byte(1)
+    b.push_byte(0xFF)
+    b.push_byte(0)
+    let count: u64 = 1
+    while b.len() + 14 <= 65535 {
+        b.push_u16_be(0xC000 | name_at.to_u16())
+        b.push_u16_be(TYPE_CNAME)
+        b.push_u16_be(1)
+        b.push_u32_be(60)
+        b.push_u16_be(2)
+        b.push_u16_be(0xC000 | name_at.to_u16())
+        count += 1
+    }
+    b.put_u16_be(OFF_AN, count.to_u16())
+    b.into_vec()
+}
+
+// SEC-3: a 64 KB answer of pointers must not expand to megabytes.
+test "sec: compressed answer expansion is capped" {
+    let m = expansion_msg()
+    let r = try parse_answer(m)
+    assert r is .Err(Bad { kind: .TooBig })
+    // A reasonable answer with many records is still fine.
+    let b = std.bytes.Bytes.new()
+    for i in 0..200u64 {
+        b.push_u16_be(0xC00C)
+        b.push_u16_be(TYPE_A)
+        b.push_u16_be(1)
+        b.push_u32_be(60)
+        b.push_u16_be(4)
+        b.push_u32_be(i.to_u32())
+    }
+    let body = sx("01610000010001")
+    for c in b.view_of() { body.push(c) }
+    assert parse_answer(mk(9, 0x8180, 1, 200, 0, 0, body))?.answers.len() == 200
+}
+
+// SEC-4: messages over 65535 bytes are refused; header counts saturate instead of trapping.
+test "sec: oversize messages and saturating counts" {
+    let big = hex(R_WWW_A)
+    while big.len() < 70000 { big.push(0) }
+    assert akind(big) == .Some(.TooBig)
+    let q = parse_query(hex(Q_WWW_A))?
+    let out = std.bytes.Bytes.new()
+    assert (try reuse(big, q, hex(Q_WWW_A), 0, 512, mut out)) is .Err(Bad { kind: .TooBig })
+    let m = std.bytes.Bytes.from_vec(mk(1, 0x8180, 1, 0xFFFF, 0, 0, []))
+    bump(mut m, OFF_AN)
+    assert rd16(m, OFF_AN) == 0xFFFF
+}
+
+// SEC-5: HTTPS/SVCB records expose their TargetName (for CNAME-cloaking checks).
+test "sec: HTTPS and SVCB targets" {
+    // www.a HTTPS: priority 1, target cdn.b, then alpn=h2.
+    let body = sx("0377777701610000410001c00c0041000100000e10001000010363646e01620000010003026832")
+    let a = parse_answer(mk(9, 0x8180, 1, 1, 0, 0, body))?
+    assert a.answers[0].rtype == TYPE_HTTPS
+    assert a.answers[0].target == "cdn.b"
+    // Alias mode (priority 0) with target "." is the owner: target "".
+    let alias = sx("0377777701610000410001c00c004100010000003c0003000000")
+    let a2 = parse_answer(mk(9, 0x8180, 1, 1, 0, 0, alias))?
+    assert a2.answers[0].target == ""
+    // A compressed TargetName is refused.
+    let comp = sx("0377777701610000410001c00c004100010000003c00040000c00c")
+    assert akind(mk(9, 0x8180, 1, 1, 0, 0, comp)) == .Some(.BadRecord)
+}
+
+/// A 64 KB query: question, then many additional records whose owner names are a 127-pointer
+/// chain ending at a 250-byte name, to measure worst-case parse work.
+test "sec: worst-case query parse cost" {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(1)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_bytes(sx("01610000010001"))
+    // record 1: owner = long name (125 one-byte labels... capped at 255 wire bytes)
+    let name_at = b.len()
+    for _ in 0..126u64 {
+        b.push_byte(1)
+        b.push_byte('x')
+    }
+    b.push_byte(0)
+    b.push_u16_be(10)
+    b.push_u16_be(1)
+    b.push_u32_be(0)
+    b.push_u16_be(0)
+    let ar: u64 = 1
+    // pointer chain: each record's owner is a pointer to the previous record's owner pointer.
+    let prev = name_at
+    while b.len() + 12 <= 65535 && ar < 128 {
+        let here = b.len()
+        b.push_u16_be(0xC000 | prev.to_u16())
+        b.push_u16_be(10)
+        b.push_u16_be(1)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        prev = here
+        ar += 1
+    }
+    let deep = prev
+    while b.len() + 12 <= 65535 {
+        b.push_u16_be(0xC000 | deep.to_u16())
+        b.push_u16_be(10)
+        b.push_u16_be(1)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        ar += 1
+    }
+    b.put_u16_be(OFF_AR, ar.to_u16())
+    let m = b.into_vec()
+    let r = try parse_query(m)
+    assert r.is_ok() && ar > 5000
+}
+
+// Names: escaping is injective and the filter-visible text never has a literal dot inside a
+// label, an upper-case letter, a NUL or a trailing dot.
+test "sec: escaped dot, NUL, backslash and high bytes" {
+    let qm = mk(1, 0x0100, 1, 0, 0, 0, sx("08612e6576696c2e6303636f6d0000010001"))
+    let q = parse_query(qm)?
+    assert q.question.name == "a\\046evil\\046c.com"
+    let qn = mk(1, 0x0100, 1, 0, 0, 0, sx("054556494c0003636f6d0000010001"))
+    let q2 = parse_query(qn)?
+    assert q2.question.name == "evil\\000.com"
+    let qb = mk(1, 0x0100, 1, 0, 0, 0, sx("025c2e03636f6d0000010001"))
+    let q3 = parse_query(qb)?
+    assert q3.question.name == "\\092\\046.com"
+    let qh = mk(1, 0x0100, 1, 0, 0, 0, sx("02c3a903636f6d0000010001"))
+    let q4 = parse_query(qh)?
+    assert q4.question.name == "\\195\\169.com"
+    // round trip back to the same wire bytes
+    for q in [q, q2, q3, q4] {
+        let w = std.bytes.Bytes.new()
+        push_name(q.question.name, mut w)?
+        assert w.len() + 16 == q.qend
+    }
+}
+
+// Writers never exceed the limit after fit, for every synthesized answer with a maximal name.
+test "sec: maximal name, every writer fits 512" {
+    let body = std.bytes.Bytes.new()
+    for _ in 0..3u64 {
+        body.push_byte(63)
+        for _ in 0..63u64 { body.push_byte('A') }
+    }
+    body.push_byte(61)
+    for _ in 0..61u64 { body.push_byte(0xFF) }
+    body.push_byte(0)
+    body.push_u16_be(TYPE_A)
+    body.push_u16_be(CLASS_IN)
+    let qm = mk(1, 0x0100, 1, 0, 0, 0, body.into_vec())
+    let q = parse_query(qm)?
+    let out = std.bytes.Bytes.new()
+    write_blocked(q, .NxDomain, 60, mut out)
+    assert (try parse_answer(out)).is_ok()
+    assert out.len() < 512
+    let addrs: Vec<Vec<u8>> = []
+    for i in 0..64u64 { addrs.push([10, 0, 0, i.to_u8()]) }
+    write_addrs(q, addrs, 60, mut out)
+    assert out.len() > 512
+    fit(mut out, 512)?
+    assert out.len() <= 512
+    write_cname(q, q.question.name, [], 60, mut out)
+    assert out.len() < 1232
+    assert (try parse_answer(out)).is_ok()
+}
+
+// write_rcode_raw never answers a response and never amplifies.
+test "sec: raw error replies" {
+    let out = std.bytes.Bytes.new()
+    write_formerr_raw(sx("000081000000000000000000"), mut out)
+    assert out.is_empty()
+    write_formerr_raw(sx("000079000000000000000000ffff"), mut out)
+    assert out.len() == 12
+}
+
+/// Structured hostile packets: random sections of records with random names built from labels
+/// and backward/forward pointers, random types (incl. name-bearing ones) and RDATA.
+priv fn draw_structured(mut t: std.Tape) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(t.pick(65536).to_u16())
+    let qr: u16 = if t.pick(2) == 0 { 0x8000 } else { 0 }
+    b.push_u16_be(qr | 0x0100 | (t.pick(16).to_u16() & if t.pick(4) == 0 { 0xF } else { 0 }))
+    b.push_u16_be(1)
+    let an = t.uint_span(0, 6)
+    let ns = t.uint_span(0, 3)
+    let ar = t.uint_span(0, 3)
+    b.push_u16_be(an.to_u16())
+    b.push_u16_be(ns.to_u16())
+    b.push_u16_be(ar.to_u16())
+    let types: [u16; 12] = [1, 28, 5, 2, 12, 39, 15, 33, 6, 41, 16, 65]
+    for r in 0..(1 + an + ns + ar) {
+        // name
+        let labels = t.uint_span(0, 4)
+        for _ in 0..labels {
+            let l = t.uint_span(0, 8)
+            b.push_byte(l.to_u8())
+            for _ in 0..l { b.push_byte(if t.pick(3) == 0 { t.pick(256).to_u8() } else { 'a' + t.pick(26).to_u8() }) }
+        }
+        if t.pick(2) == 0 && b.len() > 12 {
+            let target = t.pick(b.len() + 4)
+            b.push_u16_be(0xC000 | (target & 0x3FFF).to_u16())
+        } else {
+            b.push_byte(0)
+        }
+        if r == 0 {
+            b.push_u16_be(types[t.pick(12)])
+            b.push_u16_be(1)
+            continue
+        }
+        let ty = types[t.pick(12)]
+        b.push_u16_be(ty)
+        b.push_u16_be(if ty == 41 { 1232 } else { 1 })
+        b.push_u32_be(t.pick(1u64 << 32).to_u32())
+        let len_at = b.len()
+        b.push_u16_be(0)
+        let start = b.len()
+        let kind = t.pick(3)
+        if kind == 0 {
+            let l = t.uint_span(0, 24)
+            for _ in 0..l { b.push_byte(t.pick(256).to_u8()) }
+        } else {
+            // prefix bytes then a name, then maybe a tail
+            let pre = t.pick(7)
+            for _ in 0..pre { b.push_byte(t.pick(256).to_u8()) }
+            let labels2 = t.uint_span(0, 3)
+            for _ in 0..labels2 {
+                let l = t.uint_span(1, 5)
+                b.push_byte(l.to_u8())
+                for _ in 0..l { b.push_byte('a' + t.pick(26).to_u8()) }
+            }
+            if t.pick(2) == 0 && b.len() > 12 {
+                let target = t.pick(b.len() + 4)
+                b.push_u16_be(0xC000 | (target & 0x3FFF).to_u16())
+            } else {
+                b.push_byte(0)
+            }
+            let tail = if t.pick(2) == 0 { 20 } else { t.pick(4) }
+            for _ in 0..tail { b.push_byte(t.pick(256).to_u8()) }
+        }
+        let rl = b.len() - start
+        let d = t.pick(5)
+        let v: u64 = if d == 0 && rl > 0 { rl - 1 } else if d == 1 { rl + 1 } else { rl }
+        b.put_u16_be(len_at, v.to_u16())
+    }
+    if t.pick(8) == 0 { b.push_byte(t.pick(256).to_u8()) }
+    b.into_vec()
+}
+
+test "fuzz: structured compressed packets never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4u64 {
+        let m = draw_structured(mut t)
+        assert check_packet(m)
+    }
+}
+

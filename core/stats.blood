@@ -1,0 +1,242 @@
+/// Counting queries for the dashboard, honouring the house's log mode:
+///
+/// - `Off`: only counters (house totals, per-minute ring, per-client counts). No names, no
+///   events, nothing per query.
+/// - `Memory`: also the `recent` live view and most-blocked / most-asked names.
+/// - `Anonymous`: like `Memory`, but no client address is kept anywhere (events carry an empty
+///   address and there are no per-client stats).
+/// - `Full`: like `Memory`, and every event is also queued in `pending_log` for the app to
+///   write to disk.
+namespace gauze.core
+
+/// One finished query, as the pipeline reports it to `record`.
+pub struct Done {
+    pub client: std.sys.SocketAddr
+    /// `addr_text(client)` and `addr_bytes(client)`, when the caller computed them outside the
+    /// lock (empty = computed here).
+    pub client_key: str = ""
+    pub client_bytes: Vec<u8> = []
+    pub name: str
+    pub qtype: u16
+    pub outcome: gauze.policy.Outcome
+    pub reason: gauze.policy.Reason
+    pub profile: u64
+    pub latency_us: u32
+    pub rcode: u8
+}
+
+/// The 4- or 16-byte form of a client address, as `gauze.policy` expects.
+pub fn addr_bytes(a: std.sys.SocketAddr) -> Vec<u8> {
+    match a.ip() {
+        std.sys.IpAddr.V4(ip) => std.slice.to_vec(ip.octets()),
+        std.sys.IpAddr.V6(ip) => {
+            let o = ip.octets()
+            // An IPv4-mapped IPv6 address (::ffff:a.b.c.d, from a dual-stack socket) is the
+            // IPv4 client it stands for.
+            let mapped = true
+            for i in 0..10 { if o[i] != 0 { mapped = false } }
+            if mapped && o[10] == 0xff && o[11] == 0xff {
+                [o[12], o[13], o[14], o[15]]
+            } else {
+                std.slice.to_vec(o)
+            }
+        }
+    }
+}
+
+/// The printable form of a client address (no port), as used for `Live.clients` keys.
+pub fn addr_text(a: std.sys.SocketAddr) -> str {
+    let b = addr_bytes(a)
+    if b.len() == 4 {
+        std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]]).text()
+    } else {
+        a.ip().text()
+    }
+}
+
+/// The bit number of a `Reason.Tag` mask (its lowest set bit); 64 for an empty mask.
+pub fn tag_bit(t: u64) -> u64 {
+    if t == 0 { 64 } else { std.u64.trailing_zeros(t) }
+}
+
+/// Counts one finished query into `l` (call under the `Live` lock). `unix_ms` is wall-clock time.
+pub fn record(mut l: Live, move d: Done, unix_ms: u64) {
+    let mode = l.settings.log_mode
+    let unix = unix_ms / 1000
+    let blocked = d.outcome == gauze.policy.Outcome.Blocked
+    advance_minutes(mut l.stats, unix / 60)
+    let slot = ((unix / 60) % MINUTES)
+    l.stats.total += 1
+    l.stats.minutes[slot] = l.stats.minutes[slot].saturating_add(1)
+    l.stats.latency_sum_us += d.latency_us.to_u64()
+    match d.outcome {
+        gauze.policy.Outcome.Cached => l.stats.cached += 1,
+        gauze.policy.Outcome.Failed => l.stats.failed += 1,
+        gauze.policy.Outcome.Rewritten => l.stats.rewritten += 1,
+        gauze.policy.Outcome.Local => l.stats.local += 1,
+        _ => (),
+    }
+    if blocked {
+        l.stats.blocked += 1
+        l.stats.blocked_minutes[slot] = l.stats.blocked_minutes[slot].saturating_add(1)
+        match d.reason {
+            gauze.policy.Reason.Tag(t) => {
+                let b = tag_bit(t)
+                if b < 64 { l.stats.by_tag[b] += 1 }
+                if (t & gauze.filter.TAG_BYPASS) != 0 { l.stats.bypass += 1 }
+            }
+            gauze.policy.Reason.Bypass => l.stats.bypass += 1,
+            _ => (),
+        }
+        if mode != gauze.config.LogMode.Off && !d.name.is_empty() {
+            bump_top(mut l.stats.top_blocked, d.name, TOP_BLOCKED_MAX)
+        }
+    }
+    if mode != gauze.config.LogMode.Anonymous {
+        record_client(mut l, d, unix, blocked, mode != gauze.config.LogMode.Off)
+    }
+    if mode == gauze.config.LogMode.Off { return }
+    let cb: Vec<u8> = if mode == gauze.config.LogMode.Anonymous { [] } else if d.client_bytes.is_empty() { addr_bytes(d.client) } else { std.mem.take(mut d.client_bytes) }
+    let ev = gauze.policy.QueryEvent {
+        unix_ms
+        client: cb
+        name: std.mem.take(mut d.name)
+        qtype: d.qtype
+        outcome: d.outcome
+        reason: d.reason
+        profile: d.profile
+        latency_us: d.latency_us
+        rcode: d.rcode
+    }
+    if mode == gauze.config.LogMode.Full {
+        if l.pending_log.len() >= PENDING_MAX { drop_oldest(mut l.pending_log, PENDING_MAX / 10) }
+        l.pending_log.push(ev.clone())
+    }
+    if l.recent.len() >= RECENT_MAX { drop_oldest(mut l.recent, RECENT_DROP) }
+    l.recent.push(ev)
+}
+
+/// Forgets what the log mode no longer allows to be kept. Call after the mode changes (the
+/// dashboard does this through `Live.apply_settings`, which calls it).
+pub fn enforce_log_mode(mut l: Live) {
+    let mode = l.settings.log_mode
+    if mode != gauze.config.LogMode.Full { l.pending_log = [] }
+    if mode == gauze.config.LogMode.Off {
+        l.recent = []
+        l.stats.top_blocked = Map.new()
+        l.clients.for_each_mut { _, mut c => c.top = Map.new() }
+    }
+    if mode == gauze.config.LogMode.Anonymous {
+        l.clients = Map.new()
+        for e in mut l.recent { e.client = [] }
+    }
+    // Who asked how often is client history too.
+    if mode == gauze.config.LogMode.Off || mode == gauze.config.LogMode.Anonymous { l.rate = Map.new() }
+}
+
+priv fn drop_oldest(mut v: Vec<gauze.policy.QueryEvent>, n: u64) {
+    if n >= v.len() {
+        v.clear()
+        return
+    }
+    let keep = v.len() - n
+    v.reverse()
+    v.truncate(keep)
+    v.reverse()
+}
+
+priv fn advance_minutes(mut st: Stats, minute: u64) {
+    if minute <= st.minute_at { return }
+    let gap = minute - st.minute_at
+    if gap >= MINUTES {
+        for i in 0..MINUTES {
+            st.minutes[i] = 0
+            st.blocked_minutes[i] = 0
+        }
+    } else {
+        for k in 1..=gap {
+            let i = (st.minute_at + k) % MINUTES
+            st.minutes[i] = 0
+            st.blocked_minutes[i] = 0
+        }
+    }
+    st.minute_at = minute
+}
+
+priv fn advance_slots(mut c: ClientStats, slot: u64) {
+    if slot <= c.slot_at { return }
+    let gap = slot - c.slot_at
+    if gap >= CLIENT_SLOTS {
+        for i in 0..CLIENT_SLOTS {
+            c.slots[i] = 0
+            c.blocked_slots[i] = 0
+        }
+    } else {
+        for k in 1..=gap {
+            let i = (c.slot_at + k) % CLIENT_SLOTS
+            c.slots[i] = 0
+            c.blocked_slots[i] = 0
+        }
+    }
+    c.slot_at = slot
+}
+
+priv fn record_client(mut l: Live, d: Done, unix: u64, blocked: bool, names: bool) {
+    let key: str = if d.client_key.is_empty() { addr_text(d.client) } else { d.client_key.clone() }
+    let found: Option<u64> = try { .Some(l.clients.index_of_str(key)?) } catch { std.NotFound { .. } => .None }
+    let i: u64 = match found {
+        .Some(i) => i,
+        .None => {
+            if l.clients.len() >= CLIENTS_MAX { forget_quietest_client(mut l.clients) }
+            l.clients.ensure_str(key, ClientStats.new(unix))
+        }
+    }
+    l.clients.with_value_mut(i) { mut c =>
+        advance_slots(mut c, unix / 600)
+        let s = (unix / 600) % CLIENT_SLOTS
+        c.queries += 1
+        c.last_seen = unix
+        c.profile = d.profile
+        c.slots[s] = c.slots[s].saturating_add(1)
+        if blocked {
+            c.blocked += 1
+            c.blocked_slots[s] = c.blocked_slots[s].saturating_add(1)
+        }
+        if names && !d.name.is_empty() { bump_top(mut c.top, d.name, CLIENT_TOP_MAX) }
+    }
+}
+
+/// Drops the client seen least recently (to keep `Live.clients` bounded).
+priv fn forget_quietest_client(mut m: Map<str, ClientStats>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    if keys.len() == 0 { return }
+    let best: u64 = 0
+    for i in 1..keys.len() {
+        if vals[i].last_seen < vals[best].last_seen { best = i }
+    }
+    let k = keys[best].clone()
+    let _ = m.remove(k)
+}
+
+/// Counts `name` in a bounded top-N map. When full, a new name replaces the least counted one
+/// and inherits its count plus one (the "space-saving" estimate: heavy hitters stay, and no
+/// count is ever under-reported).
+pub fn bump_top(mut m: Map<str, u64>, name: str, max: u64) {
+    if m.modify(name, { mut n => n += 1 }) { return }
+    if m.len() < max {
+        m.insert(name.clone(), 1)
+        return
+    }
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    if keys.len() == 0 { return }
+    let best: u64 = 0
+    for i in 1..keys.len() {
+        if vals[i] < vals[best] { best = i }
+    }
+    let k = keys[best].clone()
+    let n = vals[best]
+    let _ = m.remove(k)
+    m.insert(name.clone(), n + 1)
+}

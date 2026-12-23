@@ -1,0 +1,200 @@
+/// The command line, parsed by hand (it is small, and every message can be friendly).
+namespace gauze
+
+/// What the user asked for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Verb {
+    Run
+    Install
+    Uninstall
+    Status
+    Check
+    Version
+    Help
+    ResetPassword
+}
+
+/// A parsed command line. Flags override settings for this session only; they are never saved.
+@derive(std.Eq, std.Show)
+pub struct Args {
+    pub verb: Verb = Verb.Run
+    /// `--dns ADDR` (repeatable): DNS listen addresses.
+    pub dns: Vec<str> = []
+    /// `--web ADDR`: dashboard listen address.
+    pub web: str = ""
+    /// `--data DIR`: data folder.
+    pub data: str = ""
+    /// `--dhcp`: run the DHCP server (takeover mode) this session.
+    pub dhcp: bool = false
+    /// `--no-filter`: answer everything without filtering this session.
+    pub no_filter: bool = false
+    /// `--dry-run` (install / uninstall): print what would happen, change nothing.
+    pub dry_run: bool = false
+    /// `--bin PATH` (install): the binary the service runs.
+    pub bin: str = ""
+    /// The NAME of `gauze check NAME`.
+    pub name: str = ""
+}
+
+/// A command-line mistake, already phrased for the user.
+pub struct CliError {
+    pub what: str
+}
+
+/// The help text.
+pub fn usage() -> str {
+    """
+Gauze: a calm DNS filter for the whole house.
+
+Usage:
+  gauze                     start Gauze (same as `gauze run`)
+  gauze run [options]       start Gauze in this terminal
+  gauze install [--dry-run] [--bin PATH] [--data DIR]
+                            install and start Gauze as a system service (needs sudo)
+  gauze uninstall [--dry-run]
+                            stop and remove the system service (your settings stay)
+  gauze status [--data DIR] [--dns ADDR] [--web ADDR]
+                            is Gauze running and answering?
+  gauze check NAME [--data DIR]
+                            what Gauze would do with NAME for each profile, and why
+  gauze reset-password [--data DIR]
+                            forgot the dashboard password? clears it and prints a
+                            setup code so you can choose a new one (needs sudo for the service)
+  gauze version             print the version
+  gauze help                this text
+
+Options for `run` (they last for this session and are never saved):
+  --dns ADDR      listen for DNS on ADDR (repeatable), e.g. --dns 127.0.0.1:5353
+  --web ADDR      serve the dashboard on ADDR, e.g. --web 127.0.0.1:8053
+  --data DIR      keep settings, lists and history in DIR
+  --dhcp          also hand out addresses (takeover mode; only if your router can't)
+  --no-filter     answer every name without filtering
+
+The dashboard is where everything else lives: profiles, schedules, devices and lists.
+"""
+}
+
+/// `--flag=value` -> (`--flag`, Some(`value`)); anything else -> (itself, None).
+priv fn split_flag(raw: str) -> (str, Option<str>) {
+    if raw.starts_with("--") {
+        if (try raw.find("=")) is .Ok(eq) {
+            let f: str = raw[0..eq]
+            let v: str = raw[eq + 1..]
+            return (f.clone(), .Some(v.clone()))
+        }
+    }
+    (raw.clone(), .None)
+}
+
+/// Parses the arguments after the program name.
+pub fn parse_args(argv: Vec<str>) -> Args fails { CliError } {
+    let a = Args {}
+    let i: u64 = 0
+    let verb_seen = false
+    while i < argv.len() {
+        let raw = argv[i].clone()
+        i += 1
+        // `--flag=value` is the same as `--flag value`.
+        let (flag, inline) = split_flag(raw)
+        if flag == "--dns" || flag == "--web" || flag == "--data" || flag == "--bin" {
+            let value = match move inline {
+                .Some(v) => v,
+                .None => {
+                    if i >= argv.len() {
+                        fail CliError { what: "$flag needs a value (see `gauze help`)" }
+                    }
+                    let v = argv[i].clone()
+                    i += 1
+                    v
+                },
+            }
+            if value.is_empty() {
+                fail CliError { what: "$flag needs a value (see `gauze help`)" }
+            }
+            if flag == "--dns" {
+                if gauze.config.parse_socket(value).is_none() {
+                    fail CliError { what: "--dns wants an address and port like 127.0.0.1:5353, not '$value'" }
+                }
+                a.dns.push(value)
+            } else if flag == "--web" {
+                if gauze.config.parse_socket(value).is_none() {
+                    fail CliError { what: "--web wants an address and port like 127.0.0.1:8053, not '$value'" }
+                }
+                a.web = value
+            } else if flag == "--data" {
+                a.data = value
+            } else {
+                a.bin = value
+            }
+            continue
+        }
+        if inline.is_some() {
+            fail CliError { what: "$flag does not take a value" }
+        }
+        if flag == "--dhcp" {
+            a.dhcp = true
+        } else if flag == "--no-filter" {
+            a.no_filter = true
+        } else if flag == "--dry-run" {
+            a.dry_run = true
+        } else if flag == "-h" || flag == "--help" {
+            a.verb = Verb.Help
+            verb_seen = true
+        } else if flag == "-V" || flag == "--version" {
+            a.verb = Verb.Version
+            verb_seen = true
+        } else if flag.starts_with("-") {
+            fail CliError { what: "unknown option '$flag' (see `gauze help`)" }
+        } else if !verb_seen {
+            verb_seen = true
+            a.verb = if flag == "run" {
+                Verb.Run
+            } else if flag == "install" {
+                Verb.Install
+            } else if flag == "uninstall" {
+                Verb.Uninstall
+            } else if flag == "status" {
+                Verb.Status
+            } else if flag == "check" {
+                Verb.Check
+            } else if flag == "version" {
+                Verb.Version
+            } else if flag == "help" {
+                Verb.Help
+            } else if flag == "reset-password" {
+                Verb.ResetPassword
+            } else {
+                fail CliError { what: "unknown command '$flag' (see `gauze help`)" }
+            }
+        } else if a.verb == Verb.Check && a.name.is_empty() {
+            a.name = flag.clone()
+        } else {
+            fail CliError { what: "unexpected '$flag' (see `gauze help`)" }
+        }
+    }
+    if a.verb == Verb.Check {
+        if a.name.is_empty() {
+            fail CliError { what: "which name? e.g. `gauze check tiktok.com`" }
+        }
+        let .Some(n) = gauze.config.normalize_name(a.name) else {
+            fail CliError { what: "'${a.name}' is not a name Gauze can check" }
+        }
+        a.name = n
+    }
+    if (a.dhcp || a.no_filter) && a.verb != Verb.Run {
+        fail CliError { what: "--dhcp and --no-filter only apply to `gauze run`" }
+    }
+    if !a.dns.is_empty() && a.verb != Verb.Run && a.verb != Verb.Status && a.verb != Verb.ResetPassword {
+        fail CliError { what: "--dns only applies to `gauze run`, `gauze status` and `gauze reset-password`" }
+    }
+    if !a.web.is_empty() && a.verb != Verb.Run && a.verb != Verb.Status {
+        fail CliError { what: "--web only applies to `gauze run` and `gauze status`" }
+    }
+    if a.dry_run && a.verb != Verb.Install && a.verb != Verb.Uninstall {
+        fail CliError { what: "--dry-run only applies to `gauze install` and `gauze uninstall`" }
+    }
+    if !a.bin.is_empty() && a.verb != Verb.Install {
+        fail CliError { what: "--bin only applies to `gauze install`" }
+    }
+    a
+}

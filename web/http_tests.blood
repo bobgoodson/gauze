@@ -1,0 +1,184 @@
+namespace gauze.web
+
+priv fn head_of(text: str) -> Head {
+    parse_head(std.bytes.of_str(text), 1048576)
+}
+
+priv fn bad_status(h: Head) -> u16 {
+    match h {
+        .Bad { status, .. } => status,
+        _ => 0,
+    }
+}
+
+test "a simple GET parses" {
+    let h = head_of("GET /api/stats?hours=24&x=a%20b HTTP/1.1\r\nHost: gauze.home\r\nX-Gauze: 1\r\n\r\n")
+    match h {
+        .Done { req, head_len, body_len } => {
+            assert req.method == "GET"
+            assert req.path == "/api/stats"
+            assert req.query == "hours=24&x=a%20b"
+            assert req.param("hours") == .Some("24")
+            assert req.param("x") == .Some("a b")
+            assert req.param("y") == .None
+            assert req.header("x-gauze") == .Some("1")
+            assert req.header("host") == .Some("gauze.home")
+            assert !req.close
+            assert body_len == 0
+            assert head_len == 74
+        },
+        _ => assert false,
+    }
+}
+
+test "bare LF line endings are accepted" {
+    let h = head_of("GET / HTTP/1.1\nHost: a\n\n")
+    assert h is .Done { .. }
+}
+
+test "a head without its blank line is incomplete" {
+    assert head_of("GET / HTTP/1.1\r\nHost: a\r\n") is .Incomplete
+    assert head_of("") is .Incomplete
+    assert head_of("GE") is .Incomplete
+}
+
+test "content length is read and limited" {
+    match head_of("POST /api/login HTTP/1.1\r\nHost: a\r\nContent-Length: 17\r\n\r\n{\"password\":\"x\"}") {
+        .Done { body_len, .. } => assert body_len == 17,
+        _ => assert false,
+    }
+    assert bad_status(parse_head(std.bytes.of_str("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2000000\r\n\r\n"), 1048576)) == 413
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\n")) == 413
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n")) == 400
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1x\r\n\r\n")) == 400
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n")) == 400
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")) == 400
+}
+
+test "chunked uploads are refused" {
+    assert bad_status(head_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")) == 501
+}
+
+test "malformed request lines are refused" {
+    assert bad_status(head_of("GET /\r\n\r\n")) == 400
+    assert bad_status(head_of("GET  / HTTP/1.1\r\nHost: a\r\n\r\n")) == 400
+    assert bad_status(head_of("get / HTTP/1.1\r\nHost: a\r\n\r\n")) == 400
+    assert bad_status(head_of("GET http://evil/ HTTP/1.1\r\nHost: a\r\n\r\n")) == 400
+    assert bad_status(head_of("GET / HTTP/2.0\r\n\r\n")) == 505
+    assert bad_status(head_of("GET /a\tb HTTP/1.1\r\nHost: a\r\n\r\n")) == 400
+    assert bad_status(head_of("\r\n\r\n")) == 400
+}
+
+test "malformed headers are refused" {
+    assert bad_status(head_of("GET / HTTP/1.1\r\nHost: a\r\nNoColon\r\n\r\n")) == 400
+    assert bad_status(head_of("GET / HTTP/1.1\r\nHost: a\r\n: empty\r\n\r\n")) == 400
+    assert bad_status(head_of("GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n\r\n")) == 400
+    assert bad_status(head_of("GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n folded\r\n\r\n")) == 400
+    assert bad_status(head_of("GET / HTTP/1.1\r\nHost: a\r\nA: b\u{1}c\r\n\r\n")) == 400
+}
+
+test "huge heads and too many headers are refused" {
+    let big = "GET / HTTP/1.1\r\nHost: a\r\nX: "
+    for _ in 0..9000 {
+        big.push("a")
+    }
+    assert bad_status(head_of(big)) == 431
+    let many = "GET / HTTP/1.1\r\nHost: a\r\n"
+    for i in 0..70 {
+        many.push("H$i: v\r\n")
+    }
+    many.push("\r\n")
+    assert bad_status(head_of(many)) == 431
+}
+
+test "connection close and HTTP/1.0 close" {
+    match head_of("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") {
+        .Done { req, .. } => assert req.close,
+        _ => assert false,
+    }
+    match head_of("GET / HTTP/1.0\r\n\r\n") {
+        .Done { req, .. } => assert req.close,
+        _ => assert false,
+    }
+    match head_of("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") {
+        .Done { req, .. } => assert !req.close,
+        _ => assert false,
+    }
+}
+
+test "percent decoding keeps bad escapes" {
+    assert percent_decode("a%2Fb", false) == "a/b"
+    assert percent_decode("a%zzb%", false) == "a%zzb%"
+    assert percent_decode("a+b", true) == "a b"
+    assert percent_decode("a+b", false) == "a+b"
+    assert percent_decode("%ff", false).len() > 0
+    assert query_param("a=1&b", "b") == .Some("")
+    assert query_param("", "b") == .None
+}
+
+test "responses carry the security headers" {
+    let out = std.bytes.Bytes.new()
+    write_response(error_response(404, "Not here."), false, false, mut out)
+    let text = out.to_str() ?? ""
+    assert text.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert text.contains("Content-Type: application/json; charset=utf-8\r\n")
+    assert text.contains("X-Frame-Options: DENY\r\n")
+    assert text.contains("Referrer-Policy: no-referrer\r\n")
+    assert text.contains("X-Content-Type-Options: nosniff\r\n")
+    assert text.contains("Content-Security-Policy: default-src 'self'")
+    assert text.contains("Cache-Control: no-store\r\n")
+    assert text.ends_with("\r\n\r\n{\"error\":\"Not here.\"}")
+    let head = std.bytes.Bytes.new()
+    write_response(error_response(404, "Not here."), true, true, mut head)
+    let ht = head.to_str() ?? ""
+    assert ht.contains("Content-Length: 21\r\n")
+    assert ht.contains("Connection: close\r\n")
+    assert ht.ends_with("\r\n\r\n")
+}
+
+test "error json escapes" {
+    assert error_json("say \"hi\"", "name") == "{\"error\":\"say \\\"hi\\\"\",\"field\":\"name\"}"
+}
+
+/// Random and mutated heads never trap the parser.
+test "parser survives random input" (seed: u64) {
+    let rng = std.rand.seeded(seed * 7919 + 1)
+    let seeds = ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", "POST /api/login HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc", "PUT /api/devices/aa%3Abb?x=1 HTTP/1.0\nA: b\n\n"]
+    for round in 0..400 {
+        let base = std.bytes.of_str(seeds[round % 3])
+        let v: Vec<u8> = []
+        for b in base {
+            v.push(b)
+        }
+        let edits = rng.below(8) + 1
+        for _ in 0..edits {
+            let op = rng.below(4)
+            if v.is_empty() || op == 0 {
+                v.push(rng.below(256).to_u8())
+            } else if op == 1 {
+                let at = rng.below(v.len())
+                v[at] = rng.below(256).to_u8()
+            } else if op == 2 {
+                let at = rng.below(v.len())
+                v[at] = if rng.below(2) == 0 { '\n' } else { ':' }
+            } else {
+                v.truncate(rng.below(v.len() + 1))
+            }
+        }
+        let h = parse_head(v, 1048576)
+        match h {
+            .Done { head_len, .. } => assert head_len <= v.len(),
+            .Bad { status, .. } => assert status >= 400,
+            .Incomplete => assert true,
+        }
+    }
+}
+
+test "HTTP/1.1 needs exactly one Host" {
+    assert bad_status(parse_head(std.bytes.of_str("GET / HTTP/1.1\r\nAccept: x\r\n\r\n"), 1024)) == 400
+    assert bad_status(parse_head(std.bytes.of_str("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"), 1024)) == 400
+    match parse_head(std.bytes.of_str("GET / HTTP/1.0\r\n\r\n"), 1024) {
+        .Done { req, .. } => assert req.http10,
+        _ => assert false,
+    }
+}

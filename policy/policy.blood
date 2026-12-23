@@ -1,0 +1,861 @@
+/// The parental engine: who is asking (device -> profile), what time it is, what the name is
+/// tagged with, and therefore what to answer. Pure functions over compiled settings; no host
+/// services (`caps: []`), so every rule is testable with a fixed clock.
+namespace gauze.policy
+
+/// The current time as the policy sees it.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Now {
+    /// Unix seconds.
+    pub unix: u64
+    /// Local day of week, Monday = 0 .. Sunday = 6.
+    pub weekday: u8
+    /// Local minutes after midnight, 0..1439.
+    pub minute: u16
+}
+
+priv const DAY_SECS: i64 = 86400
+
+/// Converts Unix seconds and the house's UTC offset to `Now`. 1970-01-01 was a Thursday.
+/// Offsets are minutes east of UTC (London summer +60, New York winter -300); the app keeps
+/// the offset current, so daylight saving needs nothing here. Out-of-range offsets (beyond
+/// +/-24 hours) are treated as 0.
+pub fn now_at(unix: u64, utc_offset_min: i64) -> Now {
+    let offset: i64 = if utc_offset_min < -1440 || utc_offset_min > 1440 { 0 } else { utc_offset_min }
+    // Clamp absurd instants so the signed maths below can't overflow.
+    let u: i64 = if unix > 4_000_000_000_000 { 4_000_000_000_000 } else { unix.to_i64() }
+    let local: i64 = u + offset * 60
+    let days: i64 = if local >= 0 { local / DAY_SECS } else { -((-local + DAY_SECS - 1) / DAY_SECS) }
+    let secs: i64 = local - days * DAY_SECS
+    let wd: i64 = ((days % 7) + 7 + 3) % 7
+    Now { unix, weekday: wd.to_u8(), minute: (secs / 60).to_u16() }
+}
+
+/// Why a name was blocked or rewritten. Shown to parents in plain English.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Reason {
+    None
+    /// A block list / category / service tag: the single most important matching tag bit, as
+    /// a mask (compare it with `gauze.filter.TAG_*` or `service_bit(i)`).
+    Tag(u64)
+    /// The profile's own or global block list.
+    UserBlock
+    /// A schedule (index into the profile's schedules) is on.
+    Schedule(u64)
+    /// The profile is paused.
+    Paused
+    /// A workaround (encrypted DNS canary, DoH resolver, Private Relay, DDR).
+    Bypass
+    /// Safe search / YouTube restricted rewrite.
+    SafeSearch
+    /// Allowed because of an allow rule that beat a block.
+    Allowed
+    /// Filtering is off: protection switched off, the house paused, or this profile's
+    /// filtering disabled for a while.
+    ProtectionOff
+    /// A block list matched but the same list's own exception (`@@`) let it through.
+    ListException
+}
+
+/// What to do with a query.
+@derive(std.Eq, std.Show, std.Json)
+pub enum Decision {
+    /// Forward / answer from cache as normal.
+    Pass { reason: Reason }
+    /// Answer with the block response. A `Bypass` block must be answered NXDOMAIN whatever
+    /// the block style: browsers and phones only switch their workaround off on NXDOMAIN.
+    Block { reason: Reason }
+    /// Answer with a CNAME to `target` and its addresses (safe search).
+    Rewrite { target: str, reason: Reason }
+    /// Answer locally with these addresses (Gauze's own name).
+    Local { addrs: Vec<Vec<u8>> }
+    /// Answer NOERROR with no records: used for `_dns.resolver.arpa` (so devices don't upgrade
+    /// to encrypted DNS behind Gauze's back) and for HTTPS/SVCB records of safe-search names
+    /// (their address hints would skip the rewrite).
+    NoData { reason: Reason }
+}
+
+/// A sorted set of lower-case names with a small payload, looked up without allocating.
+priv struct NameEntry {
+    name: str
+    val: u64
+}
+
+priv struct NameSet {
+    items: Vec<NameEntry>
+}
+
+priv fn name_set(names: Vec<str>, val: u64) -> NameSet {
+    let s = NameSet { items: [] }
+    for n in names {
+        if s.items.len() < gauze.config.MAX_NAMES { name_set_add(mut s, n, val) }
+    }
+    name_set_finish(mut s)
+    s
+}
+
+priv fn name_set_add(mut s: NameSet, name: str, val: u64) {
+    let t = std.text.ascii_lower_str(name.trim())
+    let n = t.len()
+    if n > 0 && t.byte(n - 1) == '.' {
+        let cut: view str = t[0..n - 1]
+        t = cut.to_owned()
+    }
+    if !gauze.config.valid_name(t) { return }
+    s.items.push(NameEntry { name: t, val })
+}
+
+priv fn name_set_finish(mut s: NameSet) {
+    s.items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    // Merge duplicates, keeping the first payload.
+    let out: Vec<NameEntry> = []
+    for e in s.items {
+        let n = out.len()
+        if n == 0 || out[n - 1].name != e.name {
+            out.push(NameEntry { name: e.name.clone(), val: e.val })
+        }
+    }
+    s.items = out
+}
+
+/// Compares lower-case `a` with `b`, folding `b`'s ASCII case: -1, 0 or 1.
+priv fn cmp_fold(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = a[i]
+        let raw = b[i]
+        let y: u8 = if raw >= 'A' && raw <= 'Z' { raw + 32 } else { raw }
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+/// The index + 1 of `name` (case-folded) in the set, or 0.
+priv fn name_set_find(s: NameSet, name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = s.items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = cmp_fold(s.items[mid].name, name)
+        if c == 0 { return mid + 1 }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// Exact match: the payload + 1, or 0.
+priv fn name_set_exact(s: NameSet, name: [u8]) -> u64 {
+    let k = name_set_find(s, name)
+    if k == 0 { return 0 }
+    s.items[k - 1].val + 1
+}
+
+/// Subtree match: the length of the longest matching entry (`name` itself or a parent), or 0.
+priv fn name_set_subtree(s: NameSet, name: [u8]) -> u64 {
+    if s.items.is_empty() { return 0 }
+    let n = name.len()
+    let at: u64 = 0
+    while at < n {
+        if name_set_find(s, name[at..n]) != 0 { return n - at }
+        // Skip to just after the next dot.
+        while at < n && name[at] != '.' { at += 1 }
+        at += 1
+    }
+    0
+}
+
+/// One device address (v4 stored as v4-mapped v6) and its profile index.
+@derive(Copy)
+priv struct AddrEntry {
+    hi: u64
+    lo: u64
+    profile: u64
+}
+
+/// The (hi, lo) key of a 4- or 16-byte address; IPv4 and its IPv4-mapped, NAT64
+/// (`64:ff9b::/96`) and IPv4-compatible IPv6 spellings share a key.
+/// `.None` for any other length.
+priv fn addr_key(a: [u8]) -> Option<(u64, u64)> {
+    if a.len() == 4 {
+        let v4 = (a[0].to_u64() << 24) | (a[1].to_u64() << 16) | (a[2].to_u64() << 8) | a[3].to_u64()
+        return .Some((0, 0xffff_0000_0000 | v4))
+    }
+    if a.len() != 16 { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | a[i].to_u64()
+        lo = (lo << 8) | a[i + 8].to_u64()
+    }
+    // NAT64 (64:ff9b::/96) and IPv4-compatible (::a.b.c.d) clients are their IPv4 device.
+    if (lo >> 32) == 0 && (hi == 0x0064_ff9b_0000_0000 || (hi == 0 && lo > 1)) {
+        return .Some((0, 0xffff_0000_0000 | lo))
+    }
+    .Some((hi, lo))
+}
+
+/// One profile, ready for fast decisions.
+priv struct CProfile {
+    id: str
+    name: str
+    block_tags: u64
+    bypass: bool
+    safe_search: bool
+    youtube: gauze.config.YouTubeMode
+    schedules: Vec<gauze.config.Schedule>
+    allow: NameSet
+    block: NameSet
+    paused_until: u64
+    disabled_until: u64
+}
+
+/// Settings compiled for fast decisions: device addresses mapped to profile indexes,
+/// per-profile allow/block indexes, safe-search tables.
+pub struct Compiled {
+    /// Number of profiles.
+    pub profiles: u64
+    priv prof: Vec<CProfile>
+    priv default_profile: u64
+    priv devices: Vec<AddrEntry>
+    priv allow: NameSet
+    priv block: NameSet
+    priv safe: NameSet
+    priv canary: NameSet
+    priv resolvers: NameSet
+    priv local_name: str
+    priv self_addrs: Vec<Vec<u8>>
+    priv protection: bool
+    priv block_canaries: bool
+    priv house_paused_until: u64
+    priv utc_offset_min: i64
+    priv service_names: Vec<str>
+}
+
+// Safe-search engines (payloads in the `safe` set).
+priv const ENGINE_GOOGLE: u64 = 0
+priv const ENGINE_YOUTUBE: u64 = 1
+priv const ENGINE_BING: u64 = 2
+priv const ENGINE_DDG: u64 = 3
+
+/// Every Google search domain (`google.<tld>`), from https://www.google.com/supported_domains
+/// (fetched 23 Dec 2026). Both `google.<tld>` and `www.google.<tld>` are rewritten.
+pub const GOOGLE_TLDS: str = "com ad ae com.af com.ag al am co.ao com.ar as at com.au az ba com.bd be bf bg com.bh bi bj com.bn com.bo com.br bs bt co.bw by com.bz ca cd cf cg ch ci co.ck cl cm cn com.co co.cr com.cu cv com.cy cz de dj dk dm com.do dz com.ec ee com.eg es com.et fi com.fj fm fr ga ge gg com.gh com.gi gl gm gr com.gt gy com.hk hn hr ht hu co.id ie co.il im co.in iq is it je com.jm jo co.jp co.ke com.kh ki kg co.kr com.kw kz la com.lb li lk co.ls lt lu lv com.ly co.ma md me mg mk ml com.mm mn com.mt mu mv mw com.mx com.my co.mz com.na com.ng com.ni ne nl no com.np nr nu co.nz com.om com.pa com.pe com.pg com.ph com.pk pl pn com.pr ps pt com.py com.qa ro ru rw com.sa com.sb sc se com.sg sh si sk com.sl sn so sm sr st com.sv td tg co.th com.tj tl tm tn to com.tr tt com.tw co.tz com.ua co.ug co.uk com.uy co.uz com.vc co.ve co.vi com.vn vu ws rs co.za co.zm co.zw cat"
+
+/// Names YouTube's restricted mode applies to.
+pub const YOUTUBE_NAMES: [str; 5] = ["www.youtube.com", "m.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com", "www.youtube-nocookie.com"]
+pub const BING_NAMES: [str; 2] = ["www.bing.com", "bing.com"]
+pub const DDG_NAMES: [str; 5] = ["duckduckgo.com", "www.duckduckgo.com", "start.duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com"]
+
+pub const GOOGLE_SAFE: str = "forcesafesearch.google.com"
+pub const YOUTUBE_STRICT: str = "restrict.youtube.com"
+pub const YOUTUBE_MODERATE: str = "restrictmoderate.youtube.com"
+pub const BING_SAFE: str = "strict.bing.com"
+pub const DDG_SAFE: str = "safe.duckduckgo.com"
+
+/// Canaries (`gauze.filter.canary_names()`) are answered NXDOMAIN when a profile blocks
+/// workarounds: Firefox switches its own encrypted DNS off, iOS/macOS switch iCloud Private
+/// Relay off for the network (and tell the user why).
+/// Discovery of Designated Resolvers (RFC 9462): answered with no data, so devices stay on
+/// Gauze instead of upgrading to the upstream's encrypted DNS.
+pub const DDR_NAME: str = "_dns.resolver.arpa"
+
+priv const CANARY_NX: u64 = 1
+priv const CANARY_DDR: u64 = 2
+
+priv fn safe_table() -> NameSet {
+    let s = NameSet { items: [] }
+    for tld in GOOGLE_TLDS.split(" ") {
+        if !tld.is_empty() {
+            name_set_add(mut s, "google.$tld", ENGINE_GOOGLE)
+            name_set_add(mut s, "www.google.$tld", ENGINE_GOOGLE)
+        }
+    }
+    for n in YOUTUBE_NAMES { name_set_add(mut s, n, ENGINE_YOUTUBE) }
+    for n in BING_NAMES { name_set_add(mut s, n, ENGINE_BING) }
+    for n in DDG_NAMES { name_set_add(mut s, n, ENGINE_DDG) }
+    name_set_finish(mut s)
+    s
+}
+
+priv fn canary_table() -> NameSet {
+    let s = NameSet { items: [] }
+    for n in gauze.filter.canary_names() { name_set_add(mut s, n, CANARY_NX) }
+    name_set_add(mut s, DDR_NAME, CANARY_DDR)
+    name_set_finish(mut s)
+    s
+}
+
+priv fn resolver_table() -> NameSet {
+    let s = NameSet { items: [] }
+    for n in gauze.filter.bypass_names() { name_set_add(mut s, n, 0) }
+    name_set_finish(mut s)
+    s
+}
+
+/// Compiles `s`. `self_addrs` are this machine's LAN addresses (answers for `s.local_name`).
+/// Never fails: invalid names and addresses are skipped (`gauze.config.validate` reports them),
+/// devices with an unknown profile get the default profile, and when one address is listed on
+/// two devices the first device wins.
+pub fn compile(s: gauze.config.Settings, self_addrs: Vec<Vec<u8>>) -> Compiled {
+    let prof: Vec<CProfile> = []
+    for p in s.profiles {
+        if prof.len() < gauze.config.MAX_PROFILES {
+            let scheds: Vec<gauze.config.Schedule> = []
+            for sc in p.schedules {
+                if scheds.len() < gauze.config.MAX_SCHEDULES { scheds.push(sc.clone()) }
+            }
+            prof.push(CProfile {
+                id: p.id.clone()
+                name: if p.name.is_empty() { p.id.clone() } else { p.name.clone() }
+                block_tags: p.block_tags
+                bypass: p.block_bypass || (p.block_tags & gauze.filter.TAG_BYPASS) != 0
+                safe_search: p.safe_search
+                youtube: p.youtube
+                schedules: scheds
+                allow: name_set(p.allow, 0)
+                block: name_set(p.block, 0)
+                paused_until: p.paused_until
+                disabled_until: p.disabled_until
+            })
+        }
+    }
+    // Profile ids sorted once (first profile wins a duplicate id), so devices map in
+    // O(log n) each.
+    let ids: Vec<IdIndex> = []
+    for i in 0..prof.len() { ids.push(IdIndex { id: prof[i].id.clone(), index: i }) }
+    ids.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let default_profile = id_lookup(ids, s.default_profile) ?? 0
+    let devices: Vec<AddrEntry> = []
+    for d in s.devices {
+        if devices.len() < gauze.config.MAX_DEVICES * gauze.config.MAX_IPS {
+            let pi = id_lookup(ids, d.profile) ?? default_profile
+            let taken: u64 = 0
+            for t in d.ips {
+                if taken < gauze.config.MAX_IPS && gauze.config.parse_ip(t) is .Some(a) && addr_key(a) is .Some(k) {
+                    devices.push(AddrEntry { hi: k.0, lo: k.1, profile: pi })
+                    taken += 1
+                }
+            }
+        }
+    }
+    // Stable sort keeps list order among equal addresses, so the first device wins.
+    devices.sort_by { a, b => if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.lo.cmp(b.lo) } }
+    let uniq: Vec<AddrEntry> = []
+    for e in devices {
+        let n = uniq.len()
+        if n == 0 || uniq[n - 1].hi != e.hi || uniq[n - 1].lo != e.lo { uniq.push(e) }
+    }
+    let names: Vec<str> = []
+    for svc in gauze.filter.services() { names.push(svc.name.clone()) }
+    let local = std.text.ascii_lower_str(s.local_name.trim())
+    let ln = local.len()
+    if ln > 0 && local.byte(ln - 1) == '.' {
+        let cut: view str = local[0..ln - 1]
+        local = cut.to_owned()
+    }
+    Compiled {
+        profiles: prof.len()
+        prof
+        default_profile
+        devices: uniq
+        allow: name_set(s.allow, 0)
+        block: name_set(s.block, 0)
+        safe: safe_table()
+        canary: canary_table()
+        resolvers: resolver_table()
+        local_name: local
+        self_addrs: self_addrs.clone()
+        protection: s.protection
+        block_canaries: s.block_canaries
+        house_paused_until: s.protection_paused_until
+        utc_offset_min: if s.utc_offset_min < -1440 || s.utc_offset_min > 1440 { 0 } else { s.utc_offset_min }
+        service_names: names
+    }
+}
+
+priv struct IdIndex {
+    id: str
+    index: u64
+}
+
+/// The index of `id` in the sorted table (the first of equal ids), or `.None`.
+priv fn id_lookup(t: Vec<IdIndex>, id: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = t.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(t[mid].id, id) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.len() && t[lo].id == id { return .Some(t[lo].index) }
+    .None
+}
+
+/// The profile index for a client address (4 or 16 bytes); unknown clients get the default
+/// profile. An IPv4 client seen as an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) matches the
+/// IPv4 device.
+pub fn Compiled.profile_for(c: Compiled, client: [u8]) -> u64 {
+    let .Some(k) = addr_key(client) else { return c.default_profile }
+    let lo: u64 = 0
+    let hi: u64 = c.devices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = c.devices[mid]
+        if e.hi == k.0 && e.lo == k.1 { return e.profile }
+        if e.hi < k.0 || (e.hi == k.0 && e.lo < k.1) { lo = mid + 1 } else { hi = mid }
+    }
+    c.default_profile
+}
+
+/// The default profile's index (for unknown devices).
+pub fn Compiled.default_index(c: Compiled) -> u64 {
+    c.default_profile
+}
+
+/// The display name of profile `i` ("" when out of range).
+pub fn Compiled.profile_name(c: Compiled, i: u64) -> str {
+    if c.prof.get_view(i) is .Some(p) { return p.name.clone() }
+    ""
+}
+
+/// The id of profile `i` ("" when out of range).
+pub fn Compiled.profile_id(c: Compiled, i: u64) -> str {
+    if c.prof.get_view(i) is .Some(p) { return p.id.clone() }
+    ""
+}
+
+/// When a pause on profile `i` ends (Unix seconds), or 0 when it isn't paused at `now`.
+pub fn Compiled.pause_ends(c: Compiled, i: u64, now: Now) -> u64 {
+    if c.prof.get_view(i) is .Some(p) && p.paused_until > now.unix { return p.paused_until }
+    0
+}
+
+/// When a house-wide protection pause ends (Unix seconds), or 0 when it isn't paused.
+pub fn Compiled.protection_resumes(c: Compiled, now: Now) -> u64 {
+    if c.house_paused_until > now.unix { return c.house_paused_until }
+    0
+}
+
+/// True when day bit `wd` (Monday = 0) is set in `days`.
+priv fn day_on(days: u8, wd: u8) -> bool {
+    wd < 7 && ((days >> wd) & 1) == 1
+}
+
+/// Whether a schedule is on at `now`: 0 = no, 1 = a window that started today, 2 = a window
+/// that started yesterday and crosses midnight. A window belongs to the day it starts on.
+pub fn schedule_state(sc: gauze.config.Schedule, now: Now) -> u8 {
+    if !sc.enabled || sc.start_min > 1439 || sc.end_min > 1439 { return 0 }
+    let m = now.minute
+    let today = now.weekday
+    let yesterday: u8 = if today == 0 { 6 } else { today - 1 }
+    if sc.start_min < sc.end_min {
+        if day_on(sc.days, today) && m >= sc.start_min && m < sc.end_min { return 1 }
+        return 0
+    }
+    // Crosses midnight (or a whole day when start == end).
+    if day_on(sc.days, today) && m >= sc.start_min { return 1 }
+    if day_on(sc.days, yesterday) && m < sc.end_min { return 2 }
+    0
+}
+
+/// The index of the first schedule of profile `i` that is on at `now`.
+pub fn Compiled.active_schedule(c: Compiled, i: u64, now: Now) -> Option<u64> {
+    let .Some(p) = c.prof.get_view(i) else { return .None }
+    for k in 0..p.schedules.len() {
+        if schedule_state(p.schedules[k], now) != 0 { return .Some(k) }
+    }
+    .None
+}
+
+/// The end (Unix seconds) of the window of `sc` that is on at `now`, or 0 when it is off.
+priv fn window_end(sc: gauze.config.Schedule, now: Now, offset_min: i64) -> u64 {
+    let st = schedule_state(sc, now)
+    if st == 0 { return 0 }
+    // Local midnight today, in Unix seconds.
+    let local: i64 = now.unix.to_i64() + offset_min * 60
+    let into_day: i64 = ((local % DAY_SECS) + DAY_SECS) % DAY_SECS
+    let midnight: i64 = now.unix.to_i64() - into_day
+    let end_min: i64 = sc.end_min.to_i64()
+    let start_min: i64 = sc.start_min.to_i64()
+    let end: i64 = if st == 2 { midnight + end_min * 60 } else if start_min < end_min { midnight + end_min * 60 } else { midnight + (1440 + end_min) * 60 }
+    if end <= now.unix.to_i64() { return 0 }
+    end.to_u64()
+}
+
+/// Follows back-to-back windows: from `now`, while a chosen schedule is on, jump to the latest
+/// end among them. `only` picks one schedule; otherwise `internet_off` picks the InternetOff
+/// ones (or all when false). Returns when they are all off, `std.u64.MAX` when they never stop
+/// (a whole-day schedule every day), or 0 when none is on now.
+priv fn chain_end(c: Compiled, p: CProfile, only: u64, internet_off: bool, now: Now) -> u64 {
+    let t: u64 = now.unix
+    let moved = false
+    for hop in 0..16 {
+        let n = now_at(t, c.utc_offset_min)
+        let best: u64 = 0
+        for k in 0..p.schedules.len() {
+            let sc = p.schedules[k]
+            let chosen = if only != NO_SCHEDULE { k == only } else { !internet_off || sc.action == gauze.config.ScheduleAction.InternetOff }
+            if chosen {
+                let e = window_end(sc, n, c.utc_offset_min)
+                if e > best { best = e }
+            }
+        }
+        if best == 0 { return if moved { t } else { 0 } }
+        t = best
+        moved = true
+        if t - now.unix > 8 * 86400 { return std.u64.MAX }
+    }
+    std.u64.MAX
+}
+
+/// When schedule `k` on profile `i` stops being on (Unix seconds): the end of its current
+/// window, following on through windows that start the moment one ends (whole-day Saturday
+/// and Sunday, or a whole-day schedule every day). 0 when it isn't on; `std.u64.MAX` when it
+/// never stops.
+pub fn Compiled.schedule_ends(c: Compiled, i: u64, k: u64, now: Now) -> u64 {
+    let .Some(p) = c.prof.get_view(i) else { return 0 }
+    if k >= p.schedules.len() { return 0 }
+    chain_end(c, p, k, false, now)
+}
+
+/// When profile `i`'s internet comes back after its InternetOff schedules (Unix seconds),
+/// following back-to-back schedules ("Bedtime" then "School morning"). 0 when no InternetOff
+/// schedule is on; `std.u64.MAX` when they never stop.
+pub fn Compiled.internet_off_until(c: Compiled, i: u64, now: Now) -> u64 {
+    let .Some(p) = c.prof.get_view(i) else { return 0 }
+    chain_end(c, p, NO_SCHEDULE, true, now)
+}
+
+/// Order of importance when several tags match one name: the reason a parent most needs to
+/// see comes first.
+priv const TAG_ORDER: [u64; 14] = [
+    gauze.filter.TAG_MALWARE, gauze.filter.TAG_SCAM, gauze.filter.TAG_ADULT, gauze.filter.TAG_GAMBLING,
+    gauze.filter.TAG_DRUGS, gauze.filter.TAG_VIOLENCE, gauze.filter.TAG_DATING, gauze.filter.TAG_BYPASS,
+    gauze.filter.TAG_PIRACY, gauze.filter.TAG_SOCIAL, gauze.filter.TAG_GAMING, gauze.filter.TAG_VIDEO,
+    gauze.filter.TAG_TRACKERS, gauze.filter.TAG_ADS,
+]
+
+/// The single most important bit of a non-zero tag mask.
+pub fn main_tag(mask: u64) -> u64 {
+    for t in TAG_ORDER {
+        if (mask & t) != 0 { return t }
+    }
+    // Services and user lists: the lowest bit.
+    lowest_bit(mask)
+}
+
+@overflow(wrap)
+priv fn lowest_bit(mask: u64) -> u64 {
+    mask & (0 - mask)
+}
+
+/// Decides one query. `hit` is the filter index result for `qname` (presentation form; case
+/// and one trailing dot are ignored). `profile` out of range means the default profile.
+/// "Workaround blocking" is on when the profile blocks workarounds (`block_bypass` or the
+/// `TAG_BYPASS` tag) or an active BlockTags schedule adds `TAG_BYPASS`.
+/// Order:
+/// 1. Gauze's own local name -> Local (always, even paused or at bedtime).
+/// 2. Canaries, for every profile when `settings.block_canaries` (the default) and otherwise
+///    when workaround blocking is on: `use-application-dns.net`, `mask*.icloud.com` ->
+///    Block(Bypass) (NXDOMAIN); `_dns.resolver.arpa` -> NoData(Bypass). They come first, so
+///    neither a pause, bedtime nor protection off/paused lets a browser or phone switch to its
+///    own encrypted DNS and skip Gauze. Only an allow rule naming the canary exactly lets one
+///    through.
+/// 3. Profile paused -> Block(Paused).
+/// 4. Active InternetOff schedule -> Block(Schedule). Pause and InternetOff are a parent's
+///    explicit "off": they win over everything below, including the house switch.
+/// 5. Protection off / house paused / profile filtering disabled -> Pass(ProtectionOff).
+/// 6. When workaround blocking is on and no allow names the query exactly: encrypted-DNS,
+///    VPN and proxy names (`gauze.filter.bypass_names()`, subtree) -> Block(Bypass); names
+///    the lists tag `TAG_BYPASS` -> Block(Tag(TAG_BYPASS)).
+/// 7. Allow rules (profile, global; subtree) -> Pass(Allowed). They beat list, category,
+///    service and user blocks. An allow for a parent name (`google.com`) keeps safe search on
+///    `www.google.com`; only an exact allow switches the rewrite off.
+/// 8. The profile's and the global user block lists (and the `TAG_USER_BLOCK` list tag) ->
+///    Block(UserBlock), whatever `block_tags` says.
+/// 9. Tag match against `block_tags` (+ active BlockTags schedules), after removing tags the
+///    lists' own `@@` exceptions cover -> Block(Tag) or Block(Schedule).
+/// 10. Safe-search / YouTube names -> Rewrite for A/AAAA; NoData for HTTPS/SVCB (64/65), so
+///    a browser can't use the record's address hints to reach the unrestricted servers;
+///    other types pass.
+/// 11. Otherwise Pass (reason ListException when a list exception unblocked it).
+/// Allocation-free on every path except Local (which copies the addresses).
+pub fn decide(c: Compiled, profile: u64, qname: [u8], qtype: u16, hit: gauze.filter.Hit, now: Now) -> Decision {
+    let n = qname.len()
+    if n > 0 && qname[n - 1] == '.' { n -= 1 }
+    decide_name(c, profile, qname[0..n], qtype, hit, now)
+}
+
+priv const NO_SCHEDULE: u64 = 18446744073709551615
+
+priv fn decide_name(c: Compiled, profile: u64, name: [u8], qtype: u16, hit: gauze.filter.Hit, now: Now) -> Decision {
+    if !c.local_name.is_empty() && cmp_fold(c.local_name, name) == 0 {
+        return .Local { addrs: c.self_addrs.clone() }
+    }
+    let pi = if profile < c.prof.len() { profile } else { c.default_profile }
+    let .Some(p) = c.prof.get_view(pi) else { return .Pass { reason: .None } }
+    let off_sched: u64 = NO_SCHEDULE
+    let extra: u64 = 0
+    for k in 0..p.schedules.len() {
+        let sc = p.schedules[k]
+        if schedule_state(sc, now) != 0 {
+            if sc.action == gauze.config.ScheduleAction.InternetOff {
+                if off_sched == NO_SCHEDULE { off_sched = k }
+            } else {
+                extra = extra | sc.tags
+            }
+        }
+    }
+    let bypass_on = p.bypass || (extra & gauze.filter.TAG_BYPASS) != 0
+    let allow_len = std.num.max(name_set_subtree(p.allow, name), name_set_subtree(c.allow, name))
+    let exact_allow = allow_len > 0 && allow_len == name.len()
+    if (bypass_on || c.block_canaries) && !exact_allow {
+        let k = name_set_exact(c.canary, name)
+        if k == CANARY_NX + 1 { return .Block { reason: .Bypass } }
+        if k == CANARY_DDR + 1 { return .NoData { reason: .Bypass } }
+    }
+    if p.paused_until > now.unix { return .Block { reason: .Paused } }
+    if off_sched != NO_SCHEDULE { return .Block { reason: .Schedule(off_sched) } }
+    if !c.protection || c.house_paused_until > now.unix || p.disabled_until > now.unix {
+        return .Pass { reason: .ProtectionOff }
+    }
+    let lists = hit.block & ~hit.allow
+    if bypass_on && !exact_allow {
+        if name_set_subtree(c.resolvers, name) > 0 { return .Block { reason: .Bypass } }
+        if (lists & gauze.filter.TAG_BYPASS) != 0 { return .Block { reason: .Tag(gauze.filter.TAG_BYPASS) } }
+    }
+    if allow_len > 0 {
+        if !exact_allow {
+            let d = safe_search(c, p, name, qtype)
+            if !(d is .Pass { .. }) { return d }
+        }
+        return .Pass { reason: .Allowed }
+    }
+    if (lists & gauze.filter.TAG_USER_BLOCK) != 0 || name_set_subtree(p.block, name) > 0 || name_set_subtree(c.block, name) > 0 {
+        return .Block { reason: .UserBlock }
+    }
+    let wanted = (p.block_tags | extra) & ~gauze.filter.TAG_USER_BLOCK
+    let m = lists & wanted
+    if m != 0 {
+        let own = m & p.block_tags
+        if own != 0 { return .Block { reason: .Tag(main_tag(own)) } }
+        let t = main_tag(m)
+        for k in 0..p.schedules.len() {
+            let sc = p.schedules[k]
+            if (sc.tags & t) != 0 && schedule_state(sc, now) != 0 { return .Block { reason: .Schedule(k) } }
+        }
+        return .Block { reason: .Tag(t) }
+    }
+    let d = safe_search(c, p, name, qtype)
+    if !(d is .Pass { .. }) { return d }
+    if (hit.block & wanted) != 0 { return .Pass { reason: .ListException } }
+    .Pass { reason: .None }
+}
+
+priv fn safe_search(c: Compiled, p: CProfile, name: [u8], qtype: u16) -> Decision {
+    if !p.safe_search && p.youtube == gauze.config.YouTubeMode.Off { return .Pass { reason: .None } }
+    let k = name_set_exact(c.safe, name)
+    if k == 0 { return .Pass { reason: .None } }
+    let engine = k - 1
+    if engine == ENGINE_YOUTUBE {
+        if p.youtube == gauze.config.YouTubeMode.Off { return .Pass { reason: .None } }
+    } else if !p.safe_search {
+        return .Pass { reason: .None }
+    }
+    if qtype == 64 || qtype == 65 { return .NoData { reason: .SafeSearch } }
+    if qtype != 1 && qtype != 28 { return .Pass { reason: .None } }
+    let target: str = if engine == ENGINE_GOOGLE {
+        GOOGLE_SAFE
+    } else if engine == ENGINE_YOUTUBE {
+        if p.youtube == gauze.config.YouTubeMode.Strict { YOUTUBE_STRICT } else { YOUTUBE_MODERATE }
+    } else if engine == ENGINE_BING {
+        BING_SAFE
+    } else {
+        DDG_SAFE
+    }
+    .Rewrite { target, reason: .SafeSearch }
+}
+
+/// A short plain-English label for one tag bit ("adult content", "TikTok").
+pub fn Compiled.tag_label(c: Compiled, bit: u64) -> str {
+    if bit == gauze.filter.TAG_ADS { return "ads" }
+    if bit == gauze.filter.TAG_TRACKERS { return "trackers" }
+    if bit == gauze.filter.TAG_MALWARE { return "malware" }
+    if bit == gauze.filter.TAG_SCAM { return "a scam or phishing site" }
+    if bit == gauze.filter.TAG_ADULT { return "adult content" }
+    if bit == gauze.filter.TAG_GAMBLING { return "gambling" }
+    if bit == gauze.filter.TAG_SOCIAL { return "social media" }
+    if bit == gauze.filter.TAG_GAMING { return "games" }
+    if bit == gauze.filter.TAG_DATING { return "dating" }
+    if bit == gauze.filter.TAG_VIOLENCE { return "violence" }
+    if bit == gauze.filter.TAG_DRUGS { return "drugs" }
+    if bit == gauze.filter.TAG_PIRACY { return "piracy" }
+    if bit == gauze.filter.TAG_VIDEO { return "video streaming" }
+    if bit == gauze.filter.TAG_BYPASS { return "a way round the filter" }
+    if bit == gauze.filter.TAG_USER_BLOCK { return "your block list" }
+    for i in 0..c.service_names.len() {
+        if gauze.filter.SERVICE_BIT0 + i < 56 && bit == gauze.filter.service_bit(i) { return c.service_names[i].clone() }
+    }
+    "a block list"
+}
+
+/// Days since 1970-01-01 to (year, month 1..12, day 1..31), proleptic Gregorian.
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+priv fn local_day(c: Compiled, unix: u64) -> i64 {
+    let u: i64 = if unix > 4_000_000_000_000 { 4_000_000_000_000 } else { unix.to_i64() }
+    let local = u + c.utc_offset_min * 60
+    if local >= 0 { local / DAY_SECS } else { -((-local + DAY_SECS - 1) / DAY_SECS) }
+}
+
+priv const DAY_NAMES: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// "7:15pm" when `unix` is today at `now`, "tomorrow 7am", "Fri 7:15pm" within the week,
+/// "29 Dec 7:15pm" further out. Without `now`, always "Fri 7:15pm".
+priv fn when_text(c: Compiled, unix: u64, now: Option<Now>) -> str {
+    let at = now_at(unix, c.utc_offset_min)
+    let clock = gauze.config.format_minutes(at.minute)
+    let day = DAY_NAMES[at.weekday.to_u64() % 7]
+    let .Some(n) = now else { return "$day $clock" }
+    let diff = local_day(c, unix) - local_day(c, n.unix)
+    if diff == 0 { return clock }
+    if diff == 1 { return "tomorrow $clock" }
+    if diff > 1 && diff < 7 { return "$day $clock" }
+    let (_, m, d) = civil_from_days(local_day(c, unix))
+    "$d ${MONTH_NAMES[((m + 11) % 12).to_u64()]} $clock"
+}
+
+/// The span of a schedule: "8:30pm–7am", "all day" (midnight to midnight) or
+/// "24 hours from 6pm".
+priv fn span_text(sc: gauze.config.Schedule) -> str {
+    if sc.start_min == sc.end_min {
+        if sc.start_min == 0 { return "all day" }
+        return "24 hours from ${gauze.config.format_minutes(sc.start_min)}"
+    }
+    "${gauze.config.format_minutes(sc.start_min)}\u{2013}${gauze.config.format_minutes(sc.end_min)}"
+}
+
+/// A plain-English sentence for a reason, for the dashboard and report
+/// ("Blocked: adult content", "Bedtime (8:30pm–7am)", "Paused by a parent until Fri 7:15pm").
+/// Prefer `describe_at` when the current time is known: it says "until 7:15pm" for today.
+pub fn describe(c: Compiled, profile: u64, r: Reason) -> str {
+    describe_with(c, profile, r, .None)
+}
+
+/// `describe`, with times relative to `now` ("until 7:15pm", "until tomorrow 7am").
+pub fn describe_at(c: Compiled, profile: u64, r: Reason, now: Now) -> str {
+    describe_with(c, profile, r, .Some(now))
+}
+
+priv fn describe_with(c: Compiled, profile: u64, r: Reason, now: Option<Now>) -> str {
+    let pi = if profile < c.prof.len() { profile } else { c.default_profile }
+    match r {
+        .None => "Allowed",
+        .Tag(bit) => {
+            if bit == gauze.filter.TAG_BYPASS { return "Blocked a way round the filter (VPN, proxy or unfiltered search)" }
+            "Blocked: ${c.tag_label(bit)}"
+        }
+        .UserBlock => "Blocked by you",
+        .Schedule(k) => {
+            let .Some(p) = c.prof.get_view(pi) else { return "Blocked by a schedule" }
+            let .Some(sc) = p.schedules.get_view(k) else { return "Blocked by a schedule" }
+            let name = if sc.name.is_empty() { "Schedule" } else { sc.name.clone() }
+            let span = span_text(sc)
+            if sc.action == gauze.config.ScheduleAction.BlockTags {
+                return "$name ($span): ${c.tag_label(main_tag(sc.tags))} blocked"
+            }
+            "$name ($span)"
+        }
+        .Paused => {
+            if c.prof.get_view(pi) is .Some(p) && p.paused_until > 0 {
+                return "Paused by a parent until ${when_text(c, p.paused_until, now)}"
+            }
+            "Paused by a parent"
+        }
+        .Bypass => {
+            // A profile that doesn't block workarounds only meets Bypass at the house-wide
+            // canaries: it was kept on Gauze, not blocked.
+            if c.prof.get_view(pi) is .Some(p) && !p.bypass {
+                return "Kept your browser using Gauze (encrypted DNS canary)"
+            }
+            "Blocked a way round the filter (encrypted DNS, VPN or proxy)"
+        }
+        .SafeSearch => "Switched to safe search",
+        .Allowed => "Allowed by you",
+        .ProtectionOff => "Allowed: filtering is off right now",
+        .ListException => "Allowed: the block list makes an exception for it",
+    }
+}
+
+/// The reason inside a decision (`Local` has none: `Reason.None`).
+pub fn Decision.reason(d: Decision) -> Reason {
+    match d {
+        .Pass { reason } => reason,
+        .Block { reason } => reason,
+        .Rewrite { reason, .. } => reason,
+        .NoData { reason } => reason,
+        .Local { .. } => .None,
+    }
+}
+
+/// What each profile would do with `name` right now, and why: (profile name, decision,
+/// plain-English description). For the dashboard's "what would happen to X" tool. `name` may
+/// be pasted text ("https://www.Example.com/x"); it is normalised first, so look `hit` up for
+/// `gauze.config.normalize_name(name)`. Decisions are for an A query.
+pub fn check(c: Compiled, name: str, hit: gauze.filter.Hit, now: Now) -> Vec<(str, Decision, str)> {
+    let out: Vec<(str, Decision, str)> = []
+    let clean = gauze.config.normalize_name(name) ?? std.text.ascii_lower_str(name.trim())
+    for i in 0..c.prof.len() {
+        let d = decide(c, i, clean, 1, hit, now)
+        let text = match d {
+            .Local { .. } => "Gauze's own address",
+            .Rewrite { reason, .. } => describe_at(c, i, reason, now),
+            .Pass { reason } => describe_at(c, i, reason, now),
+            .Block { reason } => describe_at(c, i, reason, now),
+            .NoData { reason } => describe_at(c, i, reason, now),
+        }
+        out.push((c.prof[i].name.clone(), d, text))
+    }
+    out
+}
+
+/// How one query ended.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Outcome {
+    Forwarded
+    Cached
+    Blocked
+    Rewritten
+    Local
+    Failed
+}
+
+/// One query, as kept for the live view (subject to the log mode). `client` is the 4- or
+/// 16-byte address, empty in anonymous mode; `name` is empty in `LogMode.Off` (events are then
+/// not kept at all).
+@derive(std.Eq, std.Show, std.Json)
+pub struct QueryEvent {
+    pub unix_ms: u64
+    pub client: Vec<u8>
+    pub name: str
+    pub qtype: u16
+    pub outcome: Outcome
+    pub reason: Reason
+    pub profile: u64
+    pub latency_us: u32
+    pub rcode: u8
+}

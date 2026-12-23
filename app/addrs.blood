@@ -1,0 +1,246 @@
+/// This machine's own addresses (IPv4 and IPv6), which tell core which clients are at home
+/// (same /24 or /64) and what `settings.local_name` answers. Read at start and refreshed by
+/// housekeeping: the network may not be up at boot, and IPv6 prefixes change.
+namespace gauze
+
+/// One IPv6 address an interface holds, as the OS lists it.
+@derive(std.Eq, std.Show)
+pub struct Addr6 {
+    pub ip: Vec<u8>
+    pub iface: str
+    /// A privacy (temporary) address: it rotates, so it's used only when its /64 has no other.
+    pub temporary: bool
+    /// Deprecated, tentative, duplicate or detached: not usable.
+    pub unusable: bool
+    /// A point-to-point link (VPN tunnel): not the home network.
+    pub p2p: bool
+}
+
+/// Interfaces that are never the home network (loopback, VPN tunnels, Apple peer links,
+/// containers).
+pub fn foreign_iface(name: str) -> bool {
+    for p in ["lo", "utun", "tun", "tap", "wg", "tailscale", "zt", "awdl", "llw", "docker", "veth", "br-", "virbr", "gif", "stf", "anpi", "ipsec", "ppp"] {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+/// Parses macOS `ifconfig` output (the `inet6` lines under each interface).
+pub fn parse_ifconfig6(text: str) -> Vec<Addr6> {
+    let out: Vec<Addr6> = []
+    let iface = ""
+    for line in text.split("\n") {
+        if line.contains(": flags=") {
+            if (try line.find(":")) is .Ok(p) {
+                let n: str = line[0..p]
+                iface = n.clone()
+            }
+            continue
+        }
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        if words.len() < 2 || words[0] != "inet6" { continue }
+        let text_ip = words[1].clone()
+        let ip_only = if (try text_ip.find("%")) is .Ok(p) { let h: str = text_ip[0..p]; h.clone() } else { text_ip }
+        let .Some(ip) = gauze.config.parse_ip(ip_only) else { continue }
+        if ip.len() != 16 { continue }
+        out.push(Addr6 {
+            ip,
+            iface: iface.clone(),
+            temporary: words.contains("temporary"),
+            unusable: words.contains("deprecated") || words.contains("tentative") || words.contains("duplicated") || words.contains("detached"),
+            p2p: words.contains("-->"),
+        })
+    }
+    out
+}
+
+/// Parses Linux `/proc/net/if_inet6`: `<32 hex> <ifindex> <prefixlen> <scope> <flags> <name>`.
+pub fn parse_if_inet6(text: str) -> Vec<Addr6> {
+    let out: Vec<Addr6> = []
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        if words.len() < 6 || words[0].len() != 32 { continue }
+        let ip: Vec<u8> = []
+        let hex: [u8] = words[0]
+        let ok = true
+        for i in 0..16 {
+            let hi = hex_val(hex[2 * i])
+            let lo = hex_val(hex[2 * i + 1])
+            if hi > 15 || lo > 15 { ok = false; break }
+            ip.push((hi * 16 + lo).to_u8())
+        }
+        if !ok { continue }
+        let flags = hex_num(words[4])
+        out.push(Addr6 {
+            ip,
+            iface: words[5].clone(),
+            // IFA_F_TEMPORARY 0x01; DADFAILED 0x08, DEPRECATED 0x20, TENTATIVE 0x40
+            temporary: (flags & 1) != 0,
+            unusable: (flags & 0x68) != 0,
+            p2p: false,
+        })
+    }
+    out
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    99
+}
+
+priv fn hex_num(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let v = hex_val(b[i])
+        if v > 15 { return 0 }
+        n = n * 16 + v
+    }
+    n
+}
+
+priv fn same64(a: [u8], b: [u8]) -> bool {
+    for i in 0..8 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The home network's IPv6 addresses of this machine: global (2000::/3) and unique-local
+/// (fc00::/7) addresses on real interfaces, at most one stable address per /64 (a temporary
+/// one only when the /64 has nothing else). Link-local, loopback, tunnels, and deprecated or
+/// tentative addresses are left out.
+pub fn pick_v6(all: Vec<Addr6>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for pass in 0..2 {
+        for a in all {
+            if a.unusable || a.p2p || foreign_iface(a.iface) { continue }
+            let first = a.ip[0]
+            let global = (first & 0xe0) == 0x20
+            let ula = (first & 0xfe) == 0xfc
+            if !global && !ula { continue }
+            if a.temporary != (pass == 1) { continue }
+            let dup = false
+            for o in out {
+                if same64(o.view_of(), a.ip.view_of()) { dup = true }
+            }
+            if !dup { out.push(a.ip.clone()) }
+        }
+    }
+    out
+}
+
+/// Parses IPv4 addresses with their interfaces: macOS `ifconfig` (`inet` lines under each
+/// interface) or Linux `ip -o -4 addr show` (`2: eth0    inet 192.168.1.5/24 brd ...`).
+/// Uses the same record as IPv6 (`ip` is 4 bytes).
+pub fn parse_v4(text: str) -> Vec<Addr6> {
+    let out: Vec<Addr6> = []
+    let iface = ""
+    for line in text.split("\n") {
+        if line.contains(": flags=") {
+            if (try line.find(":")) is .Ok(p) {
+                let n: str = line[0..p]
+                iface = n.clone()
+            }
+            continue
+        }
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        let at = loop (i: u64 = 0) {
+            if i >= words.len() { break Option<u64>.None }
+            if words[i] == "inet" { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(i) = at else { continue }
+        if i + 1 >= words.len() { continue }
+        let name = if i >= 2 && words[0].ends_with(":") { words[1].clone() } else { iface.clone() }
+        let t = words[i + 1].clone()
+        let bare = if (try t.find("/")) is .Ok(p) { let h: str = t[0..p]; h.clone() } else { t }
+        let .Some(ip) = gauze.config.parse_ip(bare) else { continue }
+        if ip.len() != 4 { continue }
+        out.push(Addr6 { ip, iface: name, temporary: false, unusable: false, p2p: words.contains("-->") })
+    }
+    out
+}
+
+/// The home network's IPv4 addresses: not loopback, not on tunnels or virtual interfaces.
+pub fn pick_v4(all: Vec<Addr6>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for a in all {
+        if a.p2p || foreign_iface(a.iface) || a.ip[0] == 127 || a.ip[0] == 0 { continue }
+        if !out.contains(a.ip) { out.push(a.ip.clone()) }
+    }
+    out
+}
+
+/// This machine's home IPv4 addresses followed by its home IPv6 addresses. When the
+/// interface list can't be read, or filtering leaves no IPv4 address, every non-loopback IPv4
+/// address std reports is used instead.
+pub fn lan_addrs() -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let out = pick_v4(read_v4())
+    if out.is_empty() {
+        let all = std.sys.Net.local_addrs() ?? []
+        for a in all {
+            let o = a.octets()
+            if o[0] == 127 || o[0] == 0 { continue }
+            out.push([o[0], o[1], o[2], o[3]])
+        }
+    }
+    for a in pick_v6(read_v6()) {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// IPv4 addresses with interfaces: `ip -o -4 addr show` on Linux, `ifconfig` elsewhere.
+pub fn read_v4() -> Vec<Addr6> needs { std.sys.Process } {
+    if std.os.target() is .Linux { return parse_v4(run_text("ip", ["-o", "-4", "addr", "show"])) }
+    parse_v4(run_text("ifconfig", []))
+}
+
+/// The IPv6 addresses the OS lists: `/proc/net/if_inet6` on Linux, `ifconfig` elsewhere.
+pub fn read_v6() -> Vec<Addr6> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        return parse_if_inet6(std.sys.Fs.read_text("/proc/net/if_inet6") ?? "")
+    }
+    parse_ifconfig6(run_text("ifconfig", []))
+}
+
+/// Same addresses, any order.
+pub fn same_addrs(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        if !b.contains(x) { return false }
+    }
+    true
+}
+
+/// Housekeeping: when this machine's addresses change, gives core the new list (and recompiles
+/// the policy, which answers `local_name` with them). Returns true when they changed.
+/// A read with no IPv4 address keeps the previous IPv4 addresses.
+pub fn update_self_addrs(mut l: gauze.core.Live, read: Vec<Vec<u8>>) -> bool {
+    if read.is_empty() { return false }
+    let addrs = read.clone()
+    let has4 = false
+    for a in read { if a.len() == 4 { has4 = true } }
+    if !has4 {
+        let old4: Vec<Vec<u8>> = []
+        for a in l.self_addrs { if a.len() == 4 { old4.push(a.clone()) } }
+        for a in read { old4.push(a.clone()) }
+        addrs = old4
+    }
+    if addrs.is_empty() || same_addrs(l.self_addrs, addrs) { return false }
+    l.self_addrs = addrs.clone()
+    l.policy = gauze.policy.compile(l.settings, l.self_addrs)
+    true
+}

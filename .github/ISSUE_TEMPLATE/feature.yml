@@ -1,0 +1,33 @@
+name: An idea
+description: Suggest a feature or an improvement.
+labels: ["feature"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gauze is built for parents first. It helps to hear the problem in your house before the
+        solution. Please check README.md's "Honest limits" and "Not yet" lists first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What happens in your house today that Gauze should help with?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like Gauze to do
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do now instead
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I understand Gauze won't add anything that stores who visited what unless a parent turns logging on, or anything that sends data anywhere except the DNS servers the house chooses.
+          required: true

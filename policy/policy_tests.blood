@@ -1,0 +1,865 @@
+namespace gauze.policy
+
+/// Monday 21 Dec 2026, 00:00 UTC.
+priv const MON0: u64 = 1797811200
+
+/// Local time on day `d` (0 = Monday) at `h`:`m`, offset 0.
+priv fn at(d: u64, h: u64, m: u64) -> Now {
+    now_at(MON0 + d * 86400 + h * 3600 + m * 60, 0)
+}
+
+priv fn miss() -> gauze.filter.Hit {
+    gauze.filter.Hit { block: 0, allow: 0 }
+}
+
+priv fn tagged(t: u64) -> gauze.filter.Hit {
+    gauze.filter.Hit { block: t, allow: 0 }
+}
+
+/// Defaults with two devices: Sam's iPad (kids, v4 + v6) and the TV (devices).
+priv fn house() -> gauze.config.Settings {
+    let s = gauze.config.defaults()
+    s.devices.push(gauze.config.Device { id: "ipad", name: "iPad", ips: ["192.168.1.20", "fd00::20"], profile: "kids" })
+    s.devices.push(gauze.config.Device { id: "tv", name: "TV", ips: ["192.168.1.30"], profile: "devices" })
+    s
+}
+
+priv fn self_ips() -> Vec<Vec<u8>> {
+    [[192u8, 168, 1, 2]]
+}
+
+priv const KIDS: u64 = 0
+priv const TEEN: u64 = 1
+priv const ADULTS: u64 = 2
+priv const DEVICES: u64 = 3
+
+priv fn d(c: Compiled, p: u64, name: str, hit: gauze.filter.Hit, now: Now) -> Decision {
+    decide(c, p, name, 1, hit, now)
+}
+
+priv fn pass_none() -> Decision { .Pass { reason: .None } }
+
+// ---- now_at ----
+
+test "now_at: the epoch was a Thursday" {
+    let n = now_at(0, 0)
+    assert n.weekday == 3 && n.minute == 0
+    assert now_at(86400 * 4, 0).weekday == 0
+    assert now_at(86399, 0).minute == 1439
+}
+
+test "now_at: a known Monday and offsets either way" {
+    assert at(0, 0, 0).weekday == 0
+    assert at(6, 23, 59).weekday == 6 && at(6, 23, 59).minute == 1439
+    // 23:30 UTC Sunday is 00:30 Monday in Paris (+60).
+    let n = now_at(MON0 - 1800, 60)
+    assert n.weekday == 0 && n.minute == 30
+    // 02:00 UTC Monday is 21:00 Sunday in New York (-300).
+    let ny = now_at(MON0 + 7200, -300)
+    assert ny.weekday == 6 && ny.minute == 1260
+    // Before the epoch in local time.
+    let early = now_at(0, -60)
+    assert early.weekday == 2 && early.minute == 1380
+    assert now_at(100, 99999).minute == 1
+    assert now_at(std.u64.MAX, 0).minute <= 1439
+}
+
+// ---- profiles and devices ----
+
+test "profile_for: v4, v6, mapped v6 and unknown clients" {
+    let c = compile(house(), self_ips())
+    assert c.profiles == 4
+    assert c.profile_for([192u8, 168, 1, 20]) == KIDS
+    assert c.profile_for([192u8, 168, 1, 30]) == DEVICES
+    let v6: Vec<u8> = gauze.config.parse_ip("fd00::20") ?? []
+    assert c.profile_for(v6) == KIDS
+    let mapped: Vec<u8> = gauze.config.parse_ip("::ffff:192.168.1.20") ?? []
+    assert c.profile_for(mapped) == KIDS
+    assert c.profile_for([192u8, 168, 1, 99]) == ADULTS
+    assert c.profile_for([1u8, 2, 3]) == ADULTS
+    assert c.profile_for([]) == ADULTS
+    assert c.default_index() == ADULTS
+}
+
+test "profile_for: unknown profile id and missing default fall back" {
+    let s = house()
+    s.devices.push(gauze.config.Device { id: "x", ips: ["10.0.0.5"], profile: "nope" })
+    s.devices.push(gauze.config.Device { id: "y", ips: ["10.0.0.6", "not an ip"], profile: "" })
+    let c = compile(s, [])
+    assert c.profile_for([10u8, 0, 0, 5]) == ADULTS
+    assert c.profile_for([10u8, 0, 0, 6]) == ADULTS
+    s.default_profile = "missing"
+    let c2 = compile(s, [])
+    assert c2.profile_for([10u8, 9, 9, 9]) == 0
+}
+
+test "profile_for: first device wins a shared address" {
+    let s = house()
+    s.devices.push(gauze.config.Device { id: "new", ips: ["192.168.1.20"], profile: "adults" })
+    let c = compile(s, [])
+    assert c.profile_for([192u8, 168, 1, 20]) == KIDS
+}
+
+test "profile names and ids" {
+    let c = compile(house(), [])
+    assert c.profile_name(KIDS) == "Kids"
+    assert c.profile_name(DEVICES) == "Smart devices"
+    assert c.profile_name(99) == ""
+    assert c.profile_id(TEEN) == "teen"
+}
+
+// ---- local name ----
+
+test "Gauze's own name always resolves locally, any case, trailing dot" {
+    let s = house()
+    s.profiles[0].paused_until = MON0 + 99999
+    s.profiles[0].schedules[0].enabled = true
+    let c = compile(s, self_ips())
+    let local: Decision = .Local { addrs: self_ips() }
+    assert d(c, KIDS, "gauze.home", miss(), at(0, 1, 0)) == local
+    assert d(c, KIDS, "Gauze.HOME.", miss(), at(0, 1, 0)) == local
+    assert d(c, ADULTS, "gauze.home", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == local
+    assert d(c, KIDS, "x.gauze.home", miss(), at(0, 12, 0)) == .Block { reason: .Paused }
+}
+
+// ---- protection switches ----
+
+test "protection off, house paused and profile disabled pass everything" {
+    let s = house()
+    s.protection = false
+    let c = compile(s, [])
+    assert d(c, KIDS, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == .Pass { reason: .ProtectionOff }
+    s.protection = true
+    s.protection_paused_until = MON0 + 3600
+    let c2 = compile(s, [])
+    assert d(c2, KIDS, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 0, 30)) == .Pass { reason: .ProtectionOff }
+    assert d(c2, KIDS, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 1, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert c2.protection_resumes(at(0, 0, 30)) == MON0 + 3600
+    assert c2.protection_resumes(at(0, 2, 0)) == 0
+    s.protection_paused_until = 0
+    s.profiles[0].disabled_until = MON0 + 600
+    let c3 = compile(s, [])
+    assert d(c3, KIDS, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 0, 5)) == .Pass { reason: .ProtectionOff }
+    assert d(c3, TEEN, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 0, 5)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+}
+
+// ---- pause ----
+
+test "pause blocks everything until it ends, and beats allow" {
+    let s = house()
+    s.profiles[0].paused_until = MON0 + 18 * 3600
+    s.profiles[0].allow = ["bbc.co.uk"]
+    let c = compile(s, [])
+    assert d(c, KIDS, "bbc.co.uk", miss(), at(0, 17, 59)) == .Block { reason: .Paused }
+    assert d(c, KIDS, "example.com", miss(), at(0, 17, 0)) == .Block { reason: .Paused }
+    assert d(c, KIDS, "example.com", miss(), at(0, 18, 0)) == pass_none()
+    assert d(c, TEEN, "example.com", miss(), at(0, 17, 0)) == pass_none()
+    assert c.pause_ends(KIDS, at(0, 17, 0)) == MON0 + 18 * 3600
+    assert c.pause_ends(KIDS, at(0, 18, 0)) == 0
+    assert c.pause_ends(TEEN, at(0, 17, 0)) == 0
+    assert c.pause_ends(77, at(0, 17, 0)) == 0
+}
+
+// ---- schedules ----
+
+priv fn bedtime_on() -> Compiled {
+    let s = house()
+    s.profiles[0].schedules[0].enabled = true
+    s.profiles[1].schedules[0].enabled = true
+    compile(s, [])
+}
+
+test "bedtime 20:30-07:00 every day, both sides of midnight" {
+    let c = bedtime_on()
+    let bed: Decision = .Block { reason: .Schedule(0) }
+    for day in 0..7 {
+        assert d(c, KIDS, "example.com", miss(), at(day, 20, 29)) == pass_none()
+        assert d(c, KIDS, "example.com", miss(), at(day, 20, 30)) == bed
+        assert d(c, KIDS, "example.com", miss(), at(day, 23, 59)) == bed
+        assert d(c, KIDS, "example.com", miss(), at(day, 0, 0)) == bed
+        assert d(c, KIDS, "example.com", miss(), at(day, 6, 59)) == bed
+        assert d(c, KIDS, "example.com", miss(), at(day, 7, 0)) == pass_none()
+        assert d(c, KIDS, "example.com", miss(), at(day, 12, 0)) == pass_none()
+    }
+    assert d(c, ADULTS, "example.com", miss(), at(0, 23, 0)) == pass_none()
+}
+
+test "school nights Sun-Thu: the night belongs to the day it starts" {
+    let c = bedtime_on()
+    let off: Decision = .Block { reason: .Schedule(0) }
+    // Sunday 22:30 -> Monday 06:30 is on.
+    assert d(c, TEEN, "example.com", miss(), at(6, 22, 30)) == off
+    assert d(c, TEEN, "example.com", miss(), at(0, 6, 29)) == off
+    assert d(c, TEEN, "example.com", miss(), at(0, 6, 30)) == pass_none()
+    // Thursday night -> Friday morning is on.
+    assert d(c, TEEN, "example.com", miss(), at(3, 23, 0)) == off
+    assert d(c, TEEN, "example.com", miss(), at(4, 3, 0)) == off
+    // Friday night -> Saturday morning and Saturday night are off.
+    assert d(c, TEEN, "example.com", miss(), at(4, 23, 0)) == pass_none()
+    assert d(c, TEEN, "example.com", miss(), at(5, 3, 0)) == pass_none()
+    assert d(c, TEEN, "example.com", miss(), at(5, 23, 0)) == pass_none()
+    // Sunday early morning belongs to Saturday night: off.
+    assert d(c, TEEN, "example.com", miss(), at(6, 3, 0)) == pass_none()
+}
+
+test "schedules: same-day window, whole day, disabled and bad times" {
+    let s = house()
+    s.profiles[2].schedules = [
+        gauze.config.Schedule { id: "a", name: "Work", days: gauze.config.MONDAY, start_min: 540, end_min: 600 }
+        gauze.config.Schedule { id: "b", name: "Sunday off", days: gauze.config.SUNDAY, start_min: 0, end_min: 0 }
+        gauze.config.Schedule { id: "c", name: "Off", enabled: false, start_min: 0, end_min: 0 }
+        gauze.config.Schedule { id: "d", name: "Broken", start_min: 3000, end_min: 10 }
+    ]
+    let c = compile(s, [])
+    assert d(c, ADULTS, "x.com", miss(), at(0, 9, 0)) == .Block { reason: .Schedule(0) }
+    assert d(c, ADULTS, "x.com", miss(), at(0, 10, 0)) == pass_none()
+    assert d(c, ADULTS, "x.com", miss(), at(1, 9, 30)) == pass_none()
+    assert d(c, ADULTS, "x.com", miss(), at(6, 0, 0)) == .Block { reason: .Schedule(1) }
+    assert d(c, ADULTS, "x.com", miss(), at(6, 23, 59)) == .Block { reason: .Schedule(1) }
+    assert d(c, ADULTS, "x.com", miss(), at(0, 0, 0)) == pass_none()
+    assert d(c, ADULTS, "x.com", miss(), at(5, 12, 0)) == pass_none()
+}
+
+test "schedules use the house's offset" {
+    let s = house()
+    s.profiles[0].schedules[0].enabled = true
+    s.utc_offset_min = -300
+    let c = compile(s, [])
+    // 01:00 UTC is 20:00 in New York: not bedtime yet; 02:00 UTC is 21:00: bedtime.
+    assert d(c, KIDS, "x.com", miss(), now_at(MON0 + 3600, -300)) == pass_none()
+    assert d(c, KIDS, "x.com", miss(), now_at(MON0 + 7200, -300)) == .Block { reason: .Schedule(0) }
+}
+
+test "InternetOff beats allow; BlockTags schedules add tags" {
+    let s = house()
+    s.profiles[0].schedules[0].enabled = true
+    s.profiles[0].allow = ["bbc.co.uk"]
+    s.profiles[0].schedules.push(gauze.config.Schedule { id: "hw", name: "Homework", days: 31, start_min: 960, end_min: 1080, action: gauze.config.ScheduleAction.BlockTags, tags: gauze.filter.TAG_GAMING })
+    let c = compile(s, [])
+    assert d(c, KIDS, "bbc.co.uk", miss(), at(0, 21, 0)) == .Block { reason: .Schedule(0) }
+    assert d(c, KIDS, "roblox.com", tagged(gauze.filter.TAG_GAMING), at(0, 16, 30)) == .Block { reason: .Schedule(1) }
+    assert d(c, KIDS, "roblox.com", tagged(gauze.filter.TAG_GAMING), at(0, 18, 30)) == pass_none()
+    assert d(c, KIDS, "roblox.com", tagged(gauze.filter.TAG_GAMING), at(5, 16, 30)) == pass_none()
+    assert d(c, KIDS, "bbc.co.uk", tagged(gauze.filter.TAG_GAMING), at(0, 16, 30)) == .Pass { reason: .Allowed }
+    // A tag the profile blocks anyway reports the tag, not the schedule.
+    assert d(c, KIDS, "x.com", tagged(gauze.filter.TAG_GAMING | gauze.filter.TAG_ADULT), at(0, 16, 30)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert c.active_schedule(KIDS, at(0, 16, 30)) == .Some(1)
+    assert c.active_schedule(KIDS, at(0, 12, 0)) == .None
+}
+
+test "schedule_ends for same-day and cross-midnight windows" {
+    let c = bedtime_on()
+    assert c.schedule_ends(KIDS, 0, at(0, 21, 0)) == MON0 + 86400 + 7 * 3600
+    assert c.schedule_ends(KIDS, 0, at(1, 3, 0)) == MON0 + 86400 + 7 * 3600
+    assert c.schedule_ends(KIDS, 0, at(1, 12, 0)) == 0
+    assert c.schedule_ends(KIDS, 5, at(1, 3, 0)) == 0
+    assert c.schedule_ends(42, 0, at(1, 3, 0)) == 0
+    let s = house()
+    s.utc_offset_min = 60
+    s.profiles[0].schedules[0].enabled = true
+    let c2 = compile(s, [])
+    // 20:00 UTC Monday is 21:00 local: ends 07:00 local Tuesday = 06:00 UTC.
+    let n = now_at(MON0 + 20 * 3600, 60)
+    assert c2.schedule_ends(KIDS, 0, n) == MON0 + 86400 + 6 * 3600
+}
+
+// ---- allow / block precedence ----
+
+test "allow beats lists, categories and user blocks; subtree match" {
+    let s = house()
+    s.profiles[0].allow = ["school.example"]
+    s.profiles[0].block = ["school.example"]
+    s.allow = ["Wikipedia.org."]
+    let c = compile(s, [])
+    let ok: Decision = .Pass { reason: .Allowed }
+    assert d(c, KIDS, "school.example", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == ok
+    assert d(c, KIDS, "cdn.school.example", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == ok
+    assert d(c, KIDS, "notschool.example", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADS) }
+    assert d(c, TEEN, "en.wikipedia.org", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == ok
+    assert d(c, TEEN, "school.example", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert d(c, KIDS, "x.com", tagged(gauze.filter.TAG_USER_BLOCK), at(0, 12, 0)) == .Block { reason: .UserBlock }
+    assert d(c, KIDS, "school.example", tagged(gauze.filter.TAG_USER_BLOCK), at(0, 12, 0)) == ok
+}
+
+test "user block lists: profile and global, subtree, any case" {
+    let s = house()
+    s.profiles[1].block = ["tiktok.com"]
+    s.block = ["Bad.Example"]
+    let c = compile(s, [])
+    let ub: Decision = .Block { reason: .UserBlock }
+    assert d(c, TEEN, "www.TikTok.com", miss(), at(0, 12, 0)) == ub
+    assert d(c, ADULTS, "www.tiktok.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "bad.example", miss(), at(0, 12, 0)) == ub
+    assert d(c, ADULTS, "x.bad.example", miss(), at(0, 12, 0)) == ub
+    assert d(c, ADULTS, "notbad.example", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "example", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "tags: only the profile's block_tags, the most important reason" {
+    let c = compile(house(), [])
+    let adult = tagged(gauze.filter.TAG_ADULT)
+    assert d(c, KIDS, "x.com", adult, at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert d(c, ADULTS, "x.com", adult, at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "x.com", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADS) }
+    let both = tagged(gauze.filter.TAG_ADS | gauze.filter.TAG_ADULT)
+    assert d(c, KIDS, "x.com", both, at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert d(c, ADULTS, "x.com", both, at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADS) }
+    assert d(c, KIDS, "x.com", tagged(gauze.filter.TAG_SOCIAL), at(0, 12, 0)) == pass_none()
+}
+
+test "services block by their bit" {
+    let s = house()
+    s.profiles[1].block_tags = s.profiles[1].block_tags | gauze.filter.service_bit(3)
+    let c = compile(s, [])
+    let hit = tagged(gauze.filter.service_bit(3))
+    assert d(c, TEEN, "app.example", hit, at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.service_bit(3)) }
+    assert d(c, KIDS, "app.example", hit, at(0, 12, 0)) == pass_none()
+}
+
+test "list exceptions cancel only their own tags" {
+    let c = compile(house(), [])
+    let ads_ex = gauze.filter.Hit { block: gauze.filter.TAG_ADS, allow: gauze.filter.TAG_ADS }
+    assert d(c, ADULTS, "x.com", ads_ex, at(0, 12, 0)) == .Pass { reason: .ListException }
+    let mixed = gauze.filter.Hit { block: gauze.filter.TAG_ADS | gauze.filter.TAG_ADULT, allow: gauze.filter.TAG_ADS }
+    assert d(c, KIDS, "x.com", mixed, at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+    assert d(c, ADULTS, "x.com", mixed, at(0, 12, 0)) == .Pass { reason: .ListException }
+}
+
+// ---- bypass ----
+
+test "canaries: NXDOMAIN for Firefox and Private Relay, NODATA for DDR" {
+    let c = compile(house(), [])
+    let b: Decision = .Block { reason: .Bypass }
+    assert d(c, KIDS, "use-application-dns.net", miss(), at(0, 12, 0)) == b
+    assert d(c, KIDS, "mask.icloud.com", miss(), at(0, 12, 0)) == b
+    assert d(c, KIDS, "MASK-H2.icloud.com.", miss(), at(0, 12, 0)) == b
+    assert d(c, TEEN, "mask-canary.icloud.com", miss(), at(0, 12, 0)) == b
+    assert d(c, KIDS, "_dns.resolver.arpa", miss(), at(0, 12, 0)) == .NoData { reason: .Bypass }
+    assert decide(c, KIDS, "_dns.resolver.arpa", 64, miss(), at(0, 12, 0)) == .NoData { reason: .Bypass }
+    assert d(c, ADULTS, "use-application-dns.net", miss(), at(0, 12, 0)) == b
+    assert d(c, ADULTS, "mask.icloud.com", miss(), at(0, 12, 0)) == b
+    assert d(c, ADULTS, "_dns.resolver.arpa", miss(), at(0, 12, 0)) == .NoData { reason: .Bypass }
+    assert d(c, KIDS, "www.icloud.com", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "canaries win over pause, bedtime and protection off" {
+    let s = house()
+    s.profiles[0].paused_until = MON0 + 99999
+    s.profiles[1].schedules[0].enabled = true
+    let c = compile(s, [])
+    assert d(c, KIDS, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, TEEN, "mask.icloud.com", miss(), at(0, 23, 0)) == .Block { reason: .Bypass }
+    s.protection = false
+    let c2 = compile(s, [])
+    assert d(c2, KIDS, "use-application-dns.net", miss(), at(2, 12, 0)) == .Block { reason: .Bypass }
+}
+
+test "canaries: a parent's broad allow keeps them, an exact allow lets one through" {
+    let s = house()
+    s.profiles[0].allow = ["icloud.com"]
+    s.profiles[1].allow = ["mask.icloud.com"]
+    let c = compile(s, [])
+    assert d(c, KIDS, "mask.icloud.com", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, KIDS, "www.icloud.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, TEEN, "mask.icloud.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+}
+
+test "encrypted-DNS resolvers: built-in names, subdomains and the bypass tag" {
+    let c = compile(house(), [])
+    let b: Decision = .Block { reason: .Bypass }
+    assert d(c, KIDS, "dns.google", miss(), at(0, 12, 0)) == b
+    assert d(c, KIDS, "mozilla.cloudflare-dns.com", miss(), at(0, 12, 0)) == b
+    assert d(c, TEEN, "abc123.dns.nextdns.io", miss(), at(0, 12, 0)) == b
+    assert d(c, KIDS, "doh.other.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_BYPASS) }
+    assert d(c, ADULTS, "dns.google", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "doh.other.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "google.com.evil", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "block_bypass alone or the bypass tag alone turns workaround blocking on" {
+    let s = house()
+    s.profiles[2].block_bypass = true
+    s.profiles[3].block_tags = s.profiles[3].block_tags | gauze.filter.TAG_BYPASS
+    let c = compile(s, [])
+    assert d(c, ADULTS, "dns.google", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, DEVICES, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+}
+
+// ---- safe search ----
+
+test "safe search: Google ccTLDs, www and bare, A and AAAA" {
+    let c = compile(house(), [])
+    let g: Decision = .Rewrite { target: GOOGLE_SAFE, reason: .SafeSearch }
+    assert d(c, KIDS, "www.google.com", miss(), at(0, 12, 0)) == g
+    assert d(c, KIDS, "google.com", miss(), at(0, 12, 0)) == g
+    assert d(c, KIDS, "www.google.co.uk", miss(), at(0, 12, 0)) == g
+    assert d(c, TEEN, "google.com.au", miss(), at(0, 12, 0)) == g
+    assert d(c, KIDS, "WWW.GOOGLE.DE.", miss(), at(0, 12, 0)) == g
+    assert d(c, KIDS, "www.google.cat", miss(), at(0, 12, 0)) == g
+    assert decide(c, KIDS, "www.google.fr", 28, miss(), at(0, 12, 0)) == g
+    assert d(c, KIDS, "mail.google.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "www.google.example", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "www.google.com", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "safe search: HTTPS and SVCB records get no data, other types pass" {
+    let c = compile(house(), [])
+    assert decide(c, KIDS, "www.google.com", 65, miss(), at(0, 12, 0)) == .NoData { reason: .SafeSearch }
+    assert decide(c, KIDS, "www.youtube.com", 64, miss(), at(0, 12, 0)) == .NoData { reason: .SafeSearch }
+    assert decide(c, KIDS, "www.google.com", 16, miss(), at(0, 12, 0)) == pass_none()
+    assert decide(c, KIDS, "www.google.com", 15, miss(), at(0, 12, 0)) == pass_none()
+    assert decide(c, ADULTS, "www.google.com", 65, miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "safe search: YouTube strict vs moderate, Bing, DuckDuckGo" {
+    let c = compile(house(), [])
+    assert d(c, KIDS, "www.youtube.com", miss(), at(0, 12, 0)) == .Rewrite { target: YOUTUBE_STRICT, reason: .SafeSearch }
+    assert d(c, KIDS, "youtubei.googleapis.com", miss(), at(0, 12, 0)) == .Rewrite { target: YOUTUBE_STRICT, reason: .SafeSearch }
+    assert d(c, TEEN, "m.youtube.com", miss(), at(0, 12, 0)) == .Rewrite { target: YOUTUBE_MODERATE, reason: .SafeSearch }
+    assert d(c, TEEN, "www.youtube-nocookie.com", miss(), at(0, 12, 0)) == .Rewrite { target: YOUTUBE_MODERATE, reason: .SafeSearch }
+    assert d(c, KIDS, "www.bing.com", miss(), at(0, 12, 0)) == .Rewrite { target: BING_SAFE, reason: .SafeSearch }
+    assert d(c, KIDS, "bing.com", miss(), at(0, 12, 0)) == .Rewrite { target: BING_SAFE, reason: .SafeSearch }
+    assert d(c, KIDS, "duckduckgo.com", miss(), at(0, 12, 0)) == .Rewrite { target: DDG_SAFE, reason: .SafeSearch }
+    assert d(c, TEEN, "start.duckduckgo.com", miss(), at(0, 12, 0)) == .Rewrite { target: DDG_SAFE, reason: .SafeSearch }
+    assert d(c, ADULTS, "www.youtube.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "restrict.youtube.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "forcesafesearch.google.com", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "safe search and YouTube are independent switches" {
+    let s = house()
+    s.profiles[2].youtube = gauze.config.YouTubeMode.Strict
+    s.profiles[0].youtube = gauze.config.YouTubeMode.Off
+    let c = compile(s, [])
+    assert d(c, ADULTS, "www.youtube.com", miss(), at(0, 12, 0)) == .Rewrite { target: YOUTUBE_STRICT, reason: .SafeSearch }
+    assert d(c, ADULTS, "www.google.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "www.youtube.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "www.google.com", miss(), at(0, 12, 0)) == .Rewrite { target: GOOGLE_SAFE, reason: .SafeSearch }
+}
+
+test "safe search: a broad allow keeps the rewrite, an exact allow drops it" {
+    let s = house()
+    s.profiles[0].allow = ["google.com", "www.bing.com"]
+    let c = compile(s, [])
+    assert d(c, KIDS, "www.google.com", miss(), at(0, 12, 0)) == .Rewrite { target: GOOGLE_SAFE, reason: .SafeSearch }
+    assert d(c, KIDS, "google.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, KIDS, "classroom.google.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, KIDS, "www.bing.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+}
+
+test "a blocked name is blocked, not rewritten" {
+    let c = compile(house(), [])
+    assert d(c, KIDS, "www.google.com", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADULT) }
+}
+
+// ---- odd input ----
+
+test "hostile names never trap" {
+    let c = compile(house(), self_ips())
+    assert d(c, KIDS, "", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, ".", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "..", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "a..b...", miss(), at(0, 12, 0)) == pass_none()
+    let junk: Vec<u8> = [0u8, 255, 46, 46, 200, 46]
+    assert decide(c, KIDS, junk, 1, miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, 9999, "x.com", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADS) }
+    let empty = compile(gauze.config.Settings {}, [])
+    assert d(empty, 0, "x.com", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == pass_none()
+    assert d(empty, 0, "gauze.home", miss(), at(0, 12, 0)) == .Local { addrs: [] }
+}
+
+test "invalid allow/block entries are skipped at compile" {
+    let s = house()
+    s.profiles[0].allow = ["bad name", "", ".", "ok.example"]
+    let c = compile(s, [])
+    assert d(c, KIDS, "ok.example", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, KIDS, "name", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_ADS) }
+}
+
+// ---- describe and check ----
+
+test "describe: warm plain English" {
+    let s = house()
+    s.profiles[0].schedules[0].enabled = true
+    s.profiles[0].paused_until = MON0 + 19 * 3600 + 15 * 60
+    s.profiles[1].schedules.push(gauze.config.Schedule { id: "hw", name: "Homework", start_min: 960, end_min: 1080, action: gauze.config.ScheduleAction.BlockTags, tags: gauze.filter.TAG_GAMING })
+    let c = compile(s, [])
+    assert describe(c, KIDS, .Tag(gauze.filter.TAG_ADULT)) == "Blocked: adult content"
+    assert describe(c, KIDS, .Tag(gauze.filter.TAG_ADS)) == "Blocked: ads"
+    assert describe(c, KIDS, .Tag(gauze.filter.TAG_BYPASS)) == "Blocked a way round the filter (VPN, proxy or unfiltered search)"
+    assert describe(c, KIDS, .Schedule(0)) == "Bedtime (8:30pm\u{2013}7am)"
+    assert describe(c, TEEN, .Schedule(0)) == "School nights (10:30pm\u{2013}6:30am)"
+    assert describe(c, TEEN, .Schedule(1)) == "Homework (4pm\u{2013}6pm): games blocked"
+    assert describe(c, TEEN, .Schedule(9)) == "Blocked by a schedule"
+    s.profiles[2].schedules = [gauze.config.Schedule { id: "sun", name: "Sunday off", days: gauze.config.SUNDAY }]
+    assert describe(compile(s, []), ADULTS, .Schedule(0)) == "Sunday off (all day)"
+    assert describe(c, KIDS, .Paused) == "Paused by a parent until Mon 7:15pm"
+    assert describe_at(c, KIDS, .Paused, at(0, 18, 0)) == "Paused by a parent until 7:15pm"
+    assert describe(c, TEEN, .Paused) == "Paused by a parent"
+    assert describe(c, KIDS, .Bypass) == "Blocked a way round the filter (encrypted DNS, VPN or proxy)"
+    assert describe(c, KIDS, .Allowed) == "Allowed by you"
+    assert describe(c, KIDS, .UserBlock) == "Blocked by you"
+    assert describe(c, KIDS, .SafeSearch) == "Switched to safe search"
+    assert describe(c, KIDS, .None) == "Allowed"
+    assert describe(c, KIDS, .ProtectionOff) == "Allowed: filtering is off right now"
+    assert describe(c, KIDS, .ListException).starts_with("Allowed:")
+    assert describe(c, 999, .Tag(gauze.filter.service_bit(39))) == "Blocked: a block list"
+}
+
+test "check: what every profile would do with a name" {
+    let c = bedtime_on()
+    let rows = check(c, "https://WWW.Google.com/search?q=x", miss(), at(0, 12, 0))
+    assert rows.len() == 4
+    assert rows[0].0 == "Kids"
+    assert rows[0].1 == .Rewrite { target: GOOGLE_SAFE, reason: .SafeSearch }
+    assert rows[0].2 == "Switched to safe search"
+    assert rows[2].1 == pass_none()
+    assert rows[2].2 == "Allowed"
+    let night = check(c, "example.com", tagged(gauze.filter.TAG_ADULT), at(0, 21, 0))
+    assert night[0].2 == "Bedtime (8:30pm\u{2013}7am)"
+    assert night[1].2 == "Blocked: adult content"
+    assert night[2].1 == pass_none()
+    let own = check(c, "gauze.home", miss(), at(0, 21, 0))
+    assert own[0].2 == "Gauze's own address"
+}
+
+test "Decision.reason and main_tag" {
+    assert Decision.Block { reason: .Paused }.reason() == .Paused
+    assert Decision.Local { addrs: [] }.reason() == .None
+    assert main_tag(gauze.filter.TAG_ADS | gauze.filter.TAG_MALWARE) == gauze.filter.TAG_MALWARE
+    assert main_tag(gauze.filter.service_bit(2) | gauze.filter.service_bit(5)) == gauze.filter.service_bit(2)
+    assert main_tag(gauze.filter.TAG_USER_BLOCK) == gauze.filter.TAG_USER_BLOCK
+}
+
+// ---- speed ----
+
+test "the pass path does not allocate" {
+    let c = compile(house(), self_ips())
+    let n = at(0, 12, 0)
+    assert pass_path(c, n) == 100
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pass_path(c: Compiled, n: Now) -> u64 {
+    let count: u64 = 0
+    for i in 0..100 {
+        let r = decide(c, KIDS, "cdn.example.co.uk", 1, gauze.filter.Hit { block: 0, allow: 0 }, n)
+        if r is .Pass { .. } { count += 1 }
+        let b = decide(c, KIDS, "x.example", 1, gauze.filter.Hit { block: gauze.filter.TAG_ADULT, allow: 0 }, n)
+        if b is .Pass { .. } { count += 1000 }
+    }
+    count
+}
+
+test "events and decisions encode as JSON for the dashboard" {
+    let e = QueryEvent { unix_ms: 5, client: [10u8, 0, 0, 1], name: "x.com", qtype: 1, outcome: Outcome.Blocked, reason: Reason.Tag(16), profile: 0, latency_us: 120, rcode: 3 }
+    let t = std.json.encode<QueryEvent>(e)
+    let back = std.json.decode<QueryEvent>(t)?
+    assert back == e
+    let dj = std.json.encode<Decision>(Decision.Rewrite { target: "a.b", reason: .SafeSearch })
+    assert std.json.decode<Decision>(dj)? == Decision.Rewrite { target: "a.b", reason: .SafeSearch }
+}
+
+@overflow(wrap)
+priv fn lcg(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "random names, types and clients never trap" {
+    let s = house()
+    s.profiles[0].allow = ["a.b", "z"]
+    s.block = ["c.d"]
+    s.profiles[0].schedules[0].enabled = true
+    let c = compile(s, self_ips())
+    let seed: u64 = 42
+    let seen: u64 = 0
+    for round in 0..2000 {
+        seed = lcg(seed)
+        let len = (seed >> 33) % 40
+        let name: Vec<u8> = []
+        for i in 0..len {
+            seed = lcg(seed)
+            let r = (seed >> 40) % 8
+            let b: u8 = if r == 0 { '.' } else if r == 1 { (seed >> 20).to_u8() } else { 'a' + ((seed >> 24) % 5).to_u8() }
+            name.push(b)
+        }
+        let client: Vec<u8> = []
+        for i in 0..((seed >> 50) % 18) { client.push((seed >> i).to_u8()) }
+        let p = c.profile_for(client)
+        let hit = gauze.filter.Hit { block: lcg(seed), allow: lcg(seed + 1) >> ((seed % 64).to_u8()) }
+        let now = now_at(seed >> 30, ((seed % 3000).to_i64()) - 1500)
+        let r = decide(c, p + (round % 2) * 7, name, (seed >> 7).to_u16(), hit, now)
+        if r is .Block { .. } { seen += 1 }
+        let _ = describe(c, p, r.reason())
+    }
+    assert seen > 0
+}
+
+test "compile survives a hostile settings document" {
+    let s = gauze.config.Settings {}
+    let long: str = "a."
+    for i in 0..300 { long.push("x") }
+    s.profiles = [gauze.config.Profile { id: "", schedules: [gauze.config.Schedule { id: "", start_min: 65535, end_min: 65535, days: 255 }], allow: [long.clone(), "..", "*.x.com"] }]
+    s.devices = [gauze.config.Device { id: "", ips: ["", "999.1.1.1", "::::", "1.2.3.4"], profile: "nope" }]
+    s.local_name = ""
+    s.utc_offset_min = std.i64.MIN
+    let c = compile(s, [[1u8]])
+    assert c.profiles == 1
+    assert c.profile_for([1u8, 2, 3, 4]) == 0
+    assert decide(c, 0, long, 1, miss(), now_at(0, 0)) == pass_none()
+    assert decide(c, 0, "gauze.home", 1, miss(), now_at(0, 0)) == pass_none()
+    assert c.schedule_ends(0, 0, now_at(0, 0)) == 0
+    let _ = describe(c, 0, .Schedule(0))
+    let _ = describe(c, 0, .Paused)
+    s.profiles[0].schedules[0] = gauze.config.Schedule { id: "s", start_min: 0, end_min: 0 }
+    s.profiles[0].paused_until = 5
+    let c2 = compile(s, [])
+    assert c2.schedule_ends(0, 0, now_at(0, 0)) == std.u64.MAX
+    assert describe(c2, 0, .Paused) == "Paused by a parent until Thu 12am"
+}
+
+// ---- review fixes ----
+
+test "a broad allow doesn't unblock resolver or bypass-tagged names; an exact allow does" {
+    let s = house()
+    s.profiles[0].allow = ["google", "cloudflare-dns.com", "vpn.example"]
+    s.profiles[1].allow = ["dns.google", "proxy.example"]
+    let c = compile(s, [])
+    assert d(c, KIDS, "dns.google", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, KIDS, "mozilla.cloudflare-dns.com", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, KIDS, "cloudflare-dns.com", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, KIDS, "go.vpn.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_BYPASS) }
+    assert d(c, KIDS, "vpn.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, TEEN, "dns.google", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, TEEN, "proxy.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, TEEN, "a.proxy.example", tagged(gauze.filter.TAG_BYPASS), at(0, 12, 0)) == .Block { reason: .Tag(gauze.filter.TAG_BYPASS) }
+}
+
+test "resolver names come from the filter's bypass list" {
+    let c = compile(house(), [])
+    for n in gauze.filter.bypass_names() {
+        assert d(c, KIDS, n, miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+        assert d(c, KIDS, "x.$n", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    }
+    for n in gauze.filter.canary_names() {
+        assert d(c, KIDS, n, miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    }
+}
+
+test "profile_for: NAT64 and IPv4-compatible clients are their IPv4 device" {
+    let c = compile(house(), [])
+    let nat64: Vec<u8> = gauze.config.parse_ip("64:ff9b::192.168.1.20") ?? []
+    assert c.profile_for(nat64) == KIDS
+    let compat: Vec<u8> = gauze.config.parse_ip("::192.168.1.30") ?? []
+    assert c.profile_for(compat) == DEVICES
+    let lo6: Vec<u8> = gauze.config.parse_ip("::1") ?? []
+    assert c.profile_for(lo6) == ADULTS
+    let other: Vec<u8> = gauze.config.parse_ip("64:ff9b:1::192.168.1.20") ?? []
+    assert c.profile_for(other) == ADULTS
+    let s = house()
+    s.devices.push(gauze.config.Device { id: "n", ips: ["64:ff9b::10.1.1.1"], profile: "teen" })
+    assert compile(s, []).profile_for([10u8, 1, 1, 1]) == TEEN
+}
+
+test "pause and InternetOff beat protection off, the house pause and disabled filtering" {
+    let s = house()
+    s.profiles[0].paused_until = MON0 + 86400
+    s.profiles[1].schedules[0].enabled = true
+    s.protection = false
+    let c = compile(s, [])
+    assert d(c, KIDS, "example.com", miss(), at(0, 12, 0)) == .Block { reason: .Paused }
+    assert d(c, TEEN, "example.com", miss(), at(0, 23, 0)) == .Block { reason: .Schedule(0) }
+    assert d(c, TEEN, "porn.example", tagged(gauze.filter.TAG_ADULT), at(0, 12, 0)) == .Pass { reason: .ProtectionOff }
+    s.protection = true
+    s.protection_paused_until = MON0 + 86400
+    s.profiles[1].disabled_until = MON0 + 86400
+    let c2 = compile(s, [])
+    assert d(c2, KIDS, "example.com", miss(), at(0, 12, 0)) == .Block { reason: .Paused }
+    assert d(c2, TEEN, "example.com", miss(), at(0, 23, 0)) == .Block { reason: .Schedule(0) }
+    assert d(c2, ADULTS, "ads.example", tagged(gauze.filter.TAG_ADS), at(0, 12, 0)) == .Pass { reason: .ProtectionOff }
+}
+
+test "compile caps profiles and schedules and maps devices by id in one pass" {
+    let s = gauze.config.Settings {}
+    for i in 0..70 { s.profiles.push(gauze.config.Profile { id: "p$i", name: "P$i" }) }
+    for i in 0..40 { s.profiles[0].schedules.push(gauze.config.Schedule { id: "s$i", start_min: 0, end_min: 0, days: 0 }) }
+    s.default_profile = "p5"
+    for i in 0..1000 { s.devices.push(gauze.config.Device { id: "d$i", ips: ["10.0.${i / 250}.${i % 250 + 1}"], profile: "p${i % 70}" }) }
+    let c = compile(s, [])
+    assert c.profiles == 64
+    assert c.profile_for([10u8, 0, 0, 4]) == 3
+    // Device 65 wants p65, which was dropped by the cap: default profile.
+    assert c.profile_for([10u8, 0, 0, 66]) == 5
+    assert c.profile_for([10u8, 0, 3, 250]) == 999 % 70
+    s.profiles.push(gauze.config.Profile { id: "p3", name: "Dup" })
+    assert compile(s, []).profile_name(3) == "P3"
+}
+
+test "DuckDuckGo html and lite are made safe too" {
+    let c = compile(house(), [])
+    assert d(c, KIDS, "html.duckduckgo.com", miss(), at(0, 12, 0)) == .Rewrite { target: DDG_SAFE, reason: .SafeSearch }
+    assert d(c, TEEN, "lite.duckduckgo.com", miss(), at(0, 12, 0)) == .Rewrite { target: DDG_SAFE, reason: .SafeSearch }
+    assert d(c, ADULTS, "lite.duckduckgo.com", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "user block lists apply whatever block_tags says" {
+    let s = house()
+    s.profiles[2].block_tags = 0
+    s.profiles[2].block = ["tiktok.com"]
+    s.block = ["bad.example"]
+    let c = compile(s, [])
+    assert d(c, ADULTS, "tiktok.com", miss(), at(0, 12, 0)) == .Block { reason: .UserBlock }
+    assert d(c, ADULTS, "bad.example", miss(), at(0, 12, 0)) == .Block { reason: .UserBlock }
+    assert d(c, ADULTS, "x.example", tagged(gauze.filter.TAG_USER_BLOCK), at(0, 12, 0)) == .Block { reason: .UserBlock }
+}
+
+test "a BlockTags schedule with the bypass tag switches workaround blocking on" {
+    let s = house()
+    s.block_canaries = false
+    s.profiles[2].schedules = [gauze.config.Schedule { id: "school", name: "School hours", days: 31, start_min: 540, end_min: 900, action: gauze.config.ScheduleAction.BlockTags, tags: gauze.filter.TAG_BYPASS }]
+    let c = compile(s, [])
+    assert d(c, ADULTS, "dns.google", miss(), at(0, 10, 0)) == .Block { reason: .Bypass }
+    assert d(c, ADULTS, "use-application-dns.net", miss(), at(0, 10, 0)) == .Block { reason: .Bypass }
+    assert d(c, ADULTS, "_dns.resolver.arpa", miss(), at(0, 10, 0)) == .NoData { reason: .Bypass }
+    assert d(c, ADULTS, "vpn.example", tagged(gauze.filter.TAG_BYPASS), at(0, 10, 0)) == .Block { reason: .Tag(gauze.filter.TAG_BYPASS) }
+    assert d(c, ADULTS, "dns.google", miss(), at(0, 16, 0)) == pass_none()
+    assert d(c, ADULTS, "use-application-dns.net", miss(), at(5, 10, 0)) == pass_none()
+}
+
+test "schedule_ends and internet_off_until follow back-to-back windows" {
+    let s = house()
+    s.profiles[2].schedules = [
+        gauze.config.Schedule { id: "sat", name: "Saturday off", days: gauze.config.SATURDAY }
+        gauze.config.Schedule { id: "sun", name: "Sunday off", days: gauze.config.SUNDAY }
+        gauze.config.Schedule { id: "wk", name: "Weekend", days: 96 }
+    ]
+    s.profiles[0].schedules[0].enabled = true
+    s.profiles[0].schedules.push(gauze.config.Schedule { id: "am", name: "School morning", days: 31, start_min: 420, end_min: 480 })
+    s.profiles[1].schedules = [gauze.config.Schedule { id: "all", name: "Always", start_min: 0, end_min: 0 }]
+    let c = compile(s, [])
+    // Saturday 10:00: "Saturday off" alone ends at midnight; both together run to Monday.
+    assert c.schedule_ends(ADULTS, 0, at(5, 10, 0)) == MON0 + 6 * 86400
+    assert c.schedule_ends(ADULTS, 2, at(5, 10, 0)) == MON0 + 7 * 86400
+    assert c.internet_off_until(ADULTS, at(5, 10, 0)) == MON0 + 7 * 86400
+    assert c.internet_off_until(ADULTS, at(0, 10, 0)) == 0
+    // Kids: bedtime till 7am then school morning till 8am on weekdays.
+    assert c.internet_off_until(KIDS, at(0, 22, 0)) == MON0 + 86400 + 8 * 3600
+    assert c.internet_off_until(KIDS, at(4, 22, 0)) == MON0 + 5 * 86400 + 7 * 3600
+    assert c.schedule_ends(KIDS, 0, at(0, 22, 0)) == MON0 + 86400 + 7 * 3600
+    assert c.internet_off_until(TEEN, at(2, 12, 0)) == std.u64.MAX
+    assert c.schedule_ends(TEEN, 0, at(2, 12, 0)) == std.u64.MAX
+    // A BlockTags schedule doesn't count as internet off.
+    s.profiles[3].schedules = [gauze.config.Schedule { id: "g", name: "Games", start_min: 0, end_min: 600, action: gauze.config.ScheduleAction.BlockTags, tags: 128 }]
+    let c2 = compile(s, [])
+    assert c2.internet_off_until(DEVICES, at(0, 5, 0)) == 0
+    assert c2.schedule_ends(DEVICES, 0, at(0, 5, 0)) == MON0 + 10 * 3600
+}
+
+test "describe: 24-hour schedules and pause times relative to now" {
+    let s = house()
+    s.profiles[2].schedules = [
+        gauze.config.Schedule { id: "a", name: "Sunday off", days: gauze.config.SUNDAY }
+        gauze.config.Schedule { id: "b", name: "Detox", start_min: 1080, end_min: 1080 }
+    ]
+    s.profiles[0].paused_until = MON0 + 86400 + 7 * 3600
+    s.profiles[1].paused_until = MON0 + 3 * 86400 + 19 * 3600 + 15 * 60
+    s.profiles[3].paused_until = MON0 + 9 * 86400 + 12 * 3600
+    let c = compile(s, [])
+    assert describe(c, ADULTS, .Schedule(0)) == "Sunday off (all day)"
+    assert describe(c, ADULTS, .Schedule(1)) == "Detox (24 hours from 6pm)"
+    let now = at(0, 21, 0)
+    assert describe_at(c, KIDS, .Paused, now) == "Paused by a parent until tomorrow 7am"
+    assert describe_at(c, TEEN, .Paused, now) == "Paused by a parent until Thu 7:15pm"
+    assert describe_at(c, DEVICES, .Paused, now) == "Paused by a parent until 30 Dec 12pm"
+    assert describe(c, KIDS, .Paused) == "Paused by a parent until Tue 7am"
+    let rows = check(c, "example.com", miss(), now)
+    assert rows[0].2 == "Paused by a parent until tomorrow 7am"
+}
+
+test "local_name with a trailing dot or upper case still matches" {
+    let s = house()
+    s.local_name = " Gauze.Home. "
+    let c = compile(s, self_ips())
+    assert d(c, KIDS, "gauze.home", miss(), at(0, 12, 0)) == .Local { addrs: self_ips() }
+    assert d(c, KIDS, "gauze.home.", miss(), at(0, 12, 0)) == .Local { addrs: self_ips() }
+}
+
+// ---- allocation budgets on the hot paths ----
+
+test "bypass, schedule, allow, pause and safe-search NoData paths don't allocate" {
+    let s = house()
+    s.profiles[0].schedules[0].enabled = true
+    s.profiles[1].allow = ["bbc.co.uk"]
+    s.profiles[3].paused_until = MON0 + 86400
+    let c = compile(s, self_ips())
+    assert hot_paths(c, at(0, 12, 0), at(0, 22, 0)) == 7
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_paths(c: Compiled, noon: Now, night: Now) -> u64 {
+    let n: u64 = 0
+    if decide(c, TEEN, "dns.google", 1, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .Block { .. } { n += 1 }
+    if decide(c, TEEN, "use-application-dns.net", 1, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .Block { .. } { n += 1 }
+    if decide(c, TEEN, "_dns.resolver.arpa", 1, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .NoData { .. } { n += 1 }
+    if decide(c, KIDS, "example.com", 1, gauze.filter.Hit { block: 0, allow: 0 }, night) is .Block { .. } { n += 1 }
+    if decide(c, TEEN, "www.bbc.co.uk", 1, gauze.filter.Hit { block: 16, allow: 0 }, noon) is .Pass { .. } { n += 1 }
+    if decide(c, DEVICES, "example.com", 1, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .Block { .. } { n += 1 }
+    if decide(c, KIDS, "www.google.com", 65, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .NoData { .. } { n += 1 }
+    n
+}
+
+test "the safe-search rewrite doesn't allocate (targets are constants)" {
+    let c = compile(house(), [])
+    assert rewrite_path(c, at(0, 12, 0)) == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rewrite_path(c: Compiled, noon: Now) -> u64 {
+    if decide(c, KIDS, "www.google.com", 1, gauze.filter.Hit { block: 0, allow: 0 }, noon) is .Rewrite { .. } { return 1 }
+    0
+}
+
+test "house-wide canaries: every profile, even with protection off or paused" {
+    let s = house()
+    s.protection = false
+    let c = compile(s, [])
+    for p in [KIDS, TEEN, ADULTS, DEVICES] {
+        assert d(c, p, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+        assert d(c, p, "mask-h2.icloud.com", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+        assert d(c, p, "_dns.resolver.arpa", miss(), at(0, 12, 0)) == .NoData { reason: .Bypass }
+    }
+    s.protection = true
+    s.protection_paused_until = MON0 + 86400
+    let c2 = compile(s, [])
+    assert d(c2, ADULTS, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    // Resolver names still follow the profile's own workaround setting.
+    assert d(compile(house(), []), ADULTS, "dns.google", miss(), at(0, 12, 0)) == pass_none()
+}
+
+test "house-wide canaries: only an exact allow beats them" {
+    let s = house()
+    s.allow = ["icloud.com"]
+    s.profiles[2].allow = ["use-application-dns.net"]
+    let c = compile(s, [])
+    assert d(c, ADULTS, "mask.icloud.com", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+    assert d(c, ADULTS, "use-application-dns.net", miss(), at(0, 12, 0)) == .Pass { reason: .Allowed }
+    assert d(c, DEVICES, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+}
+
+test "block_canaries off: canaries follow the profile's workaround setting" {
+    let s = house()
+    s.block_canaries = false
+    let c = compile(s, [])
+    assert d(c, ADULTS, "use-application-dns.net", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "mask.icloud.com", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, ADULTS, "_dns.resolver.arpa", miss(), at(0, 12, 0)) == pass_none()
+    assert d(c, KIDS, "use-application-dns.net", miss(), at(0, 12, 0)) == .Block { reason: .Bypass }
+}
+
+test "describe: canary for a profile that doesn't block workarounds" {
+    let c = compile(house(), [])
+    assert describe(c, ADULTS, .Bypass) == "Kept your browser using Gauze (encrypted DNS canary)"
+    assert describe(c, KIDS, .Bypass) == "Blocked a way round the filter (encrypted DNS, VPN or proxy)"
+    let rows = check(c, "use-application-dns.net", miss(), at(0, 12, 0))
+    assert rows[2].2 == "Kept your browser using Gauze (encrypted DNS canary)"
+}

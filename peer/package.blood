@@ -1,0 +1,9 @@
+Package {
+    name: "gauze_peer"
+    version: "0.1.0"
+    // One C call, nothing else: `getpeername`, so the dashboard can tell which address a
+    // connection comes from (for per-address sign-in limits). No filesystem, no network of its
+    // own, no other libc.
+    caps: []
+    ffi: Ffi { symbols: ["getpeername"] }
+}

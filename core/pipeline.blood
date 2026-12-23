@@ -1,0 +1,441 @@
+/// The per-query pipeline: parse -> policy -> local answer, or cache -> upstream.
+///
+/// `handle` is the whole server minus the sockets, so tests drive it directly. The `Live` lock
+/// is held only for the policy decision and the counters (microseconds), the cache lock only to
+/// copy an answer out or in, and neither across a network wait.
+namespace gauze.core
+
+/// How a query arrived (decides the answer size limit).
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    Udp
+    Tcp
+}
+
+/// TTL of answers Gauze makes itself (its own name, `localhost`).
+pub const LOCAL_TTL: u32 = 60
+
+/// TTL of safe-search CNAMEs when the target's TTL is unknown.
+pub const REWRITE_TTL: u32 = 300
+
+/// What happens before the policy: answer normally, or one of the short replies.
+@derive(Copy, Eq)
+priv enum Gate {
+    Pass
+    /// A client outside the home: REFUSED (header and question only).
+    Refuse
+    /// Over the rate limit: an empty answer with TC set, so a real client retries over TCP
+    /// (where it isn't limited) and a spoofed victim gets nothing bigger than the query.
+    Slip
+    /// No reply at all.
+    Drop
+    /// A query that can't be answered normally (malformed, other class, bad EDNS version).
+    Bad
+}
+
+priv struct Verdict {
+    decision: gauze.policy.Decision
+    profile: u64
+    gate: Gate = Gate.Pass
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn elapsed_us(t0: u64) -> u32 needs { std.sys.Clock } {
+    let n = std.sys.Clock.now()
+    let us = if n > t0 { (n - t0) / 1000 } else { 0 }
+    if us > 0xffff_ffff { 0xffff_ffff } else { us.to_u32() }
+}
+
+/// True for names that must never reach a public resolver: single labels, `local`,
+/// `home.arpa`, `localdomain`, `lan`, `internal`, the house's DHCP domain, and reverse lookups
+/// for private, loopback and link-local addresses (RFC 1918, RFC 6761, RFC 6762, RFC 8375,
+/// RFC 4193).
+pub fn is_private_name(name: str, local_domain: str) -> bool {
+    if name.is_empty() { return false }
+    if !name.contains(".") { return true }
+    let suffixes = ["local", "home.arpa", "localdomain", "lan", "internal"]
+    for s in suffixes {
+        if name == s || name.ends_with(".$s") { return true }
+    }
+    if !local_domain.is_empty() && (name == local_domain || name.ends_with(".$local_domain")) { return true }
+    if name.ends_with(".in-addr.arpa") {
+        // Labels are reversed: "4.3.168.192.in-addr.arpa".
+        let head: str = name[0..(name.len() - 13)].clone()
+        let labels = head.split(".")
+        let n = labels.len()
+        if n == 0 { return false }
+        let first = labels[n - 1]
+        let second: str = if n >= 2 { labels[n - 2].clone() } else { "" }
+        if first == "10" || first == "127" { return true }
+        if first == "192" && (second == "168" || second.is_empty()) { return true }
+        if first == "169" && (second == "254" || second.is_empty()) { return true }
+        if first == "172" {
+            if second.is_empty() { return true }
+            let v = std.num.parse_u64(second) ?? 0
+            if v >= 16 && v <= 31 { return true }
+        }
+        return false
+    }
+    if name.ends_with(".ip6.arpa") {
+        // fc00::/7 (unique local), fe80::/10 (link-local), ::1.
+        let ula = ["c.f.ip6.arpa", "d.f.ip6.arpa", "8.e.f.ip6.arpa", "9.e.f.ip6.arpa", "a.e.f.ip6.arpa", "b.e.f.ip6.arpa"]
+        for s in ula {
+            if name == s || name.ends_with(".$s") { return true }
+        }
+        if name == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa" { return true }
+    }
+    false
+}
+
+priv fn is_localhost(name: str) -> bool { name == "localhost" || name.ends_with(".localhost") }
+
+/// Answers one DNS message `raw` from `client` into `out` (empty `out` = send nothing).
+/// `w` is the calling worker's upstream state; `cache` the shared answer cache.
+pub fn handle(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, raw: [u8], client: std.sys.SocketAddr, transport: Transport, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    out.clear()
+    let t0 = std.sys.Clock.now()
+    // Never answer a response (QR set): that is how reflection loops start.
+    if raw.len() >= 3 && (raw[2] & 0x80) != 0 { return }
+    let bad_kind: gauze.dns.BadKind = gauze.dns.BadKind.Short
+    let parsed: Option<gauze.dns.Query> = try {
+        .Some(gauze.dns.parse_query(raw)?)
+    } catch {
+        gauze.dns.Bad { kind } => {
+            bad_kind = kind
+            .None
+        }
+    }
+    // Queries Gauze answers without the policy (still behind the outsider / rate gate).
+    let odd: bool = match parsed {
+        .None => true,
+        .Some(pq) => pq.bad_edns_version() || pq.question.qclass != gauze.dns.CLASS_IN,
+    }
+    let name: str = if parsed is .Some(pq) { pq.question.name.clone() } else { "" }
+    let qtype: u16 = if parsed is .Some(pq) { pq.question.qtype } else { 0 }
+    let cbytes = addr_bytes(client)
+    let now_ms = wall_ms()
+    let rev = w.rev
+    // Made outside the lock; only used (taken) when the answer is local.
+    let ckey = addr_text(client)
+    let cbytes2 = cbytes.clone()
+    let nm = name.clone()
+    let v: Verdict = Shared.with_mutex(live) { mut l =>
+        if l.settings_rev != rev { w.refresh(l) }
+        let outsider = !l.settings.allow_public_clients && !is_home_client(cbytes, l.self_addrs, l.home_nets)
+        let rate: RateVerdict = if transport == Transport.Udp && w.cfg.rate_qps > 0 && !rate_exempt(l, w, cbytes) { rate_take(mut l, ckey, t0, w.cfg) } else { RateVerdict.Ok }
+        let pass_d = gauze.policy.Decision.Pass { reason: gauze.policy.Reason.None }
+        if outsider {
+            // Not an open resolver: REFUSED, and over the rate not even that.
+            l.stats.refused_public += 1
+            Verdict { decision: pass_d, profile: 0, gate: if rate == RateVerdict.Ok { Gate.Refuse } else { Gate.Drop } }
+        } else if rate != RateVerdict.Ok {
+            l.stats.rate_limited += 1
+            Verdict { decision: pass_d, profile: 0, gate: if rate == RateVerdict.Slip { Gate.Slip } else { Gate.Drop } }
+        } else if odd {
+            l.stats.bad += 1
+            Verdict { decision: pass_d, profile: 0, gate: Gate.Bad }
+        } else {
+            let prof = l.policy.profile_for(cbytes)
+            let hit = l.index.lookup(name)
+            let now = gauze.policy.now_at(now_ms / 1000, l.settings.utc_offset_min)
+            let d = gauze.policy.decide(l.policy, prof, name, qtype, hit, now)
+            // Local answers are counted now, in the same lock.
+            match d {
+                gauze.policy.Decision.Block { reason } => record(mut l, Done { client, client_key: std.mem.take(mut ckey), client_bytes: std.mem.take(mut cbytes2), name: std.mem.take(mut nm), qtype, outcome: gauze.policy.Outcome.Blocked, reason, profile: prof, latency_us: elapsed_us(t0), rcode: 0 }, now_ms),
+                gauze.policy.Decision.NoData { reason } => {
+                    let oc = if reason == gauze.policy.Reason.Bypass { gauze.policy.Outcome.Blocked } else { gauze.policy.Outcome.Rewritten }
+                    record(mut l, Done { client, client_key: std.mem.take(mut ckey), client_bytes: std.mem.take(mut cbytes2), name: std.mem.take(mut nm), qtype, outcome: oc, reason, profile: prof, latency_us: elapsed_us(t0), rcode: 0 }, now_ms)
+                }
+                gauze.policy.Decision.Local { .. } => record(mut l, Done { client, client_key: std.mem.take(mut ckey), client_bytes: std.mem.take(mut cbytes2), name: std.mem.take(mut nm), qtype, outcome: gauze.policy.Outcome.Local, reason: gauze.policy.Reason.None, profile: prof, latency_us: elapsed_us(t0), rcode: 0 }, now_ms),
+                _ => (),
+            }
+            Verdict { decision: d, profile: prof }
+        }
+    }
+    match v.gate {
+        Gate.Pass => (),
+        Gate.Drop => return,
+        Gate.Refuse => {
+            gauze.dns.write_rcode_raw(raw, gauze.dns.RCODE_REFUSED, mut out)
+            return
+        }
+        Gate.Slip => {
+            if parsed is .Some(pq) {
+                gauze.dns.write_rcode(pq, gauze.dns.RCODE_NOERROR, mut out)
+                if out.len() >= 3 { out.set(2, out.byte(2) | 0x02) }
+            }
+            return
+        }
+        Gate.Bad => {
+            match parsed {
+                .None => {
+                    if bad_kind == gauze.dns.BadKind.Opcode {
+                        gauze.dns.write_rcode_raw(raw, gauze.dns.RCODE_NOTIMP, mut out)
+                    } else {
+                        gauze.dns.write_formerr_raw(raw, mut out)
+                    }
+                }
+                .Some(pq) => {
+                    if pq.bad_edns_version() {
+                        gauze.dns.write_rcode(pq, gauze.dns.RCODE_BADVERS, mut out)
+                    } else if pq.is_version_query() {
+                        // No version number: nothing to fingerprint.
+                        gauze.dns.write_version(pq, "gauze", mut out)
+                    } else {
+                        gauze.dns.write_rcode(pq, gauze.dns.RCODE_REFUSED, mut out)
+                    }
+                }
+            }
+            return
+        }
+    }
+    let .Some(q) = parsed else { return }
+    let limit: u64 = if transport == Transport.Udp { q.udp_limit() } else { 65535 }
+    match v.decision {
+        gauze.policy.Decision.Block { reason } => {
+            if reason == gauze.policy.Reason.Bypass {
+                // Canaries and relay names must read as "does not exist": a null address would
+                // tell Firefox / iOS the network allows their workaround.
+                gauze.dns.write_blocked(q, gauze.dns.BlockStyle.NxDomain, w.blocked_ttl, mut out)
+            } else {
+                gauze.dns.write_blocked(q, w.block_style, w.blocked_ttl, mut out)
+            }
+            fit(q, limit, mut out)
+        }
+        gauze.policy.Decision.NoData { .. } => {
+            gauze.dns.write_addrs(q, [], w.blocked_ttl, mut out)
+            fit(q, limit, mut out)
+        }
+        gauze.policy.Decision.Local { addrs } => {
+            gauze.dns.write_addrs(q, addrs, LOCAL_TTL, mut out)
+            fit(q, limit, mut out)
+        }
+        gauze.policy.Decision.Rewrite { target, reason } => {
+            let (outcome, rcode) = rewrite(live, cache, mut w, q, target, limit, mut out)
+            finish(live, client, mut ckey, mut cbytes2, mut nm, qtype, outcome, reason, v.profile, t0, rcode)
+        }
+        gauze.policy.Decision.Pass { reason } => {
+            let (outcome, rcode, why) = resolve(live, cache, mut w, q, raw, limit, v.profile, reason, ckey, mut out)
+            finish(live, client, mut ckey, mut cbytes2, mut nm, qtype, outcome, why, v.profile, t0, rcode)
+        }
+    }
+}
+
+/// Counts a forwarded / cached / rewritten / failed query in a second brief lock.
+priv fn finish(live: view Shared<Mutex<Live>>, client: std.sys.SocketAddr, mut key: str, mut cb: Vec<u8>, mut nm: str, qtype: u16, outcome: gauze.policy.Outcome, reason: gauze.policy.Reason, profile: u64, t0: u64, rcode: u8) needs { std.sys.Clock } {
+    let ms = wall_ms()
+    let us = elapsed_us(t0)
+    // Everything that allocates was made before taking the lock.
+    Shared.with_mutex(live) { mut l =>
+        record(mut l, Done { client, client_key: std.mem.take(mut key), client_bytes: std.mem.take(mut cb), name: std.mem.take(mut nm), qtype, outcome, reason, profile, latency_us: us, rcode }, ms)
+    }
+}
+
+/// Truncates a synthesized answer that does not fit (very long CNAME + address lists): TC set,
+/// so the client retries over TCP.
+priv fn fit(q: gauze.dns.Query, limit: u64, mut out: std.bytes.Bytes) {
+    if out.len() > limit {
+        let ok = try { gauze.dns.fit(mut out, limit)?; true } catch { gauze.dns.Bad { .. } => false }
+        if !ok { gauze.dns.write_rcode(q, gauze.dns.RCODE_SERVFAIL, mut out) }
+    }
+}
+
+priv fn rcode_of(out: std.bytes.Bytes) -> u8 {
+    if out.len() >= 4 { out.byte(3) & 0x0f } else { 0 }
+}
+
+/// A Pass decision: localhost, private names to the router, then cache, then upstreams, then a
+/// stale answer, then SERVFAIL.
+priv fn resolve(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, q: gauze.dns.Query, raw: [u8], limit: u64, profile: u64, reason: gauze.policy.Reason, who: str, mut out: std.bytes.Bytes) -> (gauze.policy.Outcome, u8, gauze.policy.Reason) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let name = q.question.name
+    let qtype = q.question.qtype
+    if qtype == gauze.dns.TYPE_ANY {
+        // RFC 8482: no ANY answers (they are an amplification tool).
+        gauze.dns.write_any(q, LOCAL_TTL, mut out)
+        return (gauze.policy.Outcome.Local, 0, reason)
+    }
+    if is_localhost(name) {
+        gauze.dns.write_addrs(q, [[127, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], LOCAL_TTL, mut out)
+        return (gauze.policy.Outcome.Local, 0, reason)
+    }
+    let key = cache_key(q)
+    let now = std.sys.Clock.now()
+    let cap = w.cache_entries
+    // A device exempt from rebinding protection by its own profile can't use a cached answer
+    // that had private addresses removed (it would lose them); any other cached answer is fine.
+    let own = (reason == gauze.policy.Reason.Allowed || w.has_profile_allow(profile)) && rebind_exempt(w, profile, reason, name) == RebindExempt.Profile
+    let check = checks_chain(reason)
+    let (found, chain): (Lookup, Vec<str>) = Shared.with_mutex(cache) { mut c =>
+        if c.capacity() != cap { c.set_capacity(cap) }
+        if own && c.stripped(key) {
+            (Lookup.Miss, [])
+        } else {
+            let f = c.answer(key, q, raw, limit, now, false, mut out)
+            (f, if f == Lookup.Fresh && check { c.chain(key) } else { [] })
+        }
+    }
+    if found == Lookup.Fresh {
+        if !chain.is_empty() && cloaked(live, profile, qtype, chain, wall_ms()) is .Some(r) {
+            return block_cloaked(q, w, r, limit, mut out)
+        }
+        return (gauze.policy.Outcome.Cached, rcode_of(out), reason)
+    }
+    let do_bit = if q.edns is .Some(e) { e.do_bit } else { false }
+    let resp = std.bytes.Bytes.with_capacity(1500)
+    let private = is_private_name(name, w.local_domain)
+    if private && w.router.is_none() {
+        // No router known: such names do not exist as far as the outside is concerned.
+        gauze.dns.write_rcode(q, gauze.dns.RCODE_NXDOMAIN, mut out)
+        return (gauze.policy.Outcome.Local, gauze.dns.RCODE_NXDOMAIN, reason)
+    }
+    // A worker only waits on upstreams if the client and the house are under their caps;
+    // otherwise the query goes straight to the stale-or-SERVFAIL path below.
+    let admitted: bool = Shared.with_mutex(live) { mut l => miss_begin(mut l, who, w.cfg) }
+    let asked: Result<gauze.dns.Answer, UpError> = if !admitted {
+        .Err(UpError { what: "busy" })
+    } else if private {
+        let .Some(r) = w.router else { return (gauze.policy.Outcome.Failed, gauze.dns.RCODE_SERVFAIL, reason) }
+        try {
+            let id = random_id()
+            let qb = std.bytes.Bytes.with_capacity(512)
+            try { build_query(id, name, qtype, do_bit, q.cd, mut qb)? } catch { gauze.dns.Bad { .. } => fail UpError { what: "cannot write the query" } }
+            let deadline = std.sys.Clock.now() + w.cfg.upstream_timeout_ms * 1_000_000
+            let a = udp_exchange(r, qb, id, name, qtype, deadline, mut resp)?
+            .Ok(if a.truncated { tcp_exchange(r, qb, id, name, qtype, deadline, mut resp)? } else { a })
+        } catch {
+            e => .Err(e),
+        }
+    } else {
+        try { .Ok(ask_upstreams(live, mut w, name, qtype, do_bit, q.cd, mut resp)?.answer) } catch { e => .Err(e) }
+    }
+    if admitted {
+        Shared.with_mutex(live) { mut l => miss_end(mut l, who) }
+    }
+    if asked is .Err(e) && (e.what == "busy" || e.what == "every upstream is down") {
+        Shared.with_mutex(live) { mut l => l.stats.shed += 1 }
+    }
+    match asked {
+        .Ok(a) => {
+            let cacheable = true
+            let stripped = false
+            if !private && rebind_count(a) > 0 {
+                let ex = rebind_exempt(w, profile, reason, name)
+                if ex == RebindExempt.Profile {
+                    // Unstripped, for this device only: not for the shared cache.
+                    cacheable = false
+                } else if ex == RebindExempt.No {
+                    stripped = true
+                    strip_rebind(q, a, mut resp)
+                    let again: Option<gauze.dns.Answer> = try { .Some(gauze.dns.parse_answer(resp)?) } catch { gauze.dns.Bad { .. } => .None }
+                    let .Some(b) = again else {
+                        gauze.dns.write_rcode(q, gauze.dns.RCODE_SERVFAIL, mut out)
+                        return (gauze.policy.Outcome.Failed, gauze.dns.RCODE_SERVFAIL, reason)
+                    }
+                    a = b
+                    Shared.with_mutex(live) { mut l => l.stats.rebind_blocked += 1 }
+                }
+            }
+            // Nothing goes back to a client (or into the cache) with a TTL over max_ttl.
+            cap_ttls(mut resp, w.cfg.max_ttl)
+            // CNAME cloaking: the names this one points to are filtered like direct queries.
+            let targets: Vec<str> = if private { [] } else { chain_targets(a.answers) }
+            let ttl = if cacheable { cache_ttl(a, w.cfg.min_ttl, w.cfg.max_ttl) } else { 0 }
+            if ttl > 0 {
+                let t = std.sys.Clock.now()
+                Shared.with_mutex(cache) { mut c => c.put(key, resp, ttl, a.min_ttl, t, targets, stripped) }
+            }
+            if check && !targets.is_empty() && cloaked(live, profile, qtype, targets, wall_ms()) is .Some(r) {
+                return block_cloaked(q, w, r, limit, mut out)
+            }
+            let ok = try { gauze.dns.reuse(resp, q, raw, 0, limit, mut out)?; true } catch { gauze.dns.Bad { .. } => false }
+            if !ok {
+                gauze.dns.write_rcode(q, gauze.dns.RCODE_SERVFAIL, mut out)
+                return (gauze.policy.Outcome.Failed, gauze.dns.RCODE_SERVFAIL, reason)
+            }
+            (gauze.policy.Outcome.Forwarded, a.rcode, reason)
+        }
+        .Err(_) => {
+            // Every upstream failed: an expired answer beats no answer (fail open for the house).
+            let t = std.sys.Clock.now()
+            let (stale, chain2): (Lookup, Vec<str>) = Shared.with_mutex(cache) { mut c =>
+                if own && c.stripped(key) {
+                    (Lookup.Miss, [])
+                } else {
+                    let f = c.answer(key, q, raw, limit, t, true, mut out)
+                    (f, if f != Lookup.Miss && check { c.chain(key) } else { [] })
+                }
+            }
+            if stale == Lookup.Stale || stale == Lookup.Fresh {
+                if !chain2.is_empty() && cloaked(live, profile, qtype, chain2, wall_ms()) is .Some(r) {
+                    return block_cloaked(q, w, r, limit, mut out)
+                }
+                Shared.with_mutex(live) { mut l => l.stats.stale += 1 }
+                return (gauze.policy.Outcome.Cached, rcode_of(out), reason)
+            }
+            gauze.dns.write_rcode(q, gauze.dns.RCODE_SERVFAIL, mut out)
+            (gauze.policy.Outcome.Failed, gauze.dns.RCODE_SERVFAIL, reason)
+        }
+    }
+}
+
+/// The block answer for a query whose answer pointed at a blocked name (CNAME cloaking).
+priv fn block_cloaked(q: gauze.dns.Query, w: Worker, r: gauze.policy.Reason, limit: u64, mut out: std.bytes.Bytes) -> (gauze.policy.Outcome, u8, gauze.policy.Reason) {
+    let style = if r == gauze.policy.Reason.Bypass { gauze.dns.BlockStyle.NxDomain } else { w.block_style }
+    gauze.dns.write_blocked(q, style, w.blocked_ttl, mut out)
+    fit(q, limit, mut out)
+    (gauze.policy.Outcome.Blocked, rcode_of(out), r)
+}
+
+/// Safe search: answer `q` with `CNAME target` plus the target's own addresses of the asked
+/// type (looked up through the cache and the upstreams). Other types get the bare CNAME, so the
+/// client asks for the target itself.
+priv fn rewrite(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, q: gauze.dns.Query, target: str, limit: u64, mut out: std.bytes.Bytes) -> (gauze.policy.Outcome, u8) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let qtype = q.question.qtype
+    if qtype != gauze.dns.TYPE_A && qtype != gauze.dns.TYPE_AAAA {
+        gauze.dns.write_cname(q, target, [], REWRITE_TTL, mut out)
+        fit(q, limit, mut out)
+        return (gauze.policy.Outcome.Rewritten, 0)
+    }
+    let (records, ttl) = target_records(live, cache, mut w, target, qtype)
+    gauze.dns.write_cname(q, target, records, ttl, mut out)
+    fit(q, limit, mut out)
+    (gauze.policy.Outcome.Rewritten, 0)
+}
+
+/// The A or AAAA records of `target`, TTLs counted down, from the cache or the upstreams.
+/// Empty when they cannot be had.
+priv fn target_records(live: view Shared<Mutex<Live>>, cache: view Shared<Mutex<Cache>>, mut w: Worker, target: str, qtype: u16) -> (Vec<gauze.dns.Record>, u32) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let key = "$target|${qtype}|1|--"
+    let now = std.sys.Clock.now()
+    let cached: Option<(Vec<u8>, u32)> = Shared.with_mutex(cache) { c => c.get_message(key, now) }
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    let elapsed: u32 = 0
+    if cached is .Some((m, e)) {
+        msg.push_bytes(m)
+        elapsed = e
+    } else {
+        let r: Option<gauze.dns.Answer> = try { .Some(ask_upstreams(live, mut w, target, qtype, false, false, mut msg)?.answer) } catch { UpError { .. } => .None }
+        let .Some(a) = r else { return ([], REWRITE_TTL) }
+        let ttl = cache_ttl(a, w.cfg.min_ttl, w.cfg.max_ttl)
+        if ttl > 0 {
+            let t = std.sys.Clock.now()
+            Shared.with_mutex(cache) { mut c => c.insert(key, msg, ttl, a.min_ttl, t) }
+        }
+    }
+    let a = try { gauze.dns.parse_answer(msg)? } catch { gauze.dns.Bad { .. } => return ([], REWRITE_TTL) }
+    let out: Vec<gauze.dns.Record> = []
+    let min: u32 = REWRITE_TTL
+    // Only the target's own records and its CNAME chain: an upstream can't add other names.
+    for r in chain_records(a.answers, target, qtype) {
+        if r.rtype == qtype || r.rtype == gauze.dns.TYPE_CNAME {
+            let t = if r.ttl > elapsed { r.ttl - elapsed } else { 0 }
+            if t < min { min = t }
+            out.push(gauze.dns.Record { ttl: t, ..r.clone() })
+        }
+    }
+    (out, min)
+}

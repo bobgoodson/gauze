@@ -1,0 +1,373 @@
+namespace gauze.core
+
+priv fn q_for(name: str, qtype: u16) -> (gauze.dns.Query, Vec<u8>) fails { gauze.dns.Bad } {
+    let b = std.bytes.Bytes.new()
+    build_query(7, name, qtype, false, false, mut b)?
+    let q = gauze.dns.parse_query(b)?
+    (q, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn answer_for(q: gauze.dns.Query, ttl: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    gauze.dns.write_addrs(q, [[1, 2, 3, 4]], ttl, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the cache evicts the least recently used answer" {
+    provide { std.sys.Random.Fixed } {
+        let c = Cache.new(2)?
+        let (qa, ra) = q_for("a.test", 1)?
+        let (qb, rb) = q_for("b.test", 1)?
+        let (qc, rc) = q_for("c.test", 1)?
+        c.insert(cache_key(qa), answer_for(qa, 100), 100, 100, 0)
+        c.insert(cache_key(qb), answer_for(qb, 100), 100, 100, 0)
+        let out = std.bytes.Bytes.new()
+        // Touch a, so b is the oldest.
+        assert c.answer(cache_key(qa), qa, ra, 512, 1_000_000_000, false, mut out) == Lookup.Fresh
+        c.insert(cache_key(qc), answer_for(qc, 100), 100, 100, 0)
+        assert c.len() == 2 && c.evictions == 1
+        assert c.answer(cache_key(qb), qb, rb, 512, 0, false, mut out) == Lookup.Miss
+        assert c.answer(cache_key(qa), qa, ra, 512, 0, false, mut out) == Lookup.Fresh
+        assert c.answer(cache_key(qc), qc, rc, 512, 0, false, mut out) == Lookup.Fresh
+        c.set_capacity(1)
+        assert c.len() == 1
+        assert c.answer(cache_key(qc), qc, rc, 512, 0, false, mut out) == Lookup.Fresh
+    }
+}
+
+test "expired answers are stale only when allowed and not too old" {
+    provide { std.sys.Random.Fixed } {
+        let c = Cache.new(10)?
+        let (q, raw) = q_for("s.test", 1)?
+        c.insert(cache_key(q), answer_for(q, 60), 60, 60, 0)
+        let out = std.bytes.Bytes.new()
+        let t = 61_000_000_000
+        assert c.answer(cache_key(q), q, raw, 512, t, false, mut out) == Lookup.Miss
+        assert c.answer(cache_key(q), q, raw, 512, t, true, mut out) == Lookup.Stale
+        let a = gauze.dns.parse_answer(out)?
+        assert a.answers[0].ttl == STALE_TTL
+        let late = (60 + STALE_MAX_S + 1) * 1_000_000_000
+        assert c.answer(cache_key(q), q, raw, 512, late, true, mut out) == Lookup.Miss
+    }
+}
+
+test "cache keys separate type, class, DO and CD" {
+    let (q1, _) = q_for("k.test", 1)?
+    let (q2, _) = q_for("k.test", 28)?
+    assert cache_key(q1) != cache_key(q2)
+    let b = std.bytes.Bytes.new()
+    build_query(7, "k.test", 1, true, false, mut b)?
+    let q3 = gauze.dns.parse_query(b)?
+    assert cache_key(q3) != cache_key(q1)
+    build_query(7, "k.test", 1, false, true, mut b)?
+    let q4 = gauze.dns.parse_query(b)?
+    assert q4.cd && cache_key(q4) != cache_key(q1)
+}
+
+test "cache TTLs are clamped, errors are not cached" {
+    let (q, _) = q_for("t.test", 1)?
+    let a = gauze.dns.parse_answer(answer_for(q, 5))?
+    assert cache_ttl(a, 30, 3600) == 30
+    let b = gauze.dns.parse_answer(answer_for(q, 999999))?
+    assert cache_ttl(b, 0, 86400) == 86400
+    let out = std.bytes.Bytes.new()
+    gauze.dns.write_rcode(q, gauze.dns.RCODE_SERVFAIL, mut out)
+    assert cache_ttl(gauze.dns.parse_answer(out)?, 0, 86400) == 0
+    gauze.dns.write_blocked(q, gauze.dns.BlockStyle.NxDomain, 7200, mut out)
+    assert cache_ttl(gauze.dns.parse_answer(out)?, 0, 86400) == NEGATIVE_MAX_TTL
+}
+
+test "private names are recognised" {
+    assert is_private_name("printer", "")
+    assert is_private_name("printer.local", "")
+    assert is_private_name("tv.home.arpa", "")
+    assert is_private_name("nas.home", "home")
+    assert !is_private_name("nas.home", "")
+    assert is_private_name("1.1.168.192.in-addr.arpa", "")
+    assert is_private_name("4.3.2.10.in-addr.arpa", "")
+    assert is_private_name("1.0.20.172.in-addr.arpa", "")
+    assert !is_private_name("1.0.40.172.in-addr.arpa", "")
+    assert !is_private_name("8.8.8.8.in-addr.arpa", "")
+    assert is_private_name("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa", "")
+    assert !is_private_name("example.com", "")
+    assert !is_private_name("", "")
+    assert !is_private_name("localnews.com", "")
+}
+
+test "build_query sets DO and CD" {
+    let b = std.bytes.Bytes.new()
+    build_query(0xbeef, "x.test", 1, true, true, mut b)?
+    let q = gauze.dns.parse_query(b)?
+    assert q.id == 0xbeef && q.cd
+    assert q.edns is .Some(e) && e.do_bit
+}
+
+test "check_answer rejects mismatched IDs and questions" {
+    let (q, _) = q_for("c.test", 1)?
+    let a = answer_for(q, 60)
+    assert check_answer(a, 7, "c.test", 1).is_some()
+    assert check_answer(a, 8, "c.test", 1).is_none()
+    assert check_answer(a, 7, "d.test", 1).is_none()
+    assert check_answer(a, 7, "c.test", 28).is_none()
+    let junk: Vec<u8> = [1, 2, 3]
+    assert check_answer(junk, 7, "c.test", 1).is_none()
+    // Same question in class CH (the class field sits just before the answer section).
+    let ch = std.bytes.Bytes.new()
+    ch.push_bytes(a)
+    let qend = 12 + 8 + 4
+    ch.set(qend - 1, 3)
+    assert check_answer(ch, 7, "c.test", 1).is_none()
+    // Upper case from the upstream still matches.
+    let up = std.bytes.Bytes.new()
+    up.push_bytes(a)
+    up.set(13, 'C')
+    assert check_answer(up, 7, "c.test", 1).is_some()
+}
+
+test "upstream addresses parse with default ports" {
+    let a = parse_upstream_addr("1.1.1.1", gauze.config.UpstreamKind.Tls)?
+    assert a.port() == 853
+    let b = parse_upstream_addr("9.9.9.9:5353", gauze.config.UpstreamKind.Plain)?
+    assert b.port() == 5353
+    let c = parse_upstream_addr("2606:4700::1111", gauze.config.UpstreamKind.Https)?
+    assert c.port() == 443 && c.is_v6()
+    let ups = targets_from([gauze.config.Upstream { name: "x", kind: gauze.config.UpstreamKind.Plain, addr: "not an ip" }])
+    assert ups.is_empty()
+}
+
+test "HTTP heads parse, incomplete ones wait, hostile ones fail" {
+    let h = parse_http_head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")?
+    assert h is .Some(x) && x.status == 200 && x.content_length == .Some(5) && x.close && x.head_len == 57
+    assert parse_http_head("HTTP/1.1 200 OK\r\nContent-Le")?.is_none()
+    let r = try parse_http_head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")
+    assert r.is_err()
+    let r2 = try parse_http_head("SSH-2.0-OpenSSH\r\n\r\n")
+    assert r2.is_err()
+    let g = parse_http_head("HTTP/1.1 302 Found\r\nlocation: /new\r\ntransfer-encoding: chunked\r\n\r\n")?
+    assert g is .Some(y) && y.status == 302 && y.location == "/new" && y.chunked
+    let big = std.bytes.Bytes.new()
+    big.push_str("HTTP/1.1 200 OK\r\n")
+    for _ in 0..2000 { big.push_str("X-Pad: 12345\r\n") }
+    let r3 = try parse_http_head(big)
+    assert r3.is_err()
+}
+
+test "chunked bodies decode, partial ones wait, oversize ones fail" {
+    let body = std.bytes.Bytes.new()
+    let t = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n"
+    assert dechunk(t, 0, 100, mut body)? == .Some(t.len())
+    assert body.to_str()? == "Wikipedia"
+    assert dechunk("4\r\nWi", 0, 100, mut body)?.is_none()
+    let r = try dechunk("ffffffff\r\n", 0, 100, mut body)
+    assert r.is_err()
+    let r2 = try dechunk("zz\r\n", 0, 100, mut body)
+    assert r2.is_err()
+}
+
+test "URLs split and redirects resolve" {
+    let u = parse_url("https://Example.com/lists/ads.txt?x=1#frag")?
+    assert u.tls && u.host == "example.com" && u.port == 443 && u.target == "/lists/ads.txt?x=1"
+    let v = parse_url("http://10.0.0.1:8080")?
+    assert !v.tls && v.port == 8080 && v.target == "/"
+    let w = parse_url("https://[2606:4700::1111]:8443/x")?
+    assert w.host == "2606:4700::1111" && w.port == 8443
+    assert (try parse_url("ftp://x/y")).is_err()
+    assert (try parse_url("https://user@host/")).is_err()
+    assert (try parse_url("https://host:99999/")).is_err()
+    assert join_location(u, "/b.txt") == "https://example.com/b.txt"
+    assert join_location(u, "c.txt") == "https://example.com/lists/c.txt"
+    assert join_location(u, "https://cdn.test/d") == "https://cdn.test/d"
+    assert join_location(v, "/e") == "http://10.0.0.1:8080/e"
+}
+
+test "bump_top keeps the heavy hitters within its bound" {
+    let m: Map<str, u64> = Map.new()
+    for _ in 0..5 { bump_top(mut m, "heavy", 3) }
+    bump_top(mut m, "a", 3)
+    bump_top(mut m, "b", 3)
+    bump_top(mut m, "c", 3)
+    assert m.len() == 3
+    assert m.get_cloned_str("heavy") == .Some(5)
+    assert m.get_cloned_str("c") == .Some(2)
+}
+
+test "client addresses print and map IPv4-in-IPv6" {
+    let a = std.sys.SocketAddr.parse("[::ffff:192.168.1.9]:53")?
+    assert addr_bytes(a) == [192, 168, 1, 9]
+    assert addr_text(a) == "192.168.1.9"
+    let b = std.sys.SocketAddr.parse("[fe80::1]:53")?
+    assert addr_bytes(b).len() == 16
+    assert tag_bit(gauze.filter.TAG_ADS) == std.u64.trailing_zeros(gauze.filter.TAG_ADS)
+    assert tag_bit(0) == 64
+}
+
+test "block styles read from the settings" {
+    assert block_style_of("nxdomain") == gauze.dns.BlockStyle.NxDomain
+    assert block_style_of("NullIP") == gauze.dns.BlockStyle.NullIp
+    assert block_style_of("refused") == gauze.dns.BlockStyle.Refused
+    assert block_style_of("bogus") == gauze.dns.BlockStyle.NxDomain
+}
+
+test "the per-minute ring zeroes the minutes it skips" {
+    let l = Live.new(gauze.config.defaults(), 0)
+    record(mut l, Done { client: std.sys.SocketAddr.localhost(1), name: "a", qtype: 1, outcome: gauze.policy.Outcome.Forwarded, reason: gauze.policy.Reason.None, profile: 0, latency_us: 10, rcode: 0 }, 0)
+    assert l.stats.minutes[0] == 1
+    // A day later the old count is gone.
+    record(mut l, Done { client: std.sys.SocketAddr.localhost(1), name: "a", qtype: 1, outcome: gauze.policy.Outcome.Forwarded, reason: gauze.policy.Reason.None, profile: 0, latency_us: 10, rcode: 0 }, 86_400_000 + 60_000)
+    assert l.stats.minutes[0] == 0 && l.stats.minutes[1] == 1
+    assert l.stats.total == 2 && l.stats.latency_sum_us == 20
+    let c = l.clients.get_cloned_str("127.0.0.1") ?? ClientStats.new(0)
+    assert c.queries == 2 && c.slots[(86460 / 600) % CLIENT_SLOTS] == 1 && c.slots[1] == 0
+}
+
+test "the recent ring stays bounded" {
+    let l = Live.new(gauze.config.defaults(), 0)
+    for i in 0..(RECENT_MAX + 10) {
+        record(mut l, Done { client: std.sys.SocketAddr.localhost(1), name: "n", qtype: 1, outcome: gauze.policy.Outcome.Forwarded, reason: gauze.policy.Reason.None, profile: 0, latency_us: 1, rcode: 0 }, i)
+    }
+    assert l.recent.len() <= RECENT_MAX && l.recent.len() > RECENT_MAX - RECENT_DROP
+    let n = l.recent.len()
+    assert l.recent[n - 1].unix_ms == RECENT_MAX + 9
+}
+
+test "rebinding ranges" {
+    let bad: Vec<Vec<u8>> = [[0, 0, 0, 0], [0, 1, 2, 3], [10, 9, 8, 7], [127, 0, 0, 1], [169, 254, 1, 1], [172, 16, 0, 1], [172, 31, 255, 255], [192, 168, 0, 1], [100, 64, 0, 1], [100, 127, 255, 255]]
+    for a in bad { assert is_rebind_addr(a) }
+    let good: Vec<Vec<u8>> = [[1, 1, 1, 1], [172, 15, 0, 1], [172, 32, 0, 1], [100, 63, 0, 1], [100, 128, 0, 1], [192, 169, 0, 1], [169, 253, 0, 1], [8, 8, 8, 8]]
+    for a in good { assert !is_rebind_addr(a) }
+    let z: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert is_rebind_addr(z)
+    let one: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert is_rebind_addr(one)
+    let ula: Vec<u8> = [0xfc, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert is_rebind_addr(ula)
+    let ll: Vec<u8> = [0xfe, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert is_rebind_addr(ll)
+    let site: Vec<u8> = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert !is_rebind_addr(site)
+    let mapped: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1]
+    assert is_rebind_addr(mapped)
+    let mapped_pub: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8]
+    assert !is_rebind_addr(mapped_pub)
+    let g: Vec<u8> = [0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]
+    assert !is_rebind_addr(g)
+}
+
+test "name_under matches whole labels" {
+    assert name_under("plex.direct", "plex.direct")
+    assert name_under("a.b.plex.direct", "plex.direct")
+    assert !name_under("myplex.direct", "plex.direct")
+    assert !name_under("direct", "plex.direct")
+    assert !name_under("x.test", "")
+}
+
+test "home clients" {
+    let me: Vec<Vec<u8>> = [[81, 2, 3, 4], [0x2a, 0x00, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5]]
+    let near: Vec<u8> = [81, 2, 3, 200]
+    let far: Vec<u8> = [81, 2, 4, 1]
+    assert is_home_client(near, me, []) && !is_home_client(far, me, [])
+    let lan: Vec<u8> = [192, 168, 0, 9]
+    assert is_home_client(lan, [], [])
+    let v6: Vec<u8> = [0x2a, 0x00, 0, 0, 0, 0, 0, 1, 0xde, 0xad, 0, 0, 0, 0, 0, 1]
+    assert is_home_client(v6, me, [])
+    let pub6: Vec<u8> = [0x2a, 0x00, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert !is_home_client(pub6, me, [])
+    // A /56 the app learned from the router covers pub6.
+    let net = HomeNet.of(pub6, 56) ?? HomeNet.of([0, 0, 0, 0], 32) ?? HomeNet { addr: [0; 16], len: 4, prefix: 32 }
+    assert is_home_client(pub6, me, [net])
+    let wide: Vec<u8> = [0x2a, 0x00, 0, 0, 0, 0, 0, 0x99, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert is_home_client(wide, [], [net])
+    let other: Vec<u8> = [0x2a, 0x00, 0, 0, 0, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert !is_home_client(other, [], [net])
+    let v4net = HomeNet.of([81, 2, 0, 0], 20) ?? net
+    let in4: Vec<u8> = [81, 2, 15, 9]
+    let out4: Vec<u8> = [81, 2, 16, 9]
+    assert is_home_client(in4, [], [v4net]) && !is_home_client(out4, [], [v4net])
+    assert HomeNet.of([1, 2, 3], 8).is_none() && HomeNet.of([1, 2, 3, 4], 33).is_none()
+}
+
+test "HTTPS / SVCB alias targets are read and checked" {
+    // priority 0, "cdn.Ads.example", no params
+    let rd: Vec<u8> = [0, 0, 3, 'c', 'd', 'n', 3, 'A', 'd', 's', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0]
+    assert svcb_target(rd) == "cdn.ads.example"
+    let root: Vec<u8> = [0, 1, 0, 0, 1, 0, 3, 2, 'h', '2']
+    assert svcb_target(root) == ""
+    let bad: Vec<u8> = [0, 0, 3, 'c', '.', 'x', 0]
+    assert svcb_target(bad) == ""
+    let cut: Vec<u8> = [0, 0, 9, 'c']
+    assert svcb_target(cut) == ""
+    let recs = [
+        gauze.dns.Record { name: "a.test", rtype: gauze.dns.TYPE_HTTPS, class: 1, ttl: 1, rdata: rd.clone(), target: "" }
+        gauze.dns.Record { name: "a.test", rtype: gauze.dns.TYPE_CNAME, class: 1, ttl: 1, rdata: [], target: "B.test" }
+    ]
+    assert chain_targets(recs) == ["cdn.ads.example", "b.test"]
+}
+
+priv fn rec(n: str, t: u16, target: str) -> gauze.dns.Record {
+    gauze.dns.Record { name: n.clone(), rtype: t, class: 1, ttl: 1, rdata: [1, 2, 3, 4], target: target.clone() }
+}
+
+test "chain_records follows the CNAME chain only" {
+    let recs = [
+        rec("other.test", gauze.dns.TYPE_A, "")
+        rec("b.test", gauze.dns.TYPE_A, "")
+        rec("A.test", gauze.dns.TYPE_CNAME, "b.test")
+        rec("a.test", gauze.dns.TYPE_MX, "")
+    ]
+    let got = chain_records(recs, "a.test", gauze.dns.TYPE_A)
+    assert got.len() == 2 && got[0].name == "b.test" && got[1].rtype == gauze.dns.TYPE_CNAME
+    // Loops stop.
+    let looped = [rec("x.test", gauze.dns.TYPE_CNAME, "y.test"), rec("y.test", gauze.dns.TYPE_CNAME, "x.test")]
+    assert chain_records(looped, "x.test", gauze.dns.TYPE_A).len() == 2
+}
+
+test "REVIEW dechunk_more decodes each byte once however the body arrives" {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..4096 { chunk.push_byte('a') }
+    let body = std.bytes.Bytes.new()
+    let st = Dechunk { at: 0, in_trailers: false }
+    // 8 MB body in 4 KB chunks, delivered 16 KB at a time.
+    for i in 0..2048u64 {
+        buf.push_str("1000\r\n")
+        buf.push_bytes(chunk)
+        buf.push_str("\r\n")
+        if i % 4 == 3 {
+            let r = dechunk_more(buf, mut st, 268435456, mut body)?
+            assert r.is_none()
+            // Everything delivered so far is decoded and won't be looked at again.
+            assert st.at == buf.len() && body.len() == (i + 1) * 4096
+        }
+    }
+    // A chunk split mid-way waits without decoding part of it.
+    buf.push_str("10\r\nabc")
+    assert dechunk_more(buf, mut st, 268435456, mut body)?.is_none()
+    assert body.len() == 2048 * 4096
+    buf.push_str("defghijklmnop\r\n0\r\nX-T: 1\r\n")
+    assert dechunk_more(buf, mut st, 268435456, mut body)?.is_none() && st.in_trailers
+    buf.push_str("\r\n")
+    assert dechunk_more(buf, mut st, 268435456, mut body)? == .Some(buf.len())
+    assert body.len() == 2048 * 4096 + 16
+}
+
+test "cap_ttls lowers record TTLs and leaves OPT alone" {
+    let b = std.bytes.Bytes.new()
+    build_query(7, "c.test", 1, true, false, mut b)?
+    let q = gauze.dns.parse_query(b)?
+    let out = std.bytes.Bytes.new()
+    gauze.dns.write_addrs(q, [[1, 2, 3, 4], [5, 6, 7, 8]], 999999, mut out)
+    cap_ttls(mut out, 300)
+    let a = gauze.dns.parse_answer(out)?
+    assert a.answers.len() == 2 && a.answers[0].ttl == 300 && a.answers[1].ttl == 300 && a.has_opt
+    gauze.dns.write_addrs(q, [[1, 2, 3, 4]], 60, mut out)
+    cap_ttls(mut out, 300)
+    assert gauze.dns.parse_answer(out)?.answers[0].ttl == 60
+    let junk = std.bytes.Bytes.new()
+    junk.push_bytes([0, 1, 0, 0, 0, 1, 0, 9, 0, 0, 0, 0, 63])
+    cap_ttls(mut junk, 1)
+}
+
+test "name_hash tells names apart" {
+    assert name_hash("a.test") != name_hash("b.test")
+    assert name_hash("a.test") == name_hash("a.test")
+}

@@ -1,0 +1,876 @@
+/// Settings, block list subscriptions and the first-run setup wizard.
+namespace gauze.web
+
+@derive(std.Json)
+pub struct UpstreamJ {
+    pub name: str
+    pub kind: str
+    pub addr: str
+    pub host: str
+    pub path: str
+}
+
+@derive(std.Json)
+pub struct DhcpJ {
+    pub enabled: bool
+    pub interface: str
+    pub range_start: str
+    pub range_end: str
+    pub netmask: str
+    pub router: str
+    pub lease_secs: u64
+    pub domain: str
+    pub statics: Vec<DhcpStaticJ>
+}
+
+@derive(std.Json)
+pub struct SettingsJ {
+    pub upstreams: Vec<UpstreamJ>
+    pub log_mode: str
+    pub log_days: u64
+    pub block_style: str
+    pub blocked_ttl: u64
+    pub cache_entries: u64
+    pub default_profile: str
+    pub local_name: str
+    pub dns_listen: Vec<str>
+    pub web_listen: str
+    pub timezone: str
+    pub weekly_report: bool
+    pub allow: Vec<str>
+    pub block: Vec<str>
+    pub dhcp: DhcpJ
+    pub restart_needed: bool
+}
+
+@derive(std.Json)
+pub struct ListJ {
+    pub id: str
+    pub name: str
+    pub url: str
+    pub enabled: bool
+    pub categories: Vec<str>
+    pub custom: bool
+    pub updated: u64
+    pub entries: u64
+    pub last_error: str
+    pub description: str
+}
+
+@derive(std.Json)
+pub struct CatalogJ {
+    pub id: str
+    pub name: str
+    pub categories: Vec<str>
+    pub default_on: bool
+    pub subscribed: bool
+    pub description: str
+}
+
+@derive(std.Json)
+pub struct ListsJ {
+    pub entries: u64
+    pub updating: bool
+    pub lists: Vec<ListJ>
+    pub catalog: Vec<CatalogJ>
+}
+
+@derive(std.Json)
+pub struct DetectJ {
+    pub addresses: Vec<str>
+    pub primary: str
+    pub gateway_guess: str
+    pub dashboard_url: str
+    pub dns_reached: bool
+    pub dns_detail: str
+    /// Whether `/api/setup/finish` needs the setup code from this caller.
+    pub setup_code_required: bool
+    /// Clients seen so far (first-time setup only), for the wizard's who's-who step.
+    pub devices: Vec<SetupDeviceJ>
+}
+
+@derive(std.Json)
+pub struct SetupDeviceJ {
+    pub id: str
+    pub name: str
+    pub ips: Vec<str>
+}
+
+/// Longest the setup page waits for the DNS self-test (the server is single-threaded).
+pub const PROBE_MS: u64 = 200
+
+pub fn log_mode_text(m: gauze.config.LogMode) -> str {
+    match m {
+        .Off => "off",
+        .Memory => "memory",
+        .Anonymous => "anonymous",
+        .Full => "full",
+    }
+}
+
+pub fn log_mode_of(s: str) -> Option<gauze.config.LogMode> {
+    if s == "off" { .Some(.Off) } else if s == "memory" { .Some(.Memory) } else if s == "anonymous" { .Some(.Anonymous) } else if s == "full" { .Some(.Full) } else { .None }
+}
+
+pub fn upstream_kind_text(k: gauze.config.UpstreamKind) -> str {
+    match k {
+        .Plain => "plain",
+        .Tls => "tls",
+        .Https => "https",
+    }
+}
+
+pub fn upstream_kind_of(s: str) -> Option<gauze.config.UpstreamKind> {
+    if s == "plain" { .Some(.Plain) } else if s == "tls" { .Some(.Tls) } else if s == "https" { .Some(.Https) } else { .None }
+}
+
+pub fn settings_json(s: gauze.config.Settings, restart: bool) -> SettingsJ {
+    let ups: Vec<UpstreamJ> = []
+    for u in s.upstreams {
+        ups.push(UpstreamJ { name: u.name.clone(), kind: upstream_kind_text(u.kind), addr: u.addr.clone(), host: u.host.clone(), path: u.path.clone() })
+    }
+    SettingsJ {
+        upstreams: ups
+        log_mode: log_mode_text(s.log_mode)
+        log_days: s.log_days
+        block_style: s.block_style.clone()
+        blocked_ttl: s.blocked_ttl.to_u64()
+        cache_entries: s.cache_entries
+        default_profile: s.default_profile.clone()
+        local_name: s.local_name.clone()
+        dns_listen: s.dns_listen.clone()
+        web_listen: s.web_listen.clone()
+        timezone: s.timezone.clone()
+        weekly_report: s.weekly_report
+        allow: s.allow.clone()
+        block: s.block.clone()
+        dhcp: DhcpJ { enabled: s.dhcp.enabled, interface: s.dhcp.interface.clone(), range_start: s.dhcp.range_start.clone(), range_end: s.dhcp.range_end.clone(), netmask: s.dhcp.netmask.clone(), router: s.dhcp.router.clone(), lease_secs: s.dhcp.lease_secs.to_u64(), domain: s.dhcp.domain.clone(), statics: statics_json(s).statics }
+        restart_needed: restart
+    }
+}
+
+pub fn get_settings(live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let s = Shared.with_mutex(live) { mut l => l.settings.clone() }
+    json_response(200, std.json.encode(settings_json(s, false)))
+}
+
+/// Whether `a` is `ip:port` with a port.
+priv fn is_socket_addr(a: str) -> bool {
+    try {
+        let _ = std.sys.SocketAddr.parse(a)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Whether `a` is a bare IPv4 address.
+priv fn is_ipv4(a: str) -> bool {
+    try {
+        let _ = std.sys.Ipv4Addr.parse(a)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// A DoH path: starts with `/`, at most 128 bytes, printable ASCII without spaces.
+pub fn doh_path_ok(p: str) -> bool {
+    if !p.starts_with("/") || p.len() > 128 {
+        return false
+    }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c <= 32 || c >= 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies the fields present in settings JSON `c` to `s`. Returns whether a restart is needed.
+pub fn edit_settings(mut s: gauze.config.Settings, c: std.json.Cursor) -> Result<bool, Fault> fails { std.json.Bad } {
+    let restart = false
+    if c.opt_field("upstreams")? is .Some(a) {
+        let out: Vec<gauze.config.Upstream> = []
+        let arr = a
+        loop {
+            let .Some(el) = arr.next_elem()? else { break }
+            if out.len() >= 8 {
+                return .Err(field_fault("upstreams", "Eight upstream resolvers at most."))
+            }
+            let name = match clean_name("upstreams", el.opt_str("name")? ?? "") {
+                .Ok(n) => n,
+                .Err(f) => return .Err(f),
+            }
+            let kt = el.opt_str("kind")? ?? "tls"
+            let .Some(kind) = upstream_kind_of(kt) else { return .Err(field_fault("upstreams", "An upstream's kind is plain, tls or https.")) }
+            let addr = el.opt_str("addr")? ?? ""
+            if !is_socket_addr(addr) {
+                return .Err(field_fault("upstreams", "\"$addr\" isn't an address with a port, like 1.1.1.1:853."))
+            }
+            let host_raw = el.opt_str("host")? ?? ""
+            let host = if host_raw.is_empty() { "" } else {
+                match normalize_name(host_raw) {
+                    .Some(h) => h,
+                    .None => return .Err(field_fault("upstreams", "\"$host_raw\" isn't a server name.")),
+                }
+            }
+            if kind != gauze.config.UpstreamKind.Plain && host.is_empty() {
+                return .Err(field_fault("upstreams", "Encrypted upstreams need the server's name (like cloudflare-dns.com)."))
+            }
+            let path = el.opt_str("path")? ?? "/dns-query"
+            if !doh_path_ok(path) {
+                return .Err(field_fault("upstreams", "The DoH path must start with / and have no spaces (128 characters at most)."))
+            }
+            out.push(gauze.config.Upstream { name, kind, addr, host, path })
+        }
+        if out.is_empty() {
+            return .Err(field_fault("upstreams", "Gauze needs at least one upstream resolver."))
+        }
+        s.upstreams = out
+    }
+    if c.opt_str("log_mode")? is .Some(m) {
+        match log_mode_of(m) {
+            .Some(v) => { s.log_mode = v },
+            .None => return .Err(field_fault("log_mode", "Log mode is off, memory, anonymous or full.")),
+        }
+    }
+    if c.opt_u64("log_days")? is .Some(d) {
+        if d < 1 || d > 365 {
+            return .Err(field_fault("log_days", "Keep logs for between 1 and 365 days."))
+        }
+        s.log_days = d
+    }
+    if c.opt_str("block_style")? is .Some(b) {
+        if b != "nxdomain" && b != "zero" {
+            return .Err(field_fault("block_style", "Block style is nxdomain or zero."))
+        }
+        s.block_style = b
+    }
+    if c.opt_u64("blocked_ttl")? is .Some(t) {
+        if t > 86400 {
+            return .Err(field_fault("blocked_ttl", "The blocked answer TTL is at most 86400 seconds."))
+        }
+        s.blocked_ttl = t.to_u32()
+    }
+    if c.opt_u64("cache_entries")? is .Some(n) {
+        if n > 1000000 {
+            return .Err(field_fault("cache_entries", "The cache holds at most 1,000,000 answers."))
+        }
+        s.cache_entries = n
+    }
+    if c.opt_str("default_profile")? is .Some(p) {
+        if profile_index(s, p) is .None {
+            return .Err(field_fault("default_profile", "There's no profile called \"$p\"."))
+        }
+        s.default_profile = p
+    }
+    if c.opt_str("local_name")? is .Some(n) {
+        match normalize_name(n) {
+            .Some(v) => { s.local_name = v },
+            .None => {
+                // Single-label local names (like "gauze") are fine too.
+                let lower = std.text.ascii_lower_str(n.trim())
+                if is_slug(lower) {
+                    s.local_name = lower
+                } else {
+                    return .Err(field_fault("local_name", "That isn't a usable name for Gauze."))
+                }
+            },
+        }
+    }
+    if c.opt_field("dns_listen")? is .Some(a) {
+        let v = str_array(a, 8)?
+        if v.is_empty() || v.len() > 8 {
+            return .Err(field_fault("dns_listen", "Give between 1 and 8 DNS listen addresses."))
+        }
+        for x in v {
+            if !is_socket_addr(x) {
+                return .Err(field_fault("dns_listen", "\"$x\" isn't an address with a port, like 0.0.0.0:53."))
+            }
+        }
+        if v != s.dns_listen {
+            restart = true
+        }
+        s.dns_listen = v
+    }
+    if c.opt_str("web_listen")? is .Some(w) {
+        if !is_socket_addr(w) {
+            return .Err(field_fault("web_listen", "\"$w\" isn't an address with a port, like 0.0.0.0:80."))
+        }
+        if w != s.web_listen {
+            restart = true
+        }
+        s.web_listen = w
+    }
+    if c.opt_str("timezone")? is .Some(t) {
+        if t.len() > 64 {
+            return .Err(field_fault("timezone", "That time zone name is too long."))
+        }
+        s.timezone = t
+    }
+    if c.opt_bool("weekly_report")? is .Some(v) {
+        s.weekly_report = v
+    }
+    if c.opt_field("allow")? is .Some(a) {
+        match name_list("allow", str_array(a)?) {
+            .Ok(v) => { s.allow = v },
+            .Err(f) => return .Err(f),
+        }
+    }
+    if c.opt_field("block")? is .Some(a) {
+        match name_list("block", str_array(a)?) {
+            .Ok(v) => { s.block = v },
+            .Err(f) => return .Err(f),
+        }
+    }
+    if c.opt_field("dhcp")? is .Some(d) {
+        if d.opt_bool("enabled")? is .Some(v) {
+            s.dhcp.enabled = v
+        }
+        if d.opt_str("interface")? is .Some(v) {
+            if v.len() > 32 {
+                return .Err(field_fault("dhcp", "That interface name is too long."))
+            }
+            s.dhcp.interface = v
+        }
+        if d.opt_str("range_start")? is .Some(v) {
+            if !v.is_empty() && !is_ipv4(v) {
+                return .Err(field_fault("dhcp", "\"$v\" isn't an IPv4 address."))
+            }
+            s.dhcp.range_start = v
+        }
+        if d.opt_str("range_end")? is .Some(v) {
+            if !v.is_empty() && !is_ipv4(v) {
+                return .Err(field_fault("dhcp", "\"$v\" isn't an IPv4 address."))
+            }
+            s.dhcp.range_end = v
+        }
+        if d.opt_str("netmask")? is .Some(v) {
+            if !is_ipv4(v) {
+                return .Err(field_fault("dhcp", "\"$v\" isn't a netmask."))
+            }
+            s.dhcp.netmask = v
+        }
+        if d.opt_str("router")? is .Some(v) {
+            if !v.is_empty() && !is_ipv4(v) {
+                return .Err(field_fault("dhcp", "\"$v\" isn't an IPv4 address."))
+            }
+            s.dhcp.router = v
+        }
+        if d.opt_u64("lease_secs")? is .Some(v) {
+            if v < 120 || v > 604800 {
+                return .Err(field_fault("dhcp", "Leases last between 2 minutes and a week."))
+            }
+            s.dhcp.lease_secs = v.to_u32()
+        }
+        if d.opt_str("domain")? is .Some(v) {
+            if !is_slug(v) {
+                return .Err(field_fault("dhcp", "The local domain is one word, like home."))
+            }
+            s.dhcp.domain = v
+        }
+    }
+    .Ok(restart)
+}
+
+pub fn put_settings(req: Request, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let restart = false
+    let after = gauze.config.defaults()
+    let outcome: Result<Option<Fault>, std.json.Bad> = try {
+        .Ok(update(live) { mut s =>
+            match edit_settings(mut s, c)? {
+                .Err(f) => Option<Fault>.Some(f),
+                .Ok(r) => {
+                    restart = r
+                    after = s.clone()
+                    .None
+                },
+            }
+        }?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Err(e) => bad_field(e),
+        .Ok(.Some(f)) => fault_response(f),
+        .Ok(.None) => json_response(200, std.json.encode(settings_json(after, restart))),
+    }
+}
+
+/// The lists page from a snapshot of settings and the index size.
+pub fn lists_json(s: gauze.config.Settings, entries: u64, updating: bool) -> ListsJ {
+    let cat = gauze.filter.catalog()
+    let lists: Vec<ListJ> = []
+    for x in s.lists {
+        let desc = loop (i: u64 = 0) {
+            if i >= cat.len() {
+                break ""
+            }
+            if cat[i].id == x.id {
+                break cat[i].description.clone()
+            }
+            continue(i + 1)
+        }
+        let custom = !cat.any({ k => k.id == x.id })
+        lists.push(ListJ { id: x.id.clone(), name: x.name.clone(), url: x.url.clone(), enabled: x.enabled, categories: category_ids(x.tags), custom, updated: x.updated, entries: x.entries, last_error: x.last_error.clone(), description: desc })
+    }
+    let catalog: Vec<CatalogJ> = []
+    for k in cat {
+        let subscribed = s.lists.any({ x => x.id == k.id && x.enabled })
+        catalog.push(CatalogJ { id: k.id.clone(), name: k.name.clone(), categories: category_ids(k.tags), default_on: k.default_on, subscribed, description: k.description.clone() })
+    }
+    ListsJ { entries, updating, lists, catalog }
+}
+
+pub fn get_lists(live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let j = Shared.with_mutex(live) { mut l => lists_json(l.settings, l.index.entries, l.lists_dirty) }
+    json_response(200, std.json.encode(j))
+}
+
+/// Replaces `s.lists` from the `lists` array in `c`.
+pub fn edit_lists(mut s: gauze.config.Settings, c: std.json.Cursor) -> Option<Fault> fails { std.json.Bad } {
+    let .Some(a) = c.opt_field("lists")? else { return .Some(field_fault("lists", "Send the lists as an array.")) }
+    let cat = gauze.filter.catalog()
+    let out: Vec<gauze.config.ListSub> = []
+    let arr = a
+    loop {
+        let .Some(el) = arr.next_elem()? else { break }
+        if out.len() >= 64 {
+            return .Some(field_fault("lists", "64 lists at most."))
+        }
+        let id = el.opt_str("id")? ?? ""
+        let enabled = el.opt_bool("enabled")? ?? true
+        let from_cat = loop (i: u64 = 0) {
+            if i >= cat.len() {
+                break Option<u64>.None
+            }
+            if cat[i].id == id {
+                break .Some(i)
+            }
+            continue(i + 1)
+        }
+        if from_cat is .Some(i) {
+            let k = cat[i]
+            // Keep download state from the existing subscription.
+            let old = loop (j: u64 = 0) {
+                if j >= s.lists.len() {
+                    break Option<u64>.None
+                }
+                if s.lists[j].id == id {
+                    break .Some(j)
+                }
+                continue(j + 1)
+            }
+            let sub = gauze.config.ListSub { id: k.id.clone(), name: k.name.clone(), url: k.url.clone(), enabled, tags: k.tags }
+            if old is .Some(j) {
+                sub.updated = s.lists[j].updated
+                sub.entries = s.lists[j].entries
+                sub.last_error = s.lists[j].last_error.clone()
+            }
+            if out.any({ x => x.id == sub.id }) {
+                return .Some(field_fault("lists", "\"$id\" is in the list twice."))
+            }
+            out.push(sub)
+            continue
+        }
+        let name = match clean_name("lists", el.opt_str("name")? ?? "") {
+            .Ok(n) => n,
+            .Err(f) => return .Some(f),
+        }
+        let url = (el.opt_str("url")? ?? "").trim()
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 || url.contains(" ") {
+            return .Some(field_fault("lists", "A list's address must start with https:// or http://."))
+        }
+        let tags: u64 = gauze.filter.TAG_ADS
+        if el.opt_field("categories")? is .Some(ca) {
+            match category_mask(str_array(ca, 64)?) {
+                .Some(m) => {
+                    if m != 0 {
+                        tags = m
+                    }
+                },
+                .None => return .Some(field_fault("lists", "Unknown category for \"$name\".")),
+            }
+        }
+        let new_id = if is_slug(id) && !id.is_empty() { id } else { "custom-${slugify(name)}" }
+        let unique = new_id.clone()
+        let k: u64 = 2
+        while out.any({ x => x.id == unique }) {
+            unique = "$new_id-$k"
+            k += 1
+        }
+        let sub = gauze.config.ListSub { id: unique, name, url, enabled, tags }
+        for old in s.lists {
+            if old.id == sub.id && old.url == sub.url {
+                sub.updated = old.updated
+                sub.entries = old.entries
+                sub.last_error = old.last_error.clone()
+            }
+        }
+        out.push(sub)
+    }
+    s.lists = out
+    .None
+}
+
+pub fn put_lists(req: Request, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let outcome: Result<Result<ListsJ, Fault>, std.json.Bad> = try {
+        let refused = update(live) { mut s => edit_lists(mut s, c)? }?
+        .Ok(match refused {
+            .Some(f) => Result<ListsJ, Fault>.Err(f),
+            .None => .Ok(Shared.with_mutex(live) { mut l =>
+                l.lists_dirty = true
+                lists_json(l.settings, l.index.entries, true)
+            }),
+        })
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Err(e) => bad_field(e),
+        .Ok(.Err(f)) => fault_response(f),
+        .Ok(.Ok(j)) => json_response(200, std.json.encode(j)),
+    }
+}
+
+/// Is `ip` (dotted IPv4) a private or link-local LAN address?
+pub fn is_lan_v4(ip: str) -> bool {
+    ip.starts_with("10.") || ip.starts_with("192.168.") || ip.starts_with("169.254.") || (ip.starts_with("172.") && {
+        let parts = ip.split(".")
+        let second = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+        second >= 16 && second <= 31
+    })
+}
+
+/// `x.y.z.1` for `x.y.z.w`.
+pub fn gateway_guess(ip: str) -> str {
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return ""
+    }
+    "${parts[0]}.${parts[1]}.${parts[2]}.1"
+}
+
+/// The DNS port Gauze listens on (from the first `dns_listen`), 53 by default.
+pub fn dns_port(s: gauze.config.Settings) -> u16 {
+    for a in s.dns_listen {
+        let p: u16 = try { std.sys.SocketAddr.parse(a)?.port() } catch { std.Malformed { .. } => 0 }
+        if p != 0 {
+            return p
+        }
+    }
+    53
+}
+
+/// A DNS query for `gauze.home`-style `name`, type A, with id `id`.
+pub fn probe_query(name: str, id: u16) -> Vec<u8> {
+    let q: Vec<u8> = [(id >> 8).to_u8(), id.to_u8(), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 {
+            continue
+        }
+        q.push(label.len().to_u8())
+        for i in 0..label.len() {
+            q.push(label.byte(i))
+        }
+    }
+    q.push(0)
+    q.push(0)
+    q.push(1)
+    q.push(0)
+    q.push(1)
+    q
+}
+
+/// Sends one DNS question to `addr` and waits up to `timeout_ms` for an answer with the same id.
+/// Returns the round trip in milliseconds, or `.None`.
+pub fn dns_probe(addr: std.sys.SocketAddr, name: str, timeout_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let rnd: Vec<u8> = try { std.sys.Random.bytes(2)? } catch { std.os.Errno { .. } => [0, 7] }
+    let id: u16 = if rnd.len() == 2 { rnd[0].to_u16() * 256 + rnd[1].to_u16() } else { 7 }
+    let q = probe_query(name, id)
+    let started = std.sys.Clock.now()
+    let got: Option<u64> = try {
+        let fd = std.sys.dial_udp(addr)?
+        let r: Option<u64> = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Net.send(fd, q)?
+            let raw = fd.borrow().raw_fd()
+            provide { std.sys.Poll.Live } {
+                let poll = std.sys.Poll.open()?
+                let found: Option<u64> = try {
+                    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                    let buf = std.bytes.Bytes.with_capacity(1500)
+                    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                    loop {
+                        let el = (std.sys.Clock.now() - started) / 1000000
+                        if el >= timeout_ms {
+                            break Option<u64>.None
+                        }
+                        let _ = std.sys.Poll.wait(mut poll, mut events, .Some((timeout_ms - el) * 1000000))?
+                        buf.clear()
+                        let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 1500)? } catch {
+                            e => if e.kind is .WouldBlock { 0 } else { fail e },
+                        }
+                        if n >= 12 {
+                            let v = buf.view_range(0, 2)
+                            if v[0].to_u16() * 256 + v[1].to_u16() == id {
+                                break .Some((std.sys.Clock.now() - started) / 1000000)
+                            }
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                found
+            }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        std.sys.Net.close_quiet(move fd)
+        r
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    got
+}
+
+pub fn get_setup_detect(req: Request, live: view Shared<Mutex<gauze.core.Live>>, st: WebState, now: u64) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let addrs: Vec<str> = []
+    let all: Vec<std.sys.Ipv4Addr> = try { std.sys.Net.local_addrs()? } catch { std.sys.IoError { .. } => [] }
+    for a in all {
+        let t = a.text()
+        if t != "127.0.0.1" && !t.starts_with("127.") && !addrs.contains(t) {
+            addrs.push(t)
+        }
+    }
+    let primary = loop (i: u64 = 0) {
+        if i >= addrs.len() {
+            break if addrs.is_empty() { "" } else { addrs[0].clone() }
+        }
+        if is_lan_v4(addrs[i]) && !addrs[i].starts_with("169.254.") {
+            break addrs[i].clone()
+        }
+        continue(i + 1)
+    }
+    let (local_name, port, web) = Shared.with_mutex(live) { mut l => (l.settings.local_name.clone(), dns_port(l.settings), l.settings.web_listen.clone()) }
+    let web_port: u16 = try { std.sys.SocketAddr.parse(web)?.port() } catch { std.Malformed { .. } => 80 }
+    let url = if web_port == 80 { "http://$local_name/" } else { "http://$local_name:$web_port/" }
+    let reached = false
+    let detail = "Gauze couldn't find this computer's network address."
+    if !primary.is_empty() {
+        if !st.dns_self_test {
+            detail = "The self-test is turned off."
+        } else {
+            let target: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(primary, port)?) } catch { std.Malformed { .. } => .None }
+            match target {
+                .Some(t) => {
+                    match dns_probe(t, local_name, PROBE_MS) {
+                        .Some(ms) => {
+                            reached = true
+                            detail = "Gauze answered a test question on $primary in $ms ms."
+                        },
+                        .None => {
+                            detail = "Gauze didn't answer on $primary:$port. Is another DNS program running?"
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let (need_code, devices) = Shared.with_mutex(live) { mut l =>
+        let devs: Vec<SetupDeviceJ> = []
+        if !l.settings.setup_done {
+            for d in device_list(l.settings, l.clients, now) {
+                if !d.ips.any({ ip => is_loopback(ip) }) {
+                    devs.push(SetupDeviceJ { id: d.id.clone(), name: d.name.clone(), ips: d.ips.clone() })
+                }
+            }
+        }
+        (!l.setup_code.is_empty() && !is_loopback(req.client), devs)
+    }
+    json_response(200, std.json.encode(DetectJ { addresses: addrs, primary: primary.clone(), gateway_guess: gateway_guess(primary), dashboard_url: url, dns_reached: reached, dns_detail: detail, setup_code_required: need_code, devices }))
+}
+
+/// Applies the wizard's choices (everything but the password) to `s`.
+pub fn edit_setup(mut s: gauze.config.Settings, c: std.json.Cursor, now: u64) -> Option<Fault> fails { std.json.Bad } {
+    let mode = c.opt_str("mode")? ?? "router"
+    if mode != "router" && mode != "takeover" && mode != "devices" {
+        return .Some(field_fault("mode", "Pick how devices will reach Gauze: router, takeover or devices."))
+    }
+    if mode == "takeover" {
+        // Only the `dhcp` part of the settings can be set here (not listen addresses or
+        // upstreams): it is passed on alone.
+        if c.opt_field("dhcp")? is .Some(d) {
+            let only = std.bytes.of_str("{\"dhcp\":${std.text.from_utf8_lossy(d.raw()?)}}")
+            match edit_settings(mut s, std.json.Cursor.new(only))? {
+                .Err(f) => return .Some(f),
+                .Ok(_) => {},
+            }
+        }
+        s.dhcp.enabled = true
+    }
+    if c.opt_field("profiles")? is .Some(ps) {
+        let keep: Vec<gauze.config.Profile> = []
+        for p in s.profiles {
+            let off = match ps.opt_field(p.id)? {
+                .Some(pc) => !(pc.opt_bool("enabled")? ?? true),
+                .None => false,
+            }
+            let used = s.devices.any({ d => d.profile == p.id }) || s.default_profile == p.id
+            if !off || used {
+                keep.push(p.clone())
+            }
+        }
+        s.profiles = keep
+    }
+    if c.opt_field("bedtime")? is .Some(bt) {
+        let on = bt.opt_bool("enabled")? ?? false
+        let start = bt.opt_u64("start_min")? ?? 1230
+        let end = bt.opt_u64("end_min")? ?? 420
+        if start > 1439 || end > 1439 || start == end {
+            return .Some(field_fault("bedtime", "Bedtime needs a start and end between 00:00 and 23:59."))
+        }
+        match profile_index(s, "kids") {
+            .Some(i) => {
+                let found = false
+                for sc in mut s.profiles[i].schedules {
+                    if sc.action == gauze.config.ScheduleAction.InternetOff && !found {
+                        sc.enabled = on
+                        sc.start_min = start.to_u16()
+                        sc.end_min = end.to_u16()
+                        found = true
+                    }
+                }
+                if !found && on {
+                    s.profiles[i].schedules.push(gauze.config.Schedule { id: "bedtime", name: "Bedtime", start_min: start.to_u16(), end_min: end.to_u16() })
+                }
+            },
+            .None => {},
+        }
+    }
+    if c.opt_field("devices")? is .Some(ds) {
+        let arr = ds
+        loop {
+            let .Some(el) = arr.next_elem()? else { break }
+            let id = el.opt_str("id")? ?? ""
+            let profile = el.opt_str("profile")? ?? s.default_profile.clone()
+            if profile_index(s, profile) is .None {
+                return .Some(field_fault("devices", "There's no profile called \"$profile\"."))
+            }
+            let name = el.opt_str("name")? ?? ""
+            let clean = if name.is_empty() { "" } else {
+                match clean_name("devices", name) {
+                    .Ok(n) => n,
+                    .Err(f) => return .Some(f),
+                }
+            }
+            let at = loop (i: u64 = 0) {
+                if i >= s.devices.len() {
+                    break Option<u64>.None
+                }
+                if s.devices[i].id == id {
+                    break .Some(i)
+                }
+                continue(i + 1)
+            }
+            match at {
+                .Some(i) => {
+                    s.devices[i].profile = profile
+                    if !clean.is_empty() {
+                        s.devices[i].name = clean
+                    }
+                },
+                .None => {
+                    if !id.starts_with("ip:") || !is_ip_literal(id[3..].clone()) || s.devices.len() >= 1024 {
+                        return .Some(field_fault("devices", "Gauze hasn't seen the device \"$id\"."))
+                    }
+                    s.devices.push(gauze.config.Device { id: id.clone(), name: clean, ips: [id[3..].clone()], profile, first_seen: now })
+                },
+            }
+        }
+    }
+    s.setup_done = true
+    .None
+}
+
+/// Whether `client` (an IP address) is this machine.
+pub fn is_loopback(client: str) -> bool {
+    client.starts_with("127.") || client == "::1" || client.starts_with("::ffff:127.")
+}
+
+/// `POST /api/setup/finish`: first-time setup (password and the wizard's choices), or after
+/// `gauze reset-password` (setup done, no password) just a new password. Either way it needs
+/// the setup code the app printed, except from this machine itself, and it ends every other
+/// session.
+pub fn post_setup_finish(req: Request, live: view Shared<Mutex<gauze.core.Live>>, mut st: WebState, now_ms: u64) -> Response needs { std.sys.Random } {
+    let wait = st.auth.attempt(req.client, now_ms)
+    if wait > 0 {
+        return error_response(429, "Too many tries. Please wait a minute and try again.").with_header("retry-after", "$wait")
+    }
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let pw: str = try { c.opt_str("password")? ?? "" } catch { e => return bad_field(e) }
+    let given_raw: str = try { c.opt_str("setup_code")? ?? "" } catch { e => return bad_field(e) }
+    let (want, open) = Shared.with_mutex(live) { mut l => (l.setup_code.clone(), !l.settings.setup_done || l.settings.password_hash.is_empty()) }
+    if !open {
+        return error_response(403, "Setup is already finished.")
+    }
+    if !want.is_empty() && !is_loopback(req.client) {
+        let given = ""
+        for i in 0..given_raw.len() {
+            let ch = given_raw.byte(i)
+            if std.text.is_ascii_digit(ch) && given.len() < 16 {
+                given.push(given_raw[i..i + 1].clone())
+            }
+        }
+        let ok = given.len() == want.len() && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(want))
+        if !ok {
+            st.auth.failed(req.client, now_ms)
+            let msg = if given_raw.is_empty() { "Please enter the setup code." } else { "That setup code isn't right." }
+            return json_response(400, error_json("$msg It's shown where Gauze started, or run `gauze status` on that computer.", "setup_code"))
+        }
+    }
+    let problem = password_problem(pw)
+    if !problem.is_empty() {
+        return json_response(400, error_json(problem, "password"))
+    }
+    let hash = hash_password_with(pw, st.hash_mem_kib, st.hash_iterations)
+    if hash.is_empty() {
+        return error_response(500, "Gauze couldn't hash the password. This is a bug.")
+    }
+    let outcome: Result<Option<Fault>, std.json.Bad> = try {
+        .Ok(update(live) { mut s =>
+            if s.setup_done && !s.password_hash.is_empty() {
+                return Option<Fault>.Some(fault(403, "Setup is already finished."))
+            }
+            if !s.setup_done {
+                let f = edit_setup(mut s, c, now_ms / 1000)?
+                if f is .Some(_) {
+                    return f
+                }
+            }
+            s.password_hash = hash.clone()
+            .None
+        }?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Err(e) => bad_field(e),
+        .Ok(.Some(f)) => fault_response(f),
+        .Ok(.None) => {
+            st.auth.succeeded(req.client)
+            st.auth.end_others("")
+            let token = st.auth.start(now_ms)
+            ok_response().with_header("set-cookie", session_cookie(token, st.session_secs))
+        },
+    }
+}

@@ -1,0 +1,90 @@
+/// Building the filter index from the cached lists, the built-in services and bypass names,
+/// and the family's own block list.
+namespace gauze
+
+/// One cached list, ready to parse.
+pub struct ListText {
+    pub id: str
+    pub tags: u64
+    pub text: Vec<u8>
+}
+
+/// The result of assembling an index.
+pub struct Assembled {
+    pub index: gauze.filter.Index
+    /// Rules taken from each list, by list id (same order as the input).
+    pub per_list: Vec<(str, u64)>
+    /// Names added from the built-in service table and bypass list.
+    pub builtin: u64
+}
+
+/// The parse format for a list: the catalog's when Gauze knows the list, else sniffed.
+pub fn format_for(id: str) -> gauze.filter.Format {
+    match gauze.filter.catalog_entry(id) {
+        .Some(c) => c.format,
+        .None => gauze.filter.Format.Auto,
+    }
+}
+
+/// Builds a complete index: every list in `lists` (already filtered to the enabled ones), the
+/// service domains (each with its `service_bit(i)`), the bypass names (`TAG_BYPASS`), and the
+/// global block list (`TAG_USER_BLOCK`). Pure and lock-free: call it without holding `Live`.
+pub fn assemble(s: gauze.config.Settings, lists: Vec<ListText>) -> Assembled {
+    let b = gauze.filter.Builder.new()
+    let per_list: Vec<(str, u64)> = []
+    for l in lists {
+        if l.text.is_empty() {
+            per_list.push((l.id.clone(), 0))
+            continue
+        }
+        let st = b.add_text(l.text.view_of(), format_for(l.id), l.tags)
+        per_list.push((l.id.clone(), st.rules))
+    }
+    let before = b.entries
+    b.add_builtin()
+    let builtin = b.entries - before
+    for name in s.block {
+        if gauze.config.normalize_name(name) is .Some(n) && gauze.filter.valid_domain(std.bytes.of_str(n).view_of()) {
+            b.add_name(n, gauze.filter.Reach.Subtree, false, gauze.filter.TAG_USER_BLOCK)
+        }
+    }
+    Assembled { index: b.finish(), per_list, builtin }
+}
+
+/// The index with only the built-in names (services and bypass): what Gauze answers with in
+/// the first moments, before the cached lists are loaded.
+pub fn builtin_index(s: gauze.config.Settings) -> gauze.filter.Index {
+    assemble(s, []).index
+}
+
+/// A key that changes whenever the index must be rebuilt from the cache: the enabled lists, their
+/// tags and the global block list.
+pub fn index_key(s: gauze.config.Settings) -> str {
+    let k = ""
+    for l in s.lists {
+        if l.enabled {
+            k.push(l.id)
+            k.push("=")
+            k.push_u64(l.tags)
+            k.push("@")
+            k.push_u64(l.updated)
+            k.push(";")
+        }
+    }
+    k.push("|")
+    for n in s.block {
+        k.push(n)
+        k.push(";")
+    }
+    k
+}
+
+/// Reads the cached copy of every enabled list from the data folder.
+pub fn cached_lists(dir: str, s: gauze.config.Settings) -> Vec<ListText> needs { std.sys.Fs } {
+    let out: Vec<ListText> = []
+    for l in s.lists {
+        if !l.enabled { continue }
+        out.push(ListText { id: l.id.clone(), tags: l.tags, text: gauze.store.load_list(dir, l.id) })
+    }
+    out
+}

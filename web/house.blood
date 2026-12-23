@@ -1,0 +1,411 @@
+/// "What is my house sending?" and the weekly report.
+///
+/// Sources, all in memory: each client's 10-minute rings (`ClientStats.slots`,
+/// `blocked_slots`) for counts over the window, its most-asked names (`ClientStats.top`) for
+/// destinations, and the recent-query buffer (`Live.recent`, the last few thousand queries) for
+/// how often a device checks in and what it asks for at night.
+namespace gauze.web
+
+@derive(std.Json)
+pub struct DestJ {
+    pub domain: str
+    pub queries: u64
+    pub share: f64
+    pub blocked: u64
+    pub cadence_secs: u64
+    pub names: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DomainCountJ {
+    pub domain: str
+    pub queries: u64
+}
+
+@derive(std.Json)
+pub struct HouseDeviceJ {
+    pub id: str
+    pub name: str
+    pub profile: str
+    pub queries: u64
+    pub per_hour: f64
+    pub blocked_share: f64
+    pub destinations: Vec<DestJ>
+    pub night_queries: u64
+    pub night_top: Vec<DomainCountJ>
+}
+
+@derive(std.Json)
+pub struct NightJ {
+    pub start_min: u64
+    pub end_min: u64
+}
+
+@derive(std.Json)
+pub struct HouseJ {
+    pub hours: u64
+    pub coverage_from: u64
+    pub night: NightJ
+    pub devices: Vec<HouseDeviceJ>
+}
+
+/// "While nobody's using it": 01:00 to 06:00 local time.
+pub const NIGHT_START: u64 = 60
+pub const NIGHT_END: u64 = 360
+
+/// Sum of a client ring over the last `hours`, and over the night minutes within it.
+pub fn slot_sums(slots: Vec<u32>, at: u64, now: u64, hours: u64, off_min: i64) -> (u64, u64) {
+    let cur = now / 600
+    let n = hours * 6
+    let total: u64 = 0
+    let night: u64 = 0
+    for k in 0..n {
+        if k > cur {
+            break
+        }
+        let slot = cur - k
+        let v = ring_get(slots, 144, slot, at)
+        total += v
+        let m = local_minute(slot * 600, off_min)
+        if m >= NIGHT_START && m < NIGHT_END {
+            night += v
+        }
+    }
+    (total, night)
+}
+
+/// Per-destination detail gathered from recent events.
+priv struct DestAcc {
+    queries: u64
+    blocked: u64
+    times: Vec<u64>
+    names: Vec<str>
+}
+
+/// Median gap in seconds between consecutive timestamps (ms, oldest first); 0 under 3 samples.
+pub fn cadence_secs(times: Vec<u64>) -> u64 {
+    if times.len() < 3 {
+        return 0
+    }
+    let gaps: Vec<u64> = []
+    for i in 1..times.len() {
+        if times[i] >= times[i - 1] {
+            gaps.push((times[i] - times[i - 1]) / 1000)
+        }
+    }
+    median(gaps)
+}
+
+/// Builds one device's view from its stats and its recent events.
+priv fn house_device(id: str, name: str, profile: str, addrs: Vec<str>, clients: Map<str, gauze.core.ClientStats>, recent: Vec<gauze.policy.QueryEvent>, now: u64, hours: u64, off_min: i64) -> HouseDeviceJ {
+    let queries: u64 = 0
+    let blocked: u64 = 0
+    let night: u64 = 0
+    let tops: Map<str, u64> = Map.new()
+    for a in addrs {
+        if clients.get_view(a) is .Some(cs) {
+            let (q, nq) = slot_sums(cs.slots, cs.slot_at, now, hours, off_min)
+            let (b, _) = slot_sums(cs.blocked_slots, cs.slot_at, now, hours, off_min)
+            queries += q
+            blocked += b
+            night += nq
+            let keys = cs.top.keys_view()
+            for k in 0..keys.len() {
+                let nm = keys[k].clone()
+                let c = cs.top.lookup(nm) ?? 0
+                let d = registrable_domain(nm)
+                let prev = tops.lookup(d) ?? 0
+                tops.insert(d, prev + c)
+            }
+        }
+    }
+    // Recent events for these addresses within the window.
+    let from_ms = if now > hours * 3600 { (now - hours * 3600) * 1000 } else { 0 }
+    let acc: Map<str, DestAcc> = Map.new()
+    let night_top: Map<str, u64> = Map.new()
+    for e in recent {
+        if e.unix_ms < from_ms || e.name.is_empty() {
+            continue
+        }
+        let addr = ip_text(e.client)
+        if !addrs.contains(addr) {
+            continue
+        }
+        let d = registrable_domain(e.name)
+        let is_blocked = e.outcome == gauze.policy.Outcome.Blocked
+        let a = acc.lookup(d) ?? DestAcc { queries: 0, blocked: 0, times: [], names: [] }
+        a.queries += 1
+        if is_blocked {
+            a.blocked += 1
+        }
+        if a.times.len() < 2000 {
+            a.times.push(e.unix_ms)
+        }
+        if a.names.len() < 5 && !a.names.contains(e.name) {
+            a.names.push(e.name.clone())
+        }
+        acc.insert(d.clone(), a)
+        let m = local_minute(e.unix_ms / 1000, off_min)
+        if m >= NIGHT_START && m < NIGHT_END {
+            let prev = night_top.lookup(d) ?? 0
+            night_top.insert(d, prev + 1)
+        }
+    }
+    // Destinations: the device's own top names, topped up with what the recent buffer saw.
+    acc.for_each { d, a =>
+        let have = tops.lookup(d) ?? 0
+        if a.queries > have {
+            tops.insert(d.clone(), a.queries)
+        }
+    }
+    let ranked = top_counts(tops, 10)
+    let dest_total: u64 = 0
+    for r in ranked {
+        dest_total += r.1
+    }
+    let dests: Vec<DestJ> = []
+    for r in ranked {
+        let (bl, cad, names): (u64, u64, Vec<str>) = match acc.get_view(r.0) {
+            .Some(a) => (a.blocked, cadence_secs(a.times), a.names.clone()),
+            .None => (0, 0, []),
+        }
+        dests.push(DestJ { domain: r.0.clone(), queries: r.1, share: share(r.1, if queries > dest_total { queries } else { dest_total }), blocked: bl, cadence_secs: cad, names })
+    }
+    let nt: Vec<DomainCountJ> = []
+    for r in top_counts(night_top, 5) {
+        nt.push(DomainCountJ { domain: r.0.clone(), queries: r.1 })
+    }
+    HouseDeviceJ { id: id.clone(), name: name.clone(), profile: profile.clone(), queries, per_hour: queries.to_f64() / hours.to_f64(), blocked_share: share(blocked, queries), destinations: dests, night_queries: night, night_top: nt }
+}
+
+pub fn get_house(req: Request, live: view Shared<Mutex<gauze.core.Live>>, now: u64) -> Response {
+    let hours = int_param(req, "hours", 24, 1, 24)
+    let j: HouseJ = Shared.with_mutex(live) { mut l =>
+        let s = l.settings
+        let off = s.utc_offset_min
+        let coverage: u64 = match l.recent.get_view(0) {
+            .Some(e) => e.unix_ms / 1000,
+            .None => now,
+        }
+        let out: Vec<HouseDeviceJ> = []
+        if s.log_mode != gauze.config.LogMode.Off {
+            for d in s.devices {
+                out.push(house_device(d.id, d.name, d.profile, d.ips, l.clients, l.recent, now, hours, off))
+            }
+            l.clients.for_each { addr, _ =>
+                if device_index_for_addr(s, addr) is .None && !is_loopback(addr) {
+                    out.push(house_device("ip:$addr", "", s.default_profile, [addr.clone()], l.clients, l.recent, now, hours, off))
+                }
+            }
+        }
+        out.retain { d => d.queries > 0 || !d.destinations.is_empty() }
+        out.sort_by { a, b => b.queries.cmp(a.queries) }
+        HouseJ { hours, coverage_from: coverage, night: NightJ { start_min: NIGHT_START, end_min: NIGHT_END }, devices: out }
+    }
+    json_response(200, std.json.encode(j))
+}
+
+@derive(std.Json)
+pub struct ReportDayJ {
+    pub date: str
+    pub queries: u64
+    pub blocked: u64
+    pub bypass_attempts: u64
+}
+
+@derive(std.Json)
+pub struct ReportTotalsJ {
+    pub queries: u64
+    pub blocked: u64
+    pub bypass_attempts: u64
+    pub blocked_share: f64
+}
+
+@derive(std.Json)
+pub struct ReportDeviceJ {
+    pub id: str
+    pub name: str
+    pub profile: str
+    pub queries: u64
+    pub blocked: u64
+    pub bypass_attempts: u64
+    pub active_hours: f64
+    pub late_nights: u64
+    /// 168 numbers, Monday 00:00 first: how many of that hour's six 10-minute slots had any
+    /// query, summed over the report's days (0 to 6 a week).
+    pub hours_of_week: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct ReportJ {
+    pub from: str
+    pub to: str
+    pub days: Vec<ReportDayJ>
+    pub totals: ReportTotalsJ
+    pub categories: Vec<CategoryCountJ>
+    pub devices: Vec<ReportDeviceJ>
+    pub top_blocked: Vec<str>
+    pub highlights: Vec<str>
+}
+
+/// 1234567 -> "1,234,567".
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1].clone())
+    }
+    out
+}
+
+/// Today's summary built from live counters (the app saves the same shape at midnight).
+pub fn today_summary(l: gauze.core.Live, now: u64) -> DaySummary {
+    let s = l.settings
+    let off = s.utc_offset_min
+    let midnight = local_midnight(now, off)
+    let since = if l.stats.started > midnight { l.stats.started } else { midnight }
+    let total = ring_sum(l.stats.minutes, l.stats.minute_at, since, now)
+    let blocked = ring_sum(l.stats.blocked_minutes, l.stats.minute_at, since, now)
+    let devs: Vec<DeviceDaySummary> = []
+    let first_slot = midnight / 600
+    l.clients.for_each { addr, cs =>
+        if is_loopback(addr) && device_index_for_addr(s, addr) is .None {
+            return
+        }
+        let (id, _) = device_for_addr(s, addr)
+        let q: u64 = 0
+        let b: u64 = 0
+        let active = ""
+        for k in 0..144 {
+            let slot = first_slot + k
+            let v = if slot * 600 <= now { ring_get(cs.slots, 144, slot, cs.slot_at) } else { 0 }
+            q += v
+            if slot * 600 <= now {
+                b += ring_get(cs.blocked_slots, 144, slot, cs.slot_at)
+            }
+            active.push(if v > 0 { "1" } else { "0" })
+        }
+        devs.push(DeviceDaySummary { id, queries: q, blocked: b, active, bypass: 0 })
+    }
+    let top: Vec<str> = []
+    if s.log_mode != gauze.config.LogMode.Off {
+        for r in top_counts(l.stats.top_blocked, 10) {
+            top.push(r.0.clone())
+        }
+    }
+    DaySummary { date: local_date(now, off), total, blocked, by_tag: l.stats.by_tag.clone(), devices: devs, bypass_attempts: l.stats.bypass, top_blocked: top }
+}
+
+/// Builds the weekly report from past days (oldest first) and today.
+pub fn week_report(past: Vec<DaySummary>, move today: DaySummary, s: gauze.config.Settings) -> ReportJ {
+    let days: Vec<DaySummary> = []
+    let skip = if past.len() > 6 { past.len() - 6 } else { 0 }
+    for i in skip..past.len() {
+        if past[i].date != today.date {
+            days.push(past[i].clone())
+        }
+    }
+    days.push(move today)
+    let out_days: Vec<ReportDayJ> = []
+    let tq: u64 = 0
+    let tb: u64 = 0
+    let tbp: u64 = 0
+    let by_tag = zeros(64)
+    let per: Map<str, ReportDeviceJ> = Map.new()
+    let top: Vec<str> = []
+    for d in days {
+        out_days.push(ReportDayJ { date: d.date.clone(), queries: d.total, blocked: d.blocked, bypass_attempts: d.bypass_attempts })
+        tq += d.total
+        tb += d.blocked
+        tbp += d.bypass_attempts
+        for i in 0..64 {
+            if i < d.by_tag.len() {
+                by_tag[i] += d.by_tag[i]
+            }
+        }
+        for t in d.top_blocked {
+            if top.len() < 10 && !top.contains(t) {
+                top.push(t.clone())
+            }
+        }
+        for dv in d.devices {
+            let r = per.lookup(dv.id) ?? ReportDeviceJ { id: dv.id.clone(), name: "", profile: "", queries: 0, blocked: 0, bypass_attempts: 0, active_hours: 0.0, late_nights: 0, hours_of_week: zeros(168) }
+            r.queries += dv.queries
+            r.blocked += dv.blocked
+            r.bypass_attempts += dv.bypass
+            let slots: u64 = 0
+            let late = false
+            for k in 0..dv.active.len() {
+                if dv.active.byte(k) == '1' {
+                    slots += 1
+                    if k >= 138 || k < 30 {
+                        late = true
+                    }
+                }
+            }
+            r.active_hours += slots.to_f64() / 6.0
+            if weekday_of(d.date) is .Some(wd) {
+                for k in 0..dv.active.len() {
+                    if k < 144 && dv.active.byte(k) == '1' {
+                        r.hours_of_week[wd * 24 + k / 6] += 1
+                    }
+                }
+            }
+            if late {
+                r.late_nights += 1
+            }
+            per.insert(dv.id.clone(), r)
+        }
+    }
+    let devices: Vec<ReportDeviceJ> = []
+    per.for_each { id, r =>
+        let x = r.clone()
+        for d in s.devices {
+            if d.id == id {
+                x.name = d.name.clone()
+                x.profile = d.profile.clone()
+            }
+        }
+        if x.profile.is_empty() {
+            x.profile = s.default_profile.clone()
+        }
+        devices.push(x)
+    }
+    devices.sort_by { a, b => b.queries.cmp(a.queries) }
+    let cats: Vec<CategoryCountJ> = []
+    for i in 0..CATEGORY_IDS.len() {
+        if by_tag[i] > 0 {
+            cats.push(CategoryCountJ { id: CATEGORY_IDS[i].clone(), name: CATEGORY_NAMES[i].clone(), blocked: by_tag[i] })
+        }
+    }
+    cats.sort_by { a, b => b.blocked.cmp(a.blocked) }
+    let highlights: Vec<str> = []
+    let pct = if tq == 0 { 0 } else { (tb * 100 + tq / 2) / tq }
+    let span = if out_days.len() >= 7 { "this week" } else if out_days.len() == 1 { "today" } else { "in the last ${out_days.len()} days" }
+    highlights.push("Gauze blocked ${thousands(tb)} requests $span, $pct% of the total.")
+    if cats.len() > 0 {
+        highlights.push("Most blocked: ${std.text.lower(cats[0].name)} (${thousands(cats[0].blocked)}).")
+    }
+    for d in devices {
+        let label = if d.name.is_empty() { "A device (${d.id})" } else { d.name.clone() }
+        if d.bypass_attempts > 0 {
+            highlights.push("$label tried to get round the filter ${d.bypass_attempts} times.")
+        }
+        if d.late_nights > 0 && (d.profile == "kids" || d.profile == "teen") {
+            highlights.push("$label was busy late at night on ${d.late_nights} ${if d.late_nights == 1 { "night" } else { "nights" }}.")
+        }
+    }
+    if tbp > 0 && !devices.any({ d => d.bypass_attempts > 0 }) {
+        highlights.push("Gauze stopped ${thousands(tbp)} attempts to get round the filter.")
+    }
+    ReportJ { from: out_days[0].date.clone(), to: out_days[out_days.len() - 1].date.clone(), days: out_days, totals: ReportTotalsJ { queries: tq, blocked: tb, bypass_attempts: tbp, blocked_share: share(tb, tq) }, categories: cats, devices, top_blocked: top, highlights }
+}
+
+pub fn get_report_week(live: view Shared<Mutex<gauze.core.Live>>, hist: view Shared<Mutex<History>>, now: u64) -> Response {
+    let past = Shared.with_mutex(hist) { mut h => h.days.clone() }
+    let (today, s) = Shared.with_mutex(live) { mut l => (today_summary(l, now), l.settings.clone()) }
+    json_response(200, std.json.encode(week_report(past, move today, s)))
+}

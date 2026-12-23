@@ -1,0 +1,815 @@
+/// Upstream resolvers: plain UDP (with TCP retry when truncated), DNS-over-TLS and
+/// DNS-over-HTTPS, with per-query timeouts, health tracking (a failed upstream is skipped for
+/// 30 s) and failover to the next one.
+///
+/// Waiting is done by polling non-blocking sockets with short sleeps (20 us growing to 1 ms):
+/// the core may only use `Net`, `Clock`, `Random` and `Tasks`, and a readiness poller is a
+/// separate host service. The cost is at most ~1 ms of extra latency on a cache miss.
+namespace gauze.core
+
+/// Why an upstream exchange failed, in plain words for the status page.
+pub struct UpError {
+    pub what: str
+}
+
+/// How long a failed upstream is skipped.
+pub const UPSTREAM_SKIP_NS: u64 = 30_000_000_000
+
+/// The largest DNS message read from an upstream.
+pub const DNS_MAX: u64 = 65535
+
+/// One upstream, with its address parsed.
+@derive(Eq)
+pub struct UpTarget {
+    pub name: str
+    pub kind: gauze.config.UpstreamKind
+    pub addr: std.sys.SocketAddr
+    /// TLS name to verify (DoT/DoH); the address itself when empty.
+    pub host: str
+    /// DoH path.
+    pub path: str
+}
+
+/// Parses `ip:port` (`[v6]:port`), or a bare IP with the kind's default port (53, 853, 443).
+pub fn parse_upstream_addr(s: str, kind: gauze.config.UpstreamKind) -> std.sys.SocketAddr fails { std.Malformed } {
+    let default_port: u16 = match kind {
+        gauze.config.UpstreamKind.Plain => 53,
+        gauze.config.UpstreamKind.Tls => 853,
+        gauze.config.UpstreamKind.Https => 443,
+    }
+    try {
+        std.sys.SocketAddr.parse(s)?
+    } catch {
+        std.Malformed { .. } => {
+            let ip = std.sys.IpAddr.parse(s)?
+            std.sys.SocketAddr.from_ip(ip, default_port)
+        }
+    }
+}
+
+/// The usable upstreams from the settings, in order (unparseable addresses are skipped).
+pub fn targets_from(ups: [gauze.config.Upstream]) -> Vec<UpTarget> {
+    let out: Vec<UpTarget> = []
+    for u in ups {
+        let a: Option<std.sys.SocketAddr> = try { .Some(parse_upstream_addr(u.addr, u.kind)?) } catch { std.Malformed { .. } => .None }
+        if a is .Some(addr) {
+            out.push(UpTarget { name: u.name.clone(), kind: u.kind, addr, host: u.host.clone(), path: if u.path.is_empty() { "/dns-query" } else { u.path.clone() } })
+        }
+    }
+    out
+}
+
+/// A byte stream to an upstream: plain TCP or TLS. `Closed` is the empty state.
+pub linear enum Link {
+    Closed
+    Plain { fd: std.os.Fd }
+    Tls { stream: gauze.tls.io.Stream }
+}
+
+/// A persistent connection (DoT or DoH) to one upstream.
+pub linear struct Conn {
+    priv target: UpTarget
+    priv link: Link
+    /// Plaintext received but not yet used.
+    priv rx: std.bytes.Bytes
+    /// Exchanges completed on this connection.
+    priv used: u64
+}
+
+/// Per-worker upstream state: the upstream list (refreshed when the settings change), one
+/// persistent encrypted connection, and scratch buffers. Linear: `Worker.close` it.
+pub linear struct Worker {
+    priv trust: gauze.tls.TrustStore
+    priv cfg: ServerConfig
+    /// The `Live.settings_rev` the copies below were taken at (0 = never).
+    priv rev: u64
+    priv ups: Vec<UpTarget>
+    /// Where private names go (the router), port 53.
+    priv router: Option<std.sys.SocketAddr>
+    /// The router's address bytes (4 or 16), empty when unknown.
+    priv router_bytes: Vec<u8>
+    /// Extra private suffix (the DHCP domain, e.g. `home`).
+    priv local_domain: str
+    priv local_name: str
+    priv log_mode: gauze.config.LogMode
+    priv block_style: gauze.dns.BlockStyle
+    priv blocked_ttl: u32
+    priv cache_entries: u64
+    /// Rebinding exemptions: `rebind_allow` plus the global allow list, and each profile's
+    /// allow list (by profile index), lower-cased.
+    priv rebind_allow: Vec<str>
+    priv profile_allow: Vec<Vec<str>>
+    priv conn: Option<Conn>
+    priv qbuf: std.bytes.Bytes
+    priv rbuf: std.bytes.Bytes
+    priv tbuf: std.bytes.Bytes
+}
+
+pub fn Worker.new(trust: gauze.tls.TrustStore, cfg: ServerConfig) -> Worker {
+    Worker {
+        trust: trust.clone()
+        cfg
+        rev: 0
+        ups: []
+        router: .None
+        router_bytes: []
+        local_domain: ""
+        local_name: ""
+        log_mode: gauze.config.LogMode.Memory
+        block_style: gauze.dns.BlockStyle.NxDomain
+        blocked_ttl: 60
+        cache_entries: 0
+        rebind_allow: []
+        profile_allow: []
+        conn: .None
+        qbuf: std.bytes.Bytes.with_capacity(512)
+        rbuf: std.bytes.Bytes.with_capacity(4096)
+        tbuf: std.bytes.Bytes.with_capacity(4096)
+    }
+}
+
+/// A worker for one-off lookups with a fixed upstream list (no `Live`).
+pub fn Worker.with_upstreams(ups: [gauze.config.Upstream], trust: gauze.tls.TrustStore, cfg: ServerConfig) -> Worker {
+    let w = Worker.new(trust, cfg)
+    w.ups = targets_from(ups)
+    w.rev = std.u64.MAX
+    w
+}
+
+/// Closes the worker's connection.
+pub fn Worker.close(move w: Worker) needs { std.sys.Net } {
+    let Worker { conn, .. } = move w
+    if move conn is .Some(c) { conn_close(move c) }
+}
+
+/// The block style named in the settings (`nxdomain`, `nullip` / `null`, `refused`).
+pub fn block_style_of(s: str) -> gauze.dns.BlockStyle {
+    let t = std.text.ascii_lower_str(s)
+    if t == "nullip" || t == "null" || t == "null-ip" || t == "0.0.0.0" {
+        gauze.dns.BlockStyle.NullIp
+    } else if t == "refused" {
+        gauze.dns.BlockStyle.Refused
+    } else {
+        gauze.dns.BlockStyle.NxDomain
+    }
+}
+
+/// Takes the settings a worker needs (call under the `Live` lock when `settings_rev` moved).
+pub fn Worker.refresh(mut w: Worker, l: Live) {
+    w.rev = l.settings_rev
+    w.ups = targets_from(l.settings.upstreams)
+    let r = if !l.settings.dhcp.router.is_empty() { l.settings.dhcp.router.clone() } else { l.gateway.clone() }
+    w.router = if r.is_empty() { .None } else { try { .Some(parse_upstream_addr(r, gauze.config.UpstreamKind.Plain)?) } catch { std.Malformed { .. } => .None } }
+    w.router_bytes = if w.router is .Some(a) { addr_bytes(a) } else { [] }
+    w.local_domain = std.text.ascii_lower_str(l.settings.dhcp.domain)
+    w.local_name = std.text.ascii_lower_str(l.settings.local_name)
+    w.log_mode = l.settings.log_mode
+    w.block_style = block_style_of(l.settings.block_style)
+    w.blocked_ttl = l.settings.blocked_ttl
+    w.cache_entries = l.settings.cache_entries
+    let ra: Vec<str> = []
+    for n in l.settings.rebind_allow { ra.push(std.text.ascii_lower_str(n)) }
+    for n in l.settings.allow { ra.push(std.text.ascii_lower_str(n)) }
+    w.rebind_allow = ra
+    let pa: Vec<Vec<str>> = []
+    for p in l.settings.profiles {
+        let one: Vec<str> = []
+        for n in p.allow { one.push(std.text.ascii_lower_str(n)) }
+        pa.push(one)
+    }
+    w.profile_allow = pa
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn nap(step_us: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(step_us * 1000))
+    if step_us >= 1000 { 1000 } else { step_us * 2 }
+}
+
+priv fn timed_out(deadline_ns: u64) -> bool needs { std.sys.Clock } { now_ns() >= deadline_ns }
+
+priv fn is_msgsize(k: std.sys.IoKind) -> bool {
+    if k is std.sys.IoKind.Other { code } { code == std.os.EMSGSIZE } else { false }
+}
+
+priv fn up_err(what: str) -> UpError { UpError { what: what.clone() } }
+
+priv fn io_text(e: std.sys.IoError) -> str { std.text.show(e) }
+
+// ---------------------------------------------------------------------------------------------
+// Queries and answers
+
+/// Writes a query for `name`/`qtype` with ID `id`, RD and EDNS, setting the CD bit and the DO
+/// bit when asked.
+pub fn build_query(id: u16, name: str, qtype: u16, do_bit: bool, cd: bool, mut out: std.bytes.Bytes) fails { gauze.dns.Bad } {
+    gauze.dns.write_query(id, name, qtype, mut out)?
+    if out.len() < 12 { fail gauze.dns.Bad { kind: gauze.dns.BadKind.Short } }
+    if cd { out.set(3, out.byte(3) | 0x10) }
+    if do_bit {
+        // The OPT record is last: root name, type 41, class, TTL (ext-rcode, version, flags),
+        // rdlength 0. DO is the top bit of the flags.
+        let n = out.len()
+        if n >= 23 && out.byte(n - 11) == 0 && out.byte(n - 10) == 0 && out.byte(n - 9) == 41 && out.byte(n - 2) == 0 && out.byte(n - 1) == 0 {
+            out.set(n - 4, out.byte(n - 4) | 0x80)
+        }
+    }
+}
+
+/// Reads an upstream answer and checks it answers our question with our ID.
+pub fn check_answer(msg: [u8], id: u16, qname: str, qtype: u16) -> Option<gauze.dns.Answer> {
+    let a = try { gauze.dns.parse_answer(msg)? } catch { gauze.dns.Bad { .. } => return .None }
+    if a.id != id { return .None }
+    // Gauze only forwards class IN; the name compares lower-cased (0x20 case is ignored).
+    if a.question.qtype != qtype || a.question.qclass != gauze.dns.CLASS_IN || a.question.name != qname { return .None }
+    .Some(a)
+}
+
+/// A fresh random query ID.
+pub fn random_id() -> u16 needs { std.sys.Random } {
+    let b: Vec<u8> = try { std.sys.Random.bytes(2)? } catch { std.os.Errno { .. } => [0x5a, 0xa5] }
+    if b.len() < 2 { return 0x5aa5 }
+    (b[0].to_u16() << 8) | b[1].to_u16()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plain UDP and TCP
+
+/// One UDP exchange with `addr` from a fresh socket (a fresh random source port): sends `query`
+/// and waits for an answer from `addr` with our ID and question, ignoring anything else.
+pub fn udp_exchange(addr: std.sys.SocketAddr, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let fd = try { std.sys.Net.socket(addr.family(), std.sys.SockKind.Datagram)? } catch { e => fail up_err("socket: ${io_text(e)}") }
+    let r: Result<gauze.dns.Answer, UpError> = try { .Ok(udp_on(fd, addr, query, id, qname, qtype, deadline_ns, mut resp)?) } catch { e => .Err(e) }
+    std.sys.Net.close_quiet(move fd)
+    match r {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn udp_on(fd: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let _ = std.sys.Net.send_to(fd, addr, query)?
+    } catch {
+        e => fail up_err("send: ${io_text(e)}"),
+    }
+    let step: u64 = 20
+    while true {
+        // Checked on every pass: a stream of wrong answers must not keep us here.
+        if timed_out(deadline_ns) { fail up_err("timed out") }
+        resp.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut resp, DNS_MAX)?)
+        } catch {
+            e => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    .None
+                } else if is_msgsize(e.kind) {
+                    .None
+                } else {
+                    fail up_err("receive: ${io_text(e)}")
+                }
+            }
+        }
+        if got is .Some(info) {
+            if info.addr == addr {
+                if check_answer(resp, id, qname, qtype) is .Some(a) { return a }
+            }
+            continue
+        }
+        step = nap(step)
+    }
+    fail up_err("timed out")
+}
+
+priv fn tcp_connect(addr: std.sys.SocketAddr, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let now = now_ns()
+    if now >= deadline_ns { fail up_err("timed out") }
+    let left = deadline_ns - now
+    let ts = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch { e => fail up_err("connect: ${io_text(e)}") }
+    let nb: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; .None } catch { e => .Some(e) }
+    if nb is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail up_err("connect: ${io_text(e)}")
+    }
+    fd
+}
+
+/// One DNS-over-TCP exchange on a fresh connection (used after a truncated UDP answer).
+pub fn tcp_exchange(addr: std.sys.SocketAddr, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let fd = tcp_connect(addr, deadline_ns)?
+    let link = Link.Plain { fd }
+    let rx = std.bytes.Bytes.new()
+    let r: Result<gauze.dns.Answer, UpError> = try {
+        .Ok(framed_exchange(mut link, mut rx, query, id, qname, qtype, deadline_ns, mut resp)?)
+    } catch {
+        e => .Err(e),
+    }
+    link_close(move link)
+    match r {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+}
+
+/// Sends a 2-byte-length-prefixed query and reads framed answers until one matches.
+priv fn framed_exchange(mut link: Link, mut rx: std.bytes.Bytes, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    if query.len() > 65535 { fail up_err("query too large") }
+    let framed = std.bytes.Bytes.with_capacity(query.len() + 2)
+    framed.push_u16_be(query.len().to_u16())
+    framed.push_bytes(query)
+    link_write_all(mut link, framed, deadline_ns)?
+    while true {
+        while rx.len() >= 2 {
+            let n = (rx.byte(0).to_u64() << 8) | rx.byte(1).to_u64()
+            if rx.len() < n + 2 { break }
+            resp.clear()
+            resp.push_bytes(rx.view_range(2, n + 2))
+            rx.consume(n + 2)
+            if check_answer(resp, id, qname, qtype) is .Some(a) { return a }
+        }
+        let got = link_read_some(mut link, mut rx, deadline_ns)?
+        if got == 0 { fail up_err("connection closed") }
+        if rx.len() > DNS_MAX + 2 + 65536 { fail up_err("answer too large") }
+    }
+    fail up_err("connection closed")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte streams (plain TCP or TLS) with deadlines
+
+priv fn plain_write_all(fd: std.os.Fd, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let at: u64 = 0
+    let step: u64 = 20
+    while at < tx.len() {
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, tx, at)?
+        } catch {
+            e => if e.kind == std.sys.IoKind.WouldBlock { 0 } else { fail up_err("send: ${io_text(e)}") },
+        }
+        if n > 0 {
+            at += n
+            step = 20
+            continue
+        }
+        step = nap(step)
+    }
+}
+
+/// Reads once (waiting until something arrives or the deadline). Returns 0 at end of stream.
+priv fn plain_read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let step: u64 = 20
+    while true {
+        let r: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut into, 16384)?)
+        } catch {
+            e => if e.kind == std.sys.IoKind.WouldBlock { .None } else { fail up_err("receive: ${io_text(e)}") },
+        }
+        if r is .Some(n) { return n }
+        if timed_out(deadline_ns) { fail up_err("timed out") }
+        step = nap(step)
+    }
+    0
+}
+
+priv fn tls_text(e: gauze.tls.Error) -> str { "TLS: ${std.text.show(e)}" }
+
+priv fn tls_write_all(move s: gauze.tls.io.Stream, data: [u8], deadline_ns: u64) -> gauze.tls.io.Stream needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let at: u64 = 0
+    let step: u64 = 20
+    loop (cur: gauze.tls.io.Stream = s) {
+        if at >= data.len() && !cur.wants_write() { break cur }
+        if timed_out(deadline_ns) {
+            cur.close()
+            fail up_err("timed out")
+        }
+        if at < data.len() {
+            let end = if data.len() - at > 16000 { at + 16000 } else { data.len() }
+            let (next, flow) = cur.write(data[at..end])
+            match flow {
+                gauze.tls.io.Flow.Moved { n } => {
+                    at += n
+                    continue(next)
+                }
+                gauze.tls.io.Flow.Blocked => {
+                    step = nap(step)
+                    continue(next)
+                }
+                gauze.tls.io.Flow.Ended => {
+                    next.close()
+                    fail up_err("connection closed")
+                }
+                gauze.tls.io.Flow.Failed { error } => {
+                    next.close()
+                    fail up_err(tls_text(error))
+                }
+            }
+        } else {
+            match cur.flush() {
+                gauze.tls.io.Flush.Done => continue(cur),
+                gauze.tls.io.Flush.Pending => {
+                    step = nap(step)
+                    continue(cur)
+                }
+                gauze.tls.io.Flush.Failed { error } => {
+                    cur.close()
+                    fail up_err(tls_text(error))
+                }
+            }
+        }
+    }
+}
+
+priv fn tls_read_some(move s: gauze.tls.io.Stream, mut into: std.bytes.Bytes, deadline_ns: u64) -> (gauze.tls.io.Stream, u64) needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let step: u64 = 20
+    loop (cur: gauze.tls.io.Stream = s) {
+        let (next, flow) = cur.read(mut into)
+        match flow {
+            gauze.tls.io.Flow.Moved { n } => break (next, n),
+            gauze.tls.io.Flow.Ended => break (next, 0),
+            gauze.tls.io.Flow.Blocked => {
+                if timed_out(deadline_ns) {
+                    next.close()
+                    fail up_err("timed out")
+                }
+                step = nap(step)
+                continue(next)
+            }
+            gauze.tls.io.Flow.Failed { error } => {
+                next.close()
+                fail up_err(tls_text(error))
+            }
+        }
+    }
+}
+
+/// Writes all of `data`. On failure the link is closed (left `Closed`).
+pub fn link_write_all(mut l: Link, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let cur = std.mem.replace(mut l, Link.Closed)
+    match move cur {
+        Link.Closed => fail up_err("connection closed"),
+        Link.Plain { fd } => {
+            let r: Option<UpError> = try { plain_write_all(fd, data, deadline_ns)?; .None } catch { e => .Some(e) }
+            if r is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+            set_link(mut l, Link.Plain { fd })
+        }
+        Link.Tls { stream } => {
+            let s2 = tls_write_all(move stream, data, deadline_ns)?
+            set_link(mut l, Link.Tls { stream: s2 })
+        }
+    }
+}
+
+/// Reads what arrives next onto `into`; 0 means the peer closed. On failure the link is closed.
+pub fn link_read_some(mut l: Link, mut into: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let cur = std.mem.replace(mut l, Link.Closed)
+    match move cur {
+        Link.Closed => fail up_err("connection closed"),
+        Link.Plain { fd } => {
+            let r: Result<u64, UpError> = try { .Ok(plain_read_some(fd, mut into, deadline_ns)?) } catch { e => .Err(e) }
+            match r {
+                .Ok(n) => {
+                    set_link(mut l, Link.Plain { fd })
+                    n
+                }
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                }
+            }
+        }
+        Link.Tls { stream } => {
+            let (s2, n) = tls_read_some(move stream, mut into, deadline_ns)?
+            set_link(mut l, Link.Tls { stream: s2 })
+            n
+        }
+    }
+}
+
+priv fn set_link(mut l: Link, move v: Link) needs { std.sys.Net } {
+    let old = std.mem.replace(mut l, move v)
+    link_close(move old)
+}
+
+pub fn link_close(move l: Link) needs { std.sys.Net } {
+    match move l {
+        Link.Closed => (),
+        Link.Plain { fd } => std.sys.Net.close_quiet(move fd),
+        Link.Tls { stream } => {
+            let _ = stream.shutdown_write().close()
+        }
+    }
+}
+
+priv fn tls_seed() -> [u8; 32] needs { std.sys.Random } fails { UpError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail up_err("no randomness for TLS") }
+    if raw.len() != 32 { fail up_err("no randomness for TLS") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    seed
+}
+
+/// Opens a TLS 1.3 connection to `addr`, verifying the certificate for `host` (the address
+/// itself when `host` is empty) against `trust`, offering `alpn`.
+pub fn tls_connect(addr: std.sys.SocketAddr, host: str, alpn: str, trust: gauze.tls.TrustStore, deadline_ns: u64) -> Link needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    let name_text = if host.is_empty() { addr.ip().text() } else { host.clone() }
+    let server_name = try { gauze.tls.ServerName.parse(name_text)? } catch { gauze.tls.BadServerName { .. } => fail up_err("bad TLS name '$name_text'") }
+    let seed = tls_seed()?
+    let fd = tcp_connect(addr, deadline_ns)?
+    let cfg = gauze.tls.ClientConfig { server_name, roots: trust.clone(), alpn: if alpn.is_empty() { [] } else { [alpn.clone()] } }
+    let initial = gauze.tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    let step: u64 = 20
+    loop (hs: gauze.tls.io.Handshake = initial) {
+        if timed_out(deadline_ns) {
+            hs.close()
+            fail up_err("TLS handshake timed out")
+        }
+        let drive = try { hs.advance()? } catch { e => fail up_err(tls_text(e)) }
+        match drive {
+            gauze.tls.io.Drive.Open { stream } => break Link.Tls { stream },
+            gauze.tls.io.Drive.Waiting { hs: next } => {
+                step = nap(step)
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn conn_close(move c: Conn) needs { std.sys.Net } {
+    let Conn { link, .. } = move c
+    link_close(move link)
+}
+
+// ---------------------------------------------------------------------------------------------
+// DNS-over-TLS and DNS-over-HTTPS on the worker's persistent connection
+
+/// Takes the worker's connection if it is to `t`, else closes it and opens a new one.
+priv fn conn_for(mut w: Worker, t: UpTarget, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    let cur = std.mem.replace(mut w.conn, .None)
+    if move cur is .Some(c) {
+        if c.target == t { return c }
+        conn_close(move c)
+    }
+    let alpn = if t.kind == gauze.config.UpstreamKind.Https { "http/1.1" } else { "dot" }
+    let link = tls_connect(t.addr, t.host, alpn, w.trust, deadline_ns)?
+    Conn { target: t.clone(), link, rx: std.bytes.Bytes.new(), used: 0 }
+}
+
+/// One exchange over the persistent DoT/DoH connection, reconnecting once when a reused
+/// connection turns out to be dead (servers close idle connections).
+priv fn encrypted_exchange(mut w: Worker, t: UpTarget, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    for attempt in 0..2 {
+        let c = conn_for(mut w, t, deadline_ns)?
+        let reused = c.used > 0
+        let r: Result<gauze.dns.Answer, UpError> = try {
+            .Ok(if t.kind == gauze.config.UpstreamKind.Https {
+                doh_on(mut c, query, id, qname, qtype, deadline_ns, mut resp)?
+            } else {
+                framed_exchange(mut c.link, mut c.rx, query, id, qname, qtype, deadline_ns, mut resp)?
+            })
+        } catch {
+            e => .Err(e),
+        }
+        match r {
+            .Ok(a) => {
+                c.used += 1
+                if c.link is Link.Closed {
+                    conn_close(move c)
+                } else {
+                    let old = std.mem.replace(mut w.conn, .Some(c))
+                    if move old is .Some(o) { conn_close(move o) }
+                }
+                return a
+            }
+            .Err(e) => {
+                conn_close(move c)
+                if !reused || attempt == 1 || timed_out(deadline_ns) { fail e }
+            }
+        }
+    }
+    fail up_err("connection failed")
+}
+
+/// A DoH POST of `query` on `c`; reads one response (keep-alive unless the server says close).
+priv fn doh_on(mut c: Conn, query: [u8], id: u16, qname: str, qtype: u16, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let req = std.bytes.Bytes.with_capacity(256 + query.len())
+    req.push_str("POST ${c.target.path} HTTP/1.1\r\nHost: ")
+    req.push_str(if c.target.host.is_empty() { c.target.addr.ip().text() } else { c.target.host.clone() })
+    req.push_str("\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: ")
+    req.push_u64(query.len())
+    req.push_str("\r\n\r\n")
+    req.push_bytes(query)
+    link_write_all(mut c.link, req, deadline_ns)?
+    c.rx.clear()
+    let close = http_read_response(mut c.link, mut c.rx, DNS_MAX, deadline_ns, mut resp)?
+    if close {
+        let l = std.mem.replace(mut c.link, Link.Closed)
+        link_close(move l)
+    }
+    match check_answer(resp, id, qname, qtype) {
+        .Some(a) => a,
+        .None => fail up_err("DoH answer did not match the question"),
+    }
+}
+
+/// Reads one HTTP response on `link` into `body` (at most `max` bytes), using `rx` as the
+/// receive buffer (leftover bytes stay in it). Fails unless the status is 200. Returns whether
+/// the connection must be closed afterwards.
+pub fn http_read_response(mut link: Link, mut rx: std.bytes.Bytes, max: u64, deadline_ns: u64, mut body: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let head = http_read_head(mut link, mut rx, deadline_ns)?
+    if head.status != 200 { fail up_err("HTTP status ${head.status}") }
+    http_read_body(mut link, mut rx, head, max, deadline_ns, mut body)?
+}
+
+/// Reads until a complete response head is in `rx` and parses it.
+pub fn http_read_head(mut link: Link, mut rx: std.bytes.Bytes, deadline_ns: u64) -> HttpHead needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    loop {
+        let h = try { parse_http_head(rx)? } catch { HttpBad { what } => fail up_err("HTTP: $what") }
+        if h is .Some(x) { break x }
+        let n = link_read_some(mut link, mut rx, deadline_ns)?
+        if n == 0 { fail up_err("connection closed") }
+    }
+}
+
+/// Reads the body that follows `head` (already parsed from the front of `rx`) into `body`.
+/// Returns whether the connection must be closed afterwards.
+pub fn http_read_body(mut link: Link, mut rx: std.bytes.Bytes, head: HttpHead, max: u64, deadline_ns: u64, mut body: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { UpError } {
+    let start = head.head_len
+    if head.chunked {
+        body.clear()
+        let st = Dechunk { at: start, in_trailers: false }
+        while true {
+            let done = try { dechunk_more(rx, mut st, max, mut body)? } catch { HttpBad { what } => fail up_err("HTTP: $what") }
+            if done is .Some(end) {
+                rx.consume(end)
+                return head.close
+            }
+            let n = link_read_some(mut link, mut rx, deadline_ns)?
+            if n == 0 { fail up_err("connection closed") }
+        }
+        return true
+    }
+    if head.content_length is .Some(cl) {
+        if cl > max { fail up_err("HTTP body too large") }
+        while rx.len() < start + cl {
+            let n = link_read_some(mut link, mut rx, deadline_ns)?
+            if n == 0 { fail up_err("connection closed") }
+        }
+        body.clear()
+        body.push_bytes(rx.view_range(start, start + cl))
+        rx.consume(start + cl)
+        return head.close
+    }
+    // No length: the body runs to the end of the connection.
+    while true {
+        if rx.len() - start > max { fail up_err("HTTP body too large") }
+        let n = link_read_some(mut link, mut rx, deadline_ns)?
+        if n == 0 { break }
+    }
+    body.clear()
+    body.push_bytes(rx.view_range(start, rx.len()))
+    rx.clear()
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asking the configured upstreams in order
+
+/// The result of asking the upstreams: the raw answer is in the buffer passed in.
+pub struct Asked {
+    pub answer: gauze.dns.Answer
+    /// Index of the upstream (in `Worker.ups`) that answered; `std.u64.MAX` for the router.
+    pub via: u64
+}
+
+/// Exchange with one upstream by kind (UDP retries over TCP when the answer is truncated).
+pub fn exchange_with(mut w: Worker, t: UpTarget, qname: str, qtype: u16, do_bit: bool, cd: bool, deadline_ns: u64, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    let id = if t.kind == gauze.config.UpstreamKind.Https { 0u16 } else { random_id() }
+    let q = std.bytes.Bytes.with_capacity(512)
+    try { build_query(id, qname, qtype, do_bit, cd, mut q)? } catch { gauze.dns.Bad { .. } => fail up_err("cannot write the query") }
+    match t.kind {
+        gauze.config.UpstreamKind.Plain => {
+            let a = udp_exchange(t.addr, q, id, qname, qtype, deadline_ns, mut resp)?
+            if a.truncated {
+                tcp_exchange(t.addr, q, id, qname, qtype, deadline_ns, mut resp)?
+            } else {
+                a
+            }
+        }
+        _ => encrypted_exchange(mut w, t, q, id, qname, qtype, deadline_ns, mut resp)?,
+    }
+}
+
+/// Consecutive failures, on different names, before an upstream is skipped.
+pub const DOWN_AFTER: u64 = 3
+
+/// While every upstream is down, one query may probe them this often.
+pub const PROBE_EVERY_NS: u64 = 3_000_000_000
+
+/// FNV-1a of `s` (tells names apart for failure counting without keeping them).
+pub fn name_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let b: [u8] = s
+    for c in b {
+        h = h ^ c.to_u64()
+        h = std.u64.wrapping_mul(h, 0x100_0000_01b3)
+    }
+    h
+}
+
+/// Asks the worker's upstreams in order, within one overall deadline (`query_deadline_ms`),
+/// each try bounded by `upstream_timeout_ms`, recording health in `live`. Upstreams marked
+/// down are skipped; when all are, the query fails at once except for one probe every
+/// `PROBE_EVERY_NS`. The raw answer is left in `resp`.
+pub fn ask_upstreams(live: view Shared<Mutex<Live>>, mut w: Worker, qname: str, qtype: u16, do_bit: bool, cd: bool, mut resp: std.bytes.Bytes) -> Asked needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    if w.ups.is_empty() { fail up_err("no upstream resolvers configured") }
+    let now = now_ns()
+    let overall = now + w.cfg.query_deadline_ms * 1_000_000
+    let order: Vec<u64> = Shared.with_mutex(live) { mut l =>
+        let healthy: Vec<u64> = []
+        for i in 0..w.ups.len() {
+            let until: u64 = l.upstream_down.get_cloned_str(w.ups[i].name) ?? 0
+            if until <= now { healthy.push(i) }
+        }
+        if !healthy.is_empty() {
+            healthy
+        } else if now >= l.upstream_probe_at {
+            // Everything is down: this query probes (in settings order); the next ones wait.
+            l.upstream_probe_at = now + PROBE_EVERY_NS
+            let all: Vec<u64> = []
+            for i in 0..w.ups.len() { all.push(i) }
+            all
+        } else {
+            []
+        }
+    }
+    if order.is_empty() { fail up_err("every upstream is down") }
+    let h = name_hash(qname)
+    let last_err: str = ""
+    for i in order {
+        let start = now_ns()
+        if start >= overall { break }
+        let t = w.ups[i].clone()
+        let per_try = start + w.cfg.upstream_timeout_ms * 1_000_000
+        let deadline = if per_try < overall { per_try } else { overall }
+        let r: Result<gauze.dns.Answer, UpError> = try { .Ok(exchange_with(mut w, t, qname, qtype, do_bit, cd, deadline, mut resp)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(a) => {
+                note_upstream(live, t.name, "", h, 0)
+                return Asked { answer: a, via: i }
+            }
+            .Err(e) => {
+                note_upstream(live, t.name, e.what, h, now_ns())
+                last_err = "${t.name}: ${e.what}"
+            }
+        }
+    }
+    fail up_err(if last_err.is_empty() { "out of time" } else { last_err })
+}
+
+priv fn note_upstream(live: view Shared<Mutex<Live>>, name: str, err: str, name_h: u64, now: u64) {
+    Shared.with_mutex(live) { mut l =>
+        if err.is_empty() {
+            l.stats.upstream_ok += 1
+            // Only touch the maps when something changes.
+            if l.upstream_down.contains_str(name) { let _ = l.upstream_down.remove(name) }
+            if l.upstream_fails.contains_str(name) { let _ = l.upstream_fails.remove(name) }
+            let known = l.upstream_health.get_cloned_str(name)
+            if !(known is .Some(k) && k.is_empty()) { l.upstream_health.insert(name.clone(), "") }
+        } else {
+            l.stats.upstream_err += 1
+            let f: UpFails = l.upstream_fails.get_cloned_str(name) ?? UpFails { count: 0, last: 0 }
+            let g = if f.count == 0 || f.last != name_h { UpFails { count: f.count + 1, last: name_h } } else { f }
+            l.upstream_fails.insert(name.clone(), g)
+            if g.count >= DOWN_AFTER { l.upstream_down.insert(name.clone(), now + UPSTREAM_SKIP_NS) }
+            l.upstream_health.insert(name.clone(), err.clone())
+        }
+    }
+}
+
+/// Asks the worker's upstream list without a `Live` (for `https_get`'s name lookups): no health
+/// tracking, first answer wins.
+pub fn ask_detached(mut w: Worker, qname: str, qtype: u16, mut resp: std.bytes.Bytes) -> gauze.dns.Answer needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UpError } {
+    if w.ups.is_empty() { fail up_err("no upstream resolvers configured") }
+    let last: str = ""
+    for i in 0..w.ups.len() {
+        let t = w.ups[i].clone()
+        let deadline = now_ns() + w.cfg.upstream_timeout_ms * 1_000_000
+        let r: Result<gauze.dns.Answer, UpError> = try { .Ok(exchange_with(mut w, t, qname, qtype, false, false, deadline, mut resp)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(a) => return a,
+            .Err(e) => last = "${t.name}: ${e.what}",
+        }
+    }
+    fail up_err(last)
+}

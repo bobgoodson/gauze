@@ -1,0 +1,7 @@
+/// Vendored copy of Blood's `pkg/tls/io` (v0.0.19, MIT), renamed to `gauze.tls.io`.
+Package {
+    name: "gauze_tls_io"
+    version: "0.0.19"
+    caps: [.Net]
+    deps: [Dep { name: "gauze_tls", caps: [] }]
+}

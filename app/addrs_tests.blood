@@ -1,0 +1,102 @@
+namespace gauze
+
+priv fn ip(t: str) -> Vec<u8> {
+    gauze.config.parse_ip(t) ?? []
+}
+
+test "macOS ifconfig: home IPv6 addresses, one stable per /64, no tunnels or link-local" {
+    let text = """
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+	inet6 ::1 prefixlen 128
+	inet6 fe80::1%lo0 prefixlen 64 scopeid 0x1
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet6 fe80::1a2b:3c4d:5e6f:7a8c%en0 prefixlen 64 secured scopeid 0x6
+	inet6 2001:db8:1234:5600:1a2b:3c4d:5e6f:7a8b prefixlen 64 autoconf secured
+	inet6 2001:db8:1234:5600:1111:2222:3333:4444 prefixlen 64 autoconf temporary
+	inet6 2001:db8:1234:5601::9 prefixlen 64 autoconf temporary
+	inet6 2001:db8:9999:1::1 prefixlen 64 deprecated autoconf
+	inet6 fd00:1:2:3:1a2b:3c4d:5e6f:7a8b prefixlen 64 autoconf secured
+	inet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+	inet6 fd7a:115c:a1e0::1 --> fd7a:115c:a1e0::1 prefixlen 128
+	inet6 2001:db8:77::1 prefixlen 64
+"""
+    let all = parse_ifconfig6(text)
+    assert all.len() == 10
+    assert all[4].temporary
+    assert all[6].unusable
+    assert all[8].p2p
+    assert all[8].iface == "utun3"
+    let picked = pick_v6(all)
+    assert picked == [ip("2001:db8:1234:5600:1a2b:3c4d:5e6f:7a8b"), ip("fd00:1:2:3:1a2b:3c4d:5e6f:7a8b"), ip("2001:db8:1234:5601::9")]
+}
+
+test "Linux /proc/net/if_inet6" {
+    let text = """
+00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000211223344556677 02 40 20 80     eth0
+20010db8123456000211223344556677 02 40 00 00     eth0
+20010db812345600aaaabbbbccccdddd 02 40 00 01     eth0
+20010db812345700000000000000beef 02 40 00 20     eth0
+fd7a115ca1e000000000000000000001 05 80 00 00 tailscale0
+"""
+    let all = parse_if_inet6(text)
+    assert all.len() == 6
+    assert all[3].temporary
+    assert all[4].unusable
+    assert pick_v6(all) == [ip("2001:db8:1234:5600:211:2233:4455:6677")]
+    assert parse_if_inet6("garbage\n\nzz 1 2 3 4 eth0").is_empty()
+}
+
+test "a new prefix reaches core: home devices on it are no longer refused" {
+    let s = gauze.config.defaults()
+    s.allow_public_clients = false
+    let l = gauze.core.Live.new(move s, 0)
+    l.self_addrs = [[192, 168, 1, 20]]
+    let phone = ip("2001:db8:1234:5600:abcd::1")
+    assert !gauze.core.is_home_client(phone.view_of(), l.self_addrs.view_of(), l.home_nets.view_of())
+    let addrs: Vec<Vec<u8>> = [[192, 168, 1, 20], ip("2001:db8:1234:5600:1a2b:3c4d:5e6f:7a8b")]
+    assert update_self_addrs(mut l, addrs)
+    assert gauze.core.is_home_client(phone.view_of(), l.self_addrs.view_of(), l.home_nets.view_of())
+    // Same set in another order, or an empty read (network down): no change.
+    assert !update_self_addrs(mut l, [ip("2001:db8:1234:5600:1a2b:3c4d:5e6f:7a8b"), [192, 168, 1, 20]])
+    assert !update_self_addrs(mut l, [])
+    assert l.self_addrs.len() == 2
+}
+
+test "IPv4: only real LAN interfaces (macOS ifconfig and Linux ip -o)" {
+    let mac = """
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.21 netmask 0xffffff00 broadcast 192.168.1.255
+bridge100: flags=8863<UP> mtu 1500
+	inet 10.0.0.1 --> 10.0.0.2 netmask 0xffffff00
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+	inet 100.64.0.9 --> 100.64.0.9 netmask 0xffffffff
+"""
+    assert pick_v4(parse_v4(mac)) == [[192, 168, 1, 20], [192, 168, 1, 21]]
+    let linux = """
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 192.168.1.5/24 brd 192.168.1.255 scope global dynamic eth0\\       valid_lft 86000sec
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+4: tailscale0    inet 100.64.0.7/32 scope global tailscale0
+5: wg0    inet 10.8.0.1/24 scope global wg0
+"""
+    let all = parse_v4(linux)
+    assert all.len() == 5
+    assert all[1].iface == "eth0"
+    assert pick_v4(all) == [[192, 168, 1, 5]]
+}
+
+test "a read with no IPv4 address keeps the previous IPv4 addresses" {
+    let l = gauze.core.Live.new(gauze.config.defaults(), 0)
+    l.self_addrs = [[192, 168, 1, 20]]
+    let v6 = ip("2001:db8:1234:5600::1")
+    assert update_self_addrs(mut l, [v6.clone()])
+    assert l.self_addrs == [[192, 168, 1, 20], v6.clone()]
+    assert !update_self_addrs(mut l, [v6.clone()])
+}

@@ -1,0 +1,309 @@
+/// The tables built into Gauze: one-click services, the bypass list and the list catalog.
+///
+/// Service domains were written for Gauze from the services' own published domains and public
+/// knowledge of what their apps contact (in the spirit of AdGuard Home's open "blocked
+/// services" list, not copied from it). Each domain is blocked as a Subtree: the name and
+/// everything under it.
+namespace gauze.filter
+
+priv fn svc(move id: str, move name: str, move domains: Vec<str>) -> Service {
+    Service { id, name, domains }
+}
+
+/// The built-in service table, in a fixed order: index `i` owns `service_bit(i)`. New services
+/// go at the end (the order is saved in parents' settings as bits). At most 40.
+///
+/// Some services share infrastructure, so blocking one can dent another: Facebook's `fbcdn.net`
+/// also serves Instagram and Messenger pictures, Xbox Live also signs in Minecraft (Bedrock),
+/// and Twitch's video network (`live-video.net`, Amazon IVS) carries a few other live sites.
+pub fn services() -> Vec<Service> {
+    [
+        svc("tiktok", "TikTok", [
+            "tiktok.com", "tiktokv.com", "tiktokv.us", "tiktokv.eu", "tiktokw.us", "tiktokcdn.com",
+            "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokd.net", "tiktokd.org", "ttwstatic.com",
+            "ttlivecdn.com", "ibytedtos.com", "ibyteimg.com", "ipstatp.com", "muscdn.com", "musical.ly",
+            "tik-tokapi.com", "byteoversea.com", "isnssdk.com", "sgsnssdk.com", "bytedapm.com",
+            "byteintlapi.com",
+        ]),
+        svc("youtube", "YouTube", [
+            "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "youtubei.googleapis.com",
+            "youtube.googleapis.com", "youtube-nocookie.com", "youtubekids.com", "yt.be", "yt3.ggpht.com",
+            "youtube-ui.l.google.com", "wide-youtube.l.google.com", "youtubeeducation.com",
+            "youtubegaming.com", "youtube.co.uk",
+        ]),
+        svc("roblox", "Roblox", [
+            "roblox.com", "rbxcdn.com", "rbx.com", "robloxlabs.com", "ro.blox.com", "rbxinfra.com",
+            "roblox.cn",
+        ]),
+        svc("fortnite", "Fortnite (Epic Games)", [
+            "fortnite.com", "epicgames.com", "epicgames.dev", "epicgames.net", "unrealengine.com",
+            "epicgamescdn.com",
+        ]),
+        svc("minecraft", "Minecraft", [
+            "minecraft.net", "mojang.com", "minecraftservices.com", "minecraft-services.net",
+            "minecraftshop.com",
+        ]),
+        svc("instagram", "Instagram", [
+            "instagram.com", "cdninstagram.com", "instagr.am", "ig.me",
+        ]),
+        svc("snapchat", "Snapchat", [
+            "snapchat.com", "snap.com", "sc-cdn.net", "sc-static.net", "sc-prod.net", "snapkit.com",
+            "snap-dev.net", "snapads.com", "bitmoji.com", "feelinsonice-hrd.appspot.com",
+        ]),
+        svc("discord", "Discord", [
+            "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media",
+            "discordcdn.com", "discord.co", "discord.gift", "discord.new", "discordstatus.com",
+            "dis.gd", "discord.dev",
+        ]),
+        svc("whatsapp", "WhatsApp", [
+            "whatsapp.com", "whatsapp.net", "wa.me", "whatsapp.biz",
+        ]),
+        svc("facebook", "Facebook", [
+            "facebook.com", "fb.com", "fbcdn.net", "fbsbx.com", "facebook.net", "fb.me", "fb.gg",
+            "fb.watch",
+        ]),
+        svc("messenger", "Messenger", [
+            "messenger.com", "m.me",
+        ]),
+        svc("x", "X (Twitter)", [
+            "x.com", "twitter.com", "twimg.com", "t.co", "twttr.com", "pscp.tv", "periscope.tv",
+            "twtrdns.net",
+        ]),
+        svc("reddit", "Reddit", [
+            "reddit.com", "redd.it", "redditmedia.com", "redditstatic.com", "reddit.map.fastly.net",
+        ]),
+        svc("twitch", "Twitch", [
+            "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "twitchapps.com",
+            "ext-twitch.tv", "live-video.net",
+        ]),
+        svc("kick", "Kick", [
+            "kick.com",
+        ]),
+        svc("netflix", "Netflix", [
+            "netflix.com", "netflix.net", "nflxext.com", "nflximg.com", "nflximg.net", "nflxso.net",
+            "nflxvideo.net", "nflxsearch.net",
+        ]),
+        svc("disneyplus", "Disney+", [
+            "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com", "disneystreaming.com",
+            "dssedge.com", "registerdisney.go.com",
+        ]),
+        svc("primevideo", "Prime Video", [
+            "primevideo.com", "aiv-cdn.net", "aiv-delivery.net", "amazonvideo.com", "pv-cdn.net",
+            "atv-ps.amazon.com", "atv-ps-eu.amazon.com", "atv-ext.amazon.com", "atv-ext-eu.amazon.com",
+        ]),
+        svc("spotify", "Spotify", [
+            "spotify.com", "scdn.co", "spotifycdn.com", "spotifycdn.net", "spoti.fi", "pscdn.co",
+            "spotilocal.com", "audio-ak-spotify-com.akamaized.net", "heads-ak-spotify-com.akamaized.net",
+        ]),
+        svc("steam", "Steam", [
+            "steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com",
+            "steamgames.com", "steamusercontent.com", "steamserver.net", "steam-chat.com",
+            "valvesoftware.com", "steamcdn-a.akamaihd.net", "s.team",
+        ]),
+        svc("playstation", "PlayStation Network", [
+            "playstation.com", "playstation.net", "playstationnetwork.com", "sonyentertainmentnetwork.com",
+        ]),
+        svc("xbox", "Xbox Live", [
+            "xbox.com", "xboxlive.com", "xboxab.com", "xboxservices.com", "gamepass.com",
+        ]),
+        svc("nintendo", "Nintendo online", [
+            "nintendo.com", "nintendo.net", "nintendo.co.uk", "nintendo.co.jp", "nintendo.de",
+            "nintendo-europe.com",
+        ]),
+        svc("pinterest", "Pinterest", [
+            "pinterest.com", "pinimg.com", "pin.it", "pinterest.co.uk", "pinterest.ca", "pinterest.com.au",
+            "pinterest.de", "pinterest.fr",
+        ]),
+        svc("telegram", "Telegram", [
+            "telegram.org", "telegram.me", "t.me", "telegra.ph", "telesco.pe", "tdesktop.com",
+            "telegram.dog", "cdn-telegram.org",
+        ]),
+        svc("signal", "Signal", [
+            "signal.org", "whispersystems.org", "signal.me", "signal.group",
+        ]),
+        svc("bereal", "BeReal", [
+            "bereal.com", "bereal.team", "bere.al",
+        ]),
+        svc("threads", "Threads", [
+            "threads.net", "threads.com",
+        ]),
+        svc("chatgpt", "ChatGPT (OpenAI)", [
+            "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "sora.com",
+        ]),
+        svc("characterai", "Character.AI", [
+            "character.ai", "c.ai",
+        ]),
+        svc("tumblr", "Tumblr", [
+            "tumblr.com", "tmblr.co",
+        ]),
+        svc("randomchat", "Random video chat (Omegle-style)", [
+            "omegle.com", "ome.tv", "chatroulette.com", "emeraldchat.com", "chathub.cam", "camsurf.com",
+            "shagle.com", "chatrandom.com", "azarlive.com", "coomeet.com", "bazoocam.org", "chatspin.com",
+        ]),
+        svc("tinder", "Tinder", [
+            "tinder.com", "gotinder.com",
+        ]),
+        svc("yubo", "Yubo", [
+            "yubo.live",
+        ]),
+        svc("vrchat", "VRChat", [
+            "vrchat.com", "vrchat.cloud",
+        ]),
+        svc("max", "Max (HBO)", [
+            "max.com", "hbomax.com", "hbo.com",
+        ]),
+    ]
+}
+
+/// The service index for `id`, or `.None`.
+pub fn service_index(id: str) -> Option<u64> {
+    let ss = services()
+    for i in 0..ss.len() {
+        if ss[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Encrypted-DNS resolvers, relays and the VPN / web-proxy services children use to step round
+/// the filter (`TAG_BYPASS`, matched as Subtree). Blocking a name only stops a device finding
+/// it by DNS: a resolver reached by raw IP (`8.8.8.8`, DoH by address) or a VPN app with
+/// built-in addresses needs the router's firewall. Gauze's own upstream connections go by IP,
+/// so blocking these never affects Gauze itself.
+///
+/// `doh.dns.apple.com` is left out on purpose: Apple's own system services use it.
+pub fn bypass_names() -> Vec<str> {
+    [
+        // Google
+        "dns.google", "dns.google.com", "dns64.dns.google", "8888.google",
+        // Cloudflare (the Firefox and Chrome variants too)
+        "cloudflare-dns.com", "one.one.one.one", "1dot1dot1dot1.cloudflare-dns.com",
+        "cloudflare-gateway.com", "dns.cloudflare.com",
+        // Quad9
+        "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net", "dns12.quad9.net",
+        // OpenDNS / Cisco Umbrella
+        "doh.opendns.com", "dns.opendns.com", "doh.familyshield.opendns.com", "doh.umbrella.com",
+        "dns.umbrella.com",
+        // NextDNS, AdGuard DNS, CleanBrowsing, Mullvad, Control D, DNS.SB
+        "nextdns.io", "dns.nextdns.io", "adguard-dns.com", "dns.adguard.com", "dns-family.adguard.com",
+        "doh.cleanbrowsing.org", "dns.cleanbrowsing.org", "doh.mullvad.net", "dns.mullvad.net",
+        "dns.controld.com", "freedns.controld.com", "dns.sb", "doh.dns.sb", "doh.sb",
+        // Other well-known public DoH / DoT resolvers
+        "dns0.eu", "doh.xfinity.com", "doh.applied-privacy.net", "dns.digitale-gesellschaft.ch",
+        "doh.libredns.gr", "doh.ffmuc.net", "dns.switch.ch", "dns.alidns.com", "doh.pub",
+        "doh.360.cn", "dns.twnic.tw", "dns.njal.la", "ordns.he.net", "doh.tiar.app",
+        "dns.rabbitdns.org", "dns.decloudus.com", "dns.brahma.world",
+        "dns.comss.one", "dns.surfsharkdns.com", "dns.bebasid.com",
+        // Free VPN and proxy apps children install
+        "hola.org", "holavpn.net", "windscribe.com", "windscribe.net", "psiphon.ca", "psiphon3.com",
+        "ultrasurf.us", "hotspotshield.com", "betternet.co", "tunnelbear.com", "urban-vpn.com",
+        "browsec.com", "zenmate.com", "touchvpn.net", "protonvpn.com", "vpnbook.com", "hide.me",
+        "hidemyass.com", "turbovpn.com",
+        // Web proxies
+        "croxyproxy.com", "proxysite.com", "kproxy.com", "hidester.com", "proxyium.com",
+        "4everproxy.com", "blockaway.net", "croxy.network",
+    ]
+}
+
+/// Names devices ask to learn whether the network wants them to keep encrypted DNS or relays
+/// off. The policy answers them with NXDOMAIN (not a block address): Firefox then turns its own
+/// DNS-over-HTTPS off, and iPhones, iPads and Macs turn iCloud Private Relay off for this network
+/// (showing the user a notice).
+pub fn canary_names() -> Vec<str> {
+    ["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com", "mask-canary.icloud.com"]
+}
+
+/// True when `name` is one of `canary_names()` (case-insensitive, trailing dot allowed). No
+/// allocation.
+pub fn is_canary(name: [u8]) -> bool {
+    let n = name.len()
+    if n > 0 && name[n - 1] == '.' { n -= 1 }
+    let w: [u8] = name[0..n]
+    eq_lower(w, "use-application-dns.net") || eq_lower(w, "mask.icloud.com")
+        || eq_lower(w, "mask-h2.icloud.com") || eq_lower(w, "mask-canary.icloud.com")
+}
+
+priv fn cat(move id: str, move name: str, move url: str, format: Format, tags: u64, default_on: bool, move description: str) -> Catalog {
+    Catalog { id, name, url, format, tags, default_on, description }
+}
+
+/// The base of HaGeZi's lists (GPL-3.0; Gauze downloads them on the user's machine and does
+/// not redistribute them).
+priv const HAGEZI: str = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/"
+
+/// The built-in catalog of well-known lists (ads, trackers, malware, adult, gambling...).
+///
+/// Picked 23 Dec 2026 for being actively maintained, free to use at home and known for few
+/// false positives. URLs, formats and sizes were checked by downloading each one. One list per
+/// job is on by default so the same domains aren't held twice; category lists (adult,
+/// gambling, social, drugs, bypass) cost nothing to the profiles that don't block those tags.
+///
+/// Licences: HaGeZi and OISD GPL-3.0, StevenBlack MIT, The Block List Project MIT,
+/// Phishing Army free for personal use only (so it stays off by default). No dating or violence
+/// list is offered yet: none we found is maintained and accurate enough; the one-click services
+/// (Tinder, random video chat) cover the worst of dating for now.
+pub fn catalog() -> Vec<Catalog> {
+    [
+        cat("hagezi-multi", "Ads and trackers (HaGeZi Multi Normal)", "${HAGEZI}multi.txt", Format.Adblock,
+            TAG_ADS | TAG_TRACKERS, true,
+            "Blocks ads, trackers, telemetry and the worst malware with very few broken sites. About 200 000 entries."),
+        cat("hagezi-light", "Ads and trackers, light (HaGeZi Light)", "${HAGEZI}light.txt", Format.Adblock,
+            TAG_ADS | TAG_TRACKERS, false,
+            "A smaller ads and trackers list for small machines. Use instead of the Normal list, not with it."),
+        cat("hagezi-pro", "Ads and trackers, strict (HaGeZi Pro)", "${HAGEZI}pro.txt", Format.Adblock,
+            TAG_ADS | TAG_TRACKERS, false,
+            "Blocks more than Normal; now and then a site needs an allow. Use instead of Normal."),
+        cat("stevenblack", "Ads and malware (StevenBlack unified hosts)", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", Format.Hosts,
+            TAG_ADS | TAG_TRACKERS | TAG_MALWARE, false,
+            "The classic Pi-hole list: ads and malware hosts, about 90 000 names."),
+        cat("oisd-big", "Ads, trackers and malware (OISD big)", "https://big.oisd.nl/", Format.Adblock,
+            TAG_ADS | TAG_TRACKERS | TAG_MALWARE, false,
+            "A popular all-round list built to block without breaking. About 220 000 entries."),
+        cat("hagezi-tif", "Malware, phishing and scams (HaGeZi Threat Intelligence)", "${HAGEZI}tif.medium.txt", Format.Adblock,
+            TAG_MALWARE | TAG_SCAM, true,
+            "Domains known for malware, phishing, scams and crypto-jacking, from many threat feeds, updated daily."),
+        cat("hagezi-fake", "Fake shops and scams (HaGeZi Fake)", "${HAGEZI}fake.txt", Format.Adblock,
+            TAG_SCAM, true,
+            "Fake shops, fake streaming sites, subscription traps and other rip-offs."),
+        cat("phishing-army", "Phishing (Phishing Army)", "https://phishing.army/download/phishing_army_blocklist.txt", Format.Domains,
+            TAG_SCAM, false,
+            "Community phishing domains. Free for personal use only."),
+        cat("hagezi-nsfw", "Adult content (HaGeZi NSFW)", "${HAGEZI}nsfw.txt", Format.Adblock,
+            TAG_ADULT, true,
+            "Pornography and other adult sites. Only blocks for profiles that block adult content."),
+        cat("stevenblack-porn", "Adult content (StevenBlack porn extension)", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts", Format.Hosts,
+            TAG_ADULT, false,
+            "A second adult list to add for more coverage."),
+        cat("hagezi-gambling", "Gambling (HaGeZi Gambling medium)", "${HAGEZI}gambling.medium.txt", Format.Adblock,
+            TAG_GAMBLING, true,
+            "Betting, casino and lottery sites. Only blocks for profiles that block gambling."),
+        cat("hagezi-social", "Social networks (HaGeZi Social)", "${HAGEZI}social.txt", Format.Adblock,
+            TAG_SOCIAL, true,
+            "Social networks such as Facebook, Instagram, TikTok, X and Snapchat. Only blocks for profiles that block social media."),
+        cat("blp-drugs", "Drugs (The Block List Project)", "https://blocklistproject.github.io/Lists/drugs.txt", Format.Hosts,
+            TAG_DRUGS, true,
+            "Sites selling or promoting drugs. Only blocks for profiles that block drugs."),
+        cat("hagezi-piracy", "Piracy (HaGeZi Anti Piracy)", "${HAGEZI}anti.piracy.txt", Format.Adblock,
+            TAG_PIRACY, false,
+            "Pirate streaming, torrent and download sites, which often carry malware and scam ads."),
+        cat("hagezi-bypass", "Filter workarounds (HaGeZi DoH/VPN/Proxy bypass)", "${HAGEZI}doh-vpn-proxy-bypass.txt", Format.Adblock,
+            TAG_BYPASS, true,
+            "Encrypted DNS, VPN, Tor and proxy services used to get round the filter. Only blocks for profiles that block workarounds."),
+        cat("hagezi-nosafesearch", "Search engines without Safe Search (HaGeZi)", "${HAGEZI}nosafesearch.txt", Format.Adblock,
+            TAG_BYPASS, true,
+            "Search engines that can't be forced into Safe Search. Only blocks for profiles that block workarounds."),
+        cat("blp-crypto", "Crypto-mining (The Block List Project)", "https://blocklistproject.github.io/Lists/crypto.txt", Format.Hosts,
+            TAG_MALWARE, false,
+            "Sites that mine cryptocurrency in the browser."),
+        cat("blp-smarttv", "Smart TV tracking (The Block List Project)", "https://blocklistproject.github.io/Lists/smart-tv.txt", Format.Hosts,
+            TAG_TRACKERS, false,
+            "Telemetry and ads from smart TVs. May break some TV apps."),
+    ]
+}
+
+/// The catalog entry with `id`, or `.None`.
+pub fn catalog_entry(id: str) -> Option<Catalog> {
+    for c in catalog() {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}

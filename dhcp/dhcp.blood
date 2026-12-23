@@ -1,0 +1,1006 @@
+/// A minimal DHCPv4 server (RFC 2131/2132) for takeover mode: hands out addresses with Gauze as
+/// the DNS server, for routers (BT Smart Hub, many ISP boxes) that will not let you change DNS.
+/// Off unless the user turns it on; the wizard first checks no other DHCP server answers.
+///
+/// The protocol work is pure (`handle`: packet bytes in, a `Reply` out) so it is fully tested
+/// without a network. `serve` and `find_servers` are thin socket loops around it.
+namespace gauze.dhcp
+
+/// The port a DHCP server listens on.
+pub const SERVER_PORT: u16 = 67
+/// The port a DHCP client listens on.
+pub const CLIENT_PORT: u16 = 68
+/// How long an offered address is kept for the client that was offered it (seconds).
+pub const OFFER_HOLD_SECS: u64 = 60
+/// How long an address a client declined (found in use) is kept out of the pool (seconds).
+pub const DECLINE_HOLD_SECS: u64 = 3600
+/// Shortest lease Gauze hands out, whatever the settings say (seconds).
+pub const MIN_LEASE_SECS: u64 = 60
+/// Longest lease Gauze hands out (one week): short leases make undoing takeover mode quick.
+pub const MAX_LEASE_SECS: u64 = 604800
+/// Most leases kept (a hostile device inventing MAC addresses cannot grow memory past this).
+pub const MAX_LEASES: u64 = 4096
+/// Largest pool Gauze will scan (a /16).
+pub const MAX_POOL: u64 = 65536
+
+/// DHCP message types (option 53).
+pub const DISCOVER: u8 = 1
+pub const OFFER: u8 = 2
+pub const REQUEST: u8 = 3
+pub const DECLINE: u8 = 4
+pub const ACK: u8 = 5
+pub const NAK: u8 = 6
+pub const RELEASE: u8 = 7
+pub const INFORM: u8 = 8
+
+/// Option codes Gauze reads or writes.
+pub const OPT_PAD: u8 = 0
+pub const OPT_SUBNET_MASK: u8 = 1
+pub const OPT_ROUTER: u8 = 3
+pub const OPT_DNS: u8 = 6
+pub const OPT_HOSTNAME: u8 = 12
+pub const OPT_DOMAIN: u8 = 15
+pub const OPT_BROADCAST_ADDR: u8 = 28
+pub const OPT_REQUESTED_IP: u8 = 50
+pub const OPT_LEASE_TIME: u8 = 51
+pub const OPT_OVERLOAD: u8 = 52
+pub const OPT_MSG_TYPE: u8 = 53
+pub const OPT_SERVER_ID: u8 = 54
+pub const OPT_PARAMS: u8 = 55
+pub const OPT_MESSAGE: u8 = 56
+pub const OPT_T1: u8 = 58
+pub const OPT_T2: u8 = 59
+pub const OPT_CLIENT_ID: u8 = 61
+pub const OPT_END: u8 = 255
+
+priv const MAGIC_COOKIE: u32 = 0x63825363
+/// Fixed BOOTP header length before the magic cookie.
+priv const FIXED_LEN: u64 = 236
+/// Header plus the cookie: the shortest packet that can carry options.
+priv const MIN_PACKET: u64 = 240
+/// Replies are padded to the 300-byte BOOTP minimum some old clients insist on (RFC 1542).
+priv const MIN_REPLY_LEN: u64 = 300
+priv const FLAG_BROADCAST: u16 = 0x8000
+priv const MAX_HOSTNAME: u64 = 63
+
+/// One address handed to (or offered to, or kept for) a device.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Lease {
+    /// The device's hardware address, lower-case `aa:bb:cc:dd:ee:ff`.
+    pub mac: str
+    /// Dotted IPv4 address.
+    pub ip: str
+    /// The name the device gave (option 12), cleaned; empty when it gave none.
+    pub hostname: str = ""
+    /// Unix seconds. Past `expires` the address may go to another device, but the record stays
+    /// so the same device gets the same address back ("sticky").
+    pub expires: u64 = 0
+    /// A reservation: this device always gets this address and nobody else ever does.
+    pub static_lease: bool = false
+    /// True while the address is only offered (DHCPOFFER sent, no DHCPREQUEST yet).
+    pub offered: bool = false
+}
+
+/// An address kept out of the pool until `until` (unix seconds) because a client declined it.
+@derive(std.Eq, std.Show, Copy)
+pub struct Hold {
+    pub ip: u32
+    pub until: u64
+}
+
+/// Server state: the leases and the declined addresses.
+pub struct State {
+    pub leases: Vec<Lease>
+    pub holds: Vec<Hold> = []
+    /// Bumped whenever a lease, reservation or hold changes: the app saves `leases.json` when
+    /// it differs from what it last saved.
+    pub rev: u64 = 0
+    /// Another DHCP server is answering on the network: hand out no new addresses (no offers,
+    /// no NAKs that would fight it); only renew leases Gauze already gave.
+    pub hold_new: bool = false
+    /// Set by the app to make `serve_on` close its socket and return.
+    pub stop: bool = false
+}
+
+/// Builds the state from saved leases, dropping any record that is malformed (bad MAC or
+/// address) or duplicated, so a damaged leases file can never confuse the server.
+pub fn State.new(cfg: gauze.config.Dhcp, move leases: Vec<Lease>) -> State {
+    let clean: Vec<Lease> = []
+    for l in move leases {
+        if clean.len() >= MAX_LEASES { break }
+        let .Some(mac) = norm_mac(l.mac) else { continue }
+        let .Some(ip) = parse_ip(l.ip) else { continue }
+        if ip == 0 { continue }
+        let dup: bool = false
+        for c in clean {
+            if c.mac == mac || c.ip == ip_text(ip) { dup = true }
+        }
+        if dup { continue }
+        clean.push(Lease { mac, ip: ip_text(ip), hostname: clean_hostname(l.hostname), ..l })
+    }
+    State { leases: clean }
+}
+
+/// Adds or replaces a reservation: `mac` always gets `ip`. Removes any other record holding
+/// `ip`. Returns false (and changes nothing) when `mac` or `ip` is malformed.
+pub fn State.set_static(mut st: State, mac: str, ip: str, hostname: str) -> bool {
+    let .Some(m) = norm_mac(mac) else { return false }
+    let .Some(a) = parse_ip(ip) else { return false }
+    if a == 0 { return false }
+    let text: str = ip_text(a)
+    st.leases.retain { l => l.mac != m && l.ip != text }
+    st.leases.push(Lease { mac: m, ip: text, hostname: clean_hostname(hostname), static_lease: true })
+    st.rev += 1
+    true
+}
+
+/// Makes the reservations exactly `want` (from settings): adds or updates each one, and turns
+/// reservations no longer listed back into ordinary (expired) leases, so the device keeps its
+/// address if it's free but nobody is promised it any more. Malformed entries are skipped.
+/// Bumps `rev` only when something changed.
+pub fn State.sync_statics(mut st: State, want: [gauze.config.DhcpStatic]) {
+    let keep: Vec<str> = []
+    for w in want {
+        let .Some(m) = norm_mac(w.mac) else { continue }
+        let .Some(a) = parse_ip(w.ip) else { continue }
+        if a == 0 { continue }
+        keep.push(m.clone())
+        let name: str = clean_hostname(w.name)
+        let same: bool = match find_mac(st, m) {
+            .Some(i) => st.leases[i].static_lease && st.leases[i].ip == ip_text(a) && (name.is_empty() || st.leases[i].hostname == name),
+            .None => false,
+        }
+        if !same { let _ = st.set_static(m, ip_text(a), name) }
+    }
+    let changed: bool = false
+    for l in mut st.leases {
+        if l.static_lease && !keep.contains(l.mac) {
+            l.static_lease = false
+            l.expires = 0
+            changed = true
+        }
+    }
+    if changed { st.rev += 1 }
+}
+
+/// Tells the server a device was seen using `ip` (from the ARP table, say) so the address isn't
+/// offered to anyone else until `until` (unix seconds). Takeover mode needs this: devices keep
+/// the router's old leases for a while, and Gauze can't ping before offering. Does nothing for
+/// reservations, malformed input, or an address another device holds right now. Returns true
+/// when it recorded something.
+pub fn State.note_seen(mut st: State, mac: str, ip: str, until: u64, now: u64) -> bool {
+    let .Some(m) = norm_mac(mac) else { return false }
+    let .Some(a) = parse_ip(ip) else { return false }
+    if a == 0 || until <= now { return false }
+    if static_for(st, m) is .Some(_) { return false }
+    if taken_by_other(st, a, m, now) { return false }
+    let text: str = ip_text(a)
+    if find_mac(st, m) is .Some(i) {
+        let l: view Lease = st.leases[i]
+        // Already known at this address: just make sure it's kept long enough.
+        if l.ip == text {
+            if st.leases[i].expires < until || st.leases[i].offered {
+                if st.leases[i].expires < until { st.leases[i].expires = until }
+                st.leases[i].offered = false
+                st.rev += 1
+            }
+            return true
+        }
+        // It holds a live lease from us elsewhere: trust our lease, not a stale ARP entry.
+        if l.expires > now && !l.offered { return false }
+    }
+    record(mut st, m, a, until, false, "")
+    true
+}
+
+/// Where a reply goes (RFC 2131 §4.1). The server decides the address; the socket loop sends.
+@derive(std.Eq)
+pub enum Dest {
+    /// No reply is due.
+    Nowhere
+    /// `255.255.255.255:68`: the client has no address yet, asked for broadcast, or was NAKed.
+    Broadcast
+    /// The client's own address (`ciaddr`), port 68: renewals and INFORM.
+    Unicast(std.sys.Ipv4Addr)
+    /// A relay agent (`giaddr`), port 67.
+    Relay(std.sys.Ipv4Addr)
+    /// Unicast to a client that has no address yet: needs the kernel to send to `ip` at hardware
+    /// address `mac` without ARP. Plain sockets can't, so `serve` broadcasts instead (allowed).
+    Hardware { ip: std.sys.Ipv4Addr, mac: str }
+}
+
+/// One reply: the packet and where it goes. Empty `bytes` and `Dest.Nowhere` mean no reply.
+pub struct Reply {
+    pub bytes: Vec<u8>
+    pub dest: Dest
+    /// The message type sent (`OFFER`, `ACK`, `NAK`), 0 when none.
+    pub kind: u8 = 0
+}
+
+/// No reply.
+pub fn Reply.none() -> Reply {
+    Reply { bytes: [], dest: .Nowhere }
+}
+
+/// The socket address to send `dest` to. `Hardware` goes to broadcast (see `Dest.Hardware`).
+/// `broadcast` and `client_port` are normally `255.255.255.255` and 68; tests change them.
+pub fn Dest.socket_addr(d: Dest, broadcast: std.sys.Ipv4Addr, client_port: u16) -> Option<std.sys.SocketAddr> {
+    match d {
+        .Nowhere => .None,
+        .Broadcast => .Some(std.sys.SocketAddr.v4(broadcast, client_port)),
+        .Unicast(ip) => .Some(std.sys.SocketAddr.v4(ip, client_port)),
+        .Relay(ip) => .Some(std.sys.SocketAddr.v4(ip, SERVER_PORT)),
+        .Hardware { .. } => .Some(std.sys.SocketAddr.v4(broadcast, client_port)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addresses and the served network
+
+/// Parses dotted IPv4 text to its 32-bit value; `.None` when it isn't one.
+priv fn parse_ip(s: str) -> Option<u32> {
+    let r: Option<u32> = try {
+        .Some(std.sys.Ipv4Addr.parse(s)?.bits())
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    r
+}
+
+priv fn ip_text(a: u32) -> str {
+    std.sys.Ipv4Addr.from_bits(a).text()
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let i: u64 = n.to_u64() & 15
+    digits[i..i + 1].clone()
+}
+
+/// `aa:bb:cc:dd:ee:ff` for six bytes.
+priv fn mac_text(b: [u8]) -> str {
+    let s: str = ""
+    for i in 0..6 {
+        if i > 0 { s.push(":") }
+        let x: u8 = if i < b.len() { b[i] } else { 0 }
+        s.push(hex_digit(x >> 4))
+        s.push(hex_digit(x))
+    }
+    s
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Parses `aa:bb:cc:dd:ee:ff` (or with `-`) to six bytes.
+priv fn mac_bytes(s: str) -> Option<Vec<u8>> {
+    if s.len() != 17 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..6 {
+        let at: u64 = i * 3
+        let .Some(hi) = hex_value(s.byte(at)) else { return .None }
+        let .Some(lo) = hex_value(s.byte(at + 1)) else { return .None }
+        if i < 5 {
+            let sep: u8 = s.byte(at + 2)
+            if sep != ':' && sep != '-' { return .None }
+        }
+        out.push(hi * 16 + lo)
+    }
+    .Some(out)
+}
+
+/// The canonical lower-case colon form of a MAC address, or `.None`.
+priv fn norm_mac(s: str) -> Option<str> {
+    let .Some(b) = mac_bytes(s) else { return .None }
+    .Some(mac_text(b.view_of()))
+}
+
+/// Keeps a device-supplied name safe to store and show: letters, digits, `-`, `_`, `.`, at most
+/// 63 bytes. Anything else is dropped.
+priv fn clean_hostname(raw: [u8]) -> str {
+    let s: str = ""
+    for c in raw {
+        if s.len() >= MAX_HOSTNAME { break }
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if ok && c < 128 { s.push_byte(c & 127) }
+    }
+    s
+}
+
+/// The served network, worked out from the settings and this machine's address.
+@derive(Copy)
+priv struct Net4 {
+    server: u32
+    dns: u32
+    mask: u32
+    net: u32
+    bcast: u32
+    router: u32
+    start: u32
+    end: u32
+}
+
+priv fn mask_ok(m: u32) -> bool {
+    // Contiguous ones from the top, between /8 and /30.
+    let inv: u64 = (~m).to_u64()
+    let host: u64 = inv + 1
+    if (inv & host) != 0 { return false }
+    host >= 4 && host <= 16777216
+}
+
+/// Works out the served network. `.None` when the settings can't describe a usable network
+/// (bad mask, server outside it, empty or foreign range): then Gauze answers nobody.
+priv fn network(cfg: gauze.config.Dhcp, server_ip: std.sys.Ipv4Addr, dns: std.sys.Ipv4Addr) -> Option<Net4> {
+    let server: u32 = server_ip.bits()
+    let .Some(mask) = parse_ip(if cfg.netmask.is_empty() { "255.255.255.0" } else { cfg.netmask.clone() }) else { return .None }
+    if !mask_ok(mask) { return .None }
+    let net: u32 = server & mask
+    let bcast: u32 = net | ~mask
+    if server == net || server == bcast { return .None }
+    let router: u32 = if cfg.router.is_empty() { 0 } else {
+        let .Some(r) = parse_ip(cfg.router) else { return .None }
+        if (r & mask) != net || r == net || r == bcast { return .None }
+        r
+    }
+    let host_count: u64 = (~mask).to_u64() + 1
+    let (start, end): (u32, u32) = if cfg.range_start.is_empty() && cfg.range_end.is_empty() {
+        // No range given: .100 to .199 of the subnet when it's big enough, else all of it.
+        if host_count >= 256 { (net + 100, net + 199) } else { (net + 1, bcast - 1) }
+    } else {
+        let .Some(s) = parse_ip(cfg.range_start) else { return .None }
+        let .Some(e) = parse_ip(cfg.range_end) else { return .None }
+        (s, e)
+    }
+    if (start & mask) != net || (end & mask) != net || start > end { return .None }
+    let start2: u32 = if start == net { start + 1 } else { start }
+    let end2: u32 = if end == bcast { end - 1 } else { end }
+    if start2 > end2 { return .None }
+    if (end2 - start2).to_u64() + 1 > MAX_POOL { return .None }
+    let d: u32 = if dns.bits() == 0 { server } else { dns.bits() }
+    .Some(Net4 { server, dns: d, mask, net, bcast, router, start: start2, end: end2 })
+}
+
+priv fn in_subnet(n: Net4, a: u32) -> bool {
+    (a & n.mask) == n.net && a != n.net && a != n.bcast
+}
+
+priv fn in_pool(n: Net4, a: u32) -> bool {
+    a >= n.start && a <= n.end
+}
+
+/// Addresses no client may ever have: ours, the router's, the subnet's ends.
+priv fn reserved(n: Net4, a: u32) -> bool {
+    a == n.server || (n.router != 0 && a == n.router) || !in_subnet(n, a)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing a client packet
+
+priv struct Request {
+    xid: u32
+    flags: u16
+    ciaddr: u32
+    giaddr: u32
+    chaddr: Vec<u8>
+    mac: str
+    msg_type: u8 = 0
+    requested: u32 = 0
+    server_id: u32 = 0
+    has_server_id: bool = false
+    hostname: str = ""
+    params: Vec<u8> = []
+    overload: u8 = 0
+}
+
+/// Reads options in `p[from..to]` into `r`. False when an option runs past the end (the packet
+/// is then ignored). `main` is true for the options field, the only place option 52 counts.
+priv fn read_options(p: [u8], from: u64, to: u64, mut r: Request, main: bool) -> bool {
+    if to > p.len() || from > to { return false }
+    let i: u64 = from
+    while i < to {
+        let code: u8 = p[i]
+        if code == OPT_PAD { i += 1; continue }
+        if code == OPT_END { return true }
+        if i + 1 >= to { return false }
+        let len: u64 = p[i + 1].to_u64()
+        let at: u64 = i + 2
+        if at + len > to { return false }
+        let data: [u8] = p[at..at + len]
+        if code == OPT_MSG_TYPE && len == 1 {
+            r.msg_type = data[0]
+        } else if code == OPT_REQUESTED_IP && len == 4 {
+            r.requested = std.bytes.load_u32_be(data, 0)
+        } else if code == OPT_SERVER_ID && len == 4 {
+            r.server_id = std.bytes.load_u32_be(data, 0)
+            r.has_server_id = true
+        } else if code == OPT_HOSTNAME {
+            // RFC 3396: a long option may be split; join the pieces.
+            if r.hostname.len() < MAX_HOSTNAME {
+                let more: str = clean_hostname(data)
+                r.hostname.push(more)
+                if r.hostname.len() > MAX_HOSTNAME { r.hostname = clean_hostname(r.hostname[0..MAX_HOSTNAME]) }
+            }
+        } else if code == OPT_PARAMS {
+            for c in data {
+                if r.params.len() < 255 { r.params.push(c) }
+            }
+        } else if code == OPT_OVERLOAD && len == 1 && main {
+            r.overload = data[0] & 3
+        }
+        i = at + len
+    }
+    // Some clients forget the end option; what was read is still well formed.
+    true
+}
+
+/// Parses a BOOTREQUEST. `.None` for anything that isn't a well-formed Ethernet DHCP request.
+priv fn parse_request(p: [u8]) -> Option<Request> {
+    if p.len() < MIN_PACKET { return .None }
+    if p[0] != 1 || p[1] != 1 || p[2] != 6 { return .None }
+    if p[3] > 16 { return .None }
+    if std.bytes.load_u32_be(p, FIXED_LEN) != MAGIC_COOKIE { return .None }
+    let chaddr: Vec<u8> = std.slice.to_vec(p[28..44])
+    let hw: [u8] = p[28..34]
+    // No all-zero or multicast/broadcast hardware addresses.
+    if (hw[0] & 1) == 1 { return .None }
+    let zero: bool = true
+    for b in hw { if b != 0 { zero = false } }
+    if zero { return .None }
+    let r: Request = Request {
+        xid: std.bytes.load_u32_be(p, 4),
+        flags: std.bytes.load_u16_be(p, 10),
+        ciaddr: std.bytes.load_u32_be(p, 12),
+        giaddr: std.bytes.load_u32_be(p, 24),
+        mac: mac_text(hw),
+        chaddr,
+    }
+    if !read_options(p, MIN_PACKET, p.len(), mut r, true) { return .None }
+    let ov: u8 = r.overload
+    if (ov & 1) == 1 {
+        if !read_options(p, 108, 236, mut r, false) { return .None }
+    }
+    if (ov & 2) == 2 {
+        if !read_options(p, 44, 108, mut r, false) { return .None }
+    }
+    if r.msg_type < DISCOVER || r.msg_type > INFORM { return .None }
+    .Some(r)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leases
+
+priv fn find_mac(st: State, mac: str) -> Option<u64> {
+    for i in 0..st.leases.len() {
+        if st.leases[i].mac == mac { return .Some(i) }
+    }
+    .None
+}
+
+priv fn held(st: State, a: u32, now: u64) -> bool {
+    for h in st.holds {
+        if h.ip == a && h.until > now { return true }
+    }
+    false
+}
+
+/// True when another device holds `a` right now (a reservation, a live lease or a live offer).
+priv fn taken_by_other(st: State, a: u32, mac: str, now: u64) -> bool {
+    let text: str = ip_text(a)
+    for l in st.leases {
+        if l.ip == text && l.mac != mac && (l.static_lease || l.expires > now) { return true }
+    }
+    false
+}
+
+/// True when any other device has a record (even an expired one) for `a`.
+priv fn remembered_by_other(st: State, a: u32, mac: str) -> bool {
+    let text: str = ip_text(a)
+    for l in st.leases {
+        if l.ip == text && l.mac != mac { return true }
+    }
+    false
+}
+
+/// The reservation for `mac`, if any.
+priv fn static_for(st: State, mac: str) -> Option<u32> {
+    for l in st.leases {
+        if l.mac == mac && l.static_lease { return parse_ip(l.ip) }
+    }
+    .None
+}
+
+/// May `mac` have address `a` now? Reservations win; otherwise it must be in the pool, free and
+/// not reserved or held.
+priv fn may_have(st: State, n: Net4, mac: str, a: u32, now: u64) -> bool {
+    if reserved(n, a) { return false }
+    if static_for(st, mac) is .Some(s) { return s == a }
+    if !in_pool(n, a) { return false }
+    if held(st, a, now) { return false }
+    !taken_by_other(st, a, mac, now)
+}
+
+/// Picks an address for a DISCOVER (RFC 2131 §4.3.1): the reservation, the device's previous
+/// address, the address it asked for, an address nobody has used, then the longest-expired
+/// address of another device. `.None` when the pool is full.
+priv fn choose(st: State, n: Net4, mac: str, requested: u32, now: u64) -> Option<u32> {
+    if static_for(st, mac) is .Some(s) {
+        if !reserved(n, s) { return .Some(s) }
+        return .None
+    }
+    if find_mac(st, mac) is .Some(i) {
+        if parse_ip(st.leases[i].ip) is .Some(a) && may_have(st, n, mac, a, now) { return .Some(a) }
+    }
+    if requested != 0 && may_have(st, n, mac, requested, now) && !remembered_by_other(st, requested, mac) {
+        return .Some(requested)
+    }
+    // Addresses nobody has a record for, in a single pass over a set of used addresses.
+    let used: Set<u32> = []
+    for l in st.leases {
+        if parse_ip(l.ip) is .Some(a) { let _ = used.insert(a) }
+    }
+    for h in st.holds {
+        if h.until > now { let _ = used.insert(h.ip) }
+    }
+    let a: u32 = n.start
+    loop {
+        if !reserved(n, a) && !used.contains(a) { return .Some(a) }
+        if a >= n.end { break }
+        a += 1
+    }
+    // Reclaim: the other device's lease that ran out longest ago.
+    let best: Option<(u32, u64)> = .None
+    for l in st.leases {
+        if l.static_lease || l.mac == mac || l.expires > now { continue }
+        let .Some(a2) = parse_ip(l.ip) else { continue }
+        if !in_pool(n, a2) || reserved(n, a2) || held(st, a2, now) { continue }
+        let better: bool = match best { .None => true, .Some((_, e)) => l.expires < e }
+        if better { best = .Some((a2, l.expires)) }
+    }
+    match best { .Some((a3, _)) => .Some(a3), .None => .None }
+}
+
+/// Records that `mac` has (or is offered) `a` until `expires`. Removes the device's old record
+/// and any other expired record for the same address.
+priv fn record(mut st: State, mac: str, a: u32, expires: u64, offered: bool, hostname: str) {
+    let text: str = ip_text(a)
+    let keep_name: str = ""
+    let was_static: bool = false
+    if find_mac(st, mac) is .Some(i) {
+        keep_name = st.leases[i].hostname.clone()
+        was_static = st.leases[i].static_lease
+    }
+    st.leases.retain { l => l.mac != mac && !(l.ip == text && !l.static_lease) }
+    if st.leases.len() >= MAX_LEASES {
+        // Full: forget the longest-expired non-reserved record to make room.
+        let victim: Option<u64> = .None
+        let oldest: u64 = std.u64.MAX
+        for i in 0..st.leases.len() {
+            let l: view Lease = st.leases[i]
+            if !l.static_lease && l.expires < oldest { oldest = l.expires; victim = .Some(i) }
+        }
+        if victim is .Some(v) { let _ = try st.leases.remove(v) } else { return }
+    }
+    let name: str = if hostname.is_empty() { keep_name } else { hostname.clone() }
+    st.leases.push(Lease { mac: mac.clone(), ip: text, hostname: name, expires, static_lease: was_static, offered })
+    st.rev += 1
+}
+
+/// Forgets expired holds, expired offers that were never taken, and expired records outside the
+/// current pool (left behind by a settings change).
+priv fn tidy(mut st: State, n: Net4, now: u64) {
+    let before: u64 = st.leases.len() + st.holds.len()
+    st.holds.retain { h => h.until > now }
+    st.leases.retain { l => l.static_lease || l.expires > now || (!l.offered && keep_expired(n, l.ip)) }
+    if st.leases.len() + st.holds.len() != before { st.rev += 1 }
+}
+
+priv fn keep_expired(n: Net4, ip: str) -> bool {
+    match parse_ip(ip) { .Some(a) => in_pool(n, a), .None => false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building a reply
+
+priv fn push_opt_u32(mut b: std.bytes.Bytes, code: u8, v: u32) {
+    b.push_byte(code)
+    b.push_byte(4)
+    b.push_u32_be(v)
+}
+
+priv fn asked(r: Request, code: u8) -> bool {
+    r.params.contains(code)
+}
+
+priv fn lease_secs(cfg: gauze.config.Dhcp) -> u64 {
+    std.num.clamp<u64>(cfg.lease_secs.to_u64(), MIN_LEASE_SECS, MAX_LEASE_SECS)
+}
+
+/// Builds a BOOTREPLY. `lease` is 0 for INFORM and NAK replies (no lease options).
+priv fn build(r: Request, n: Net4, cfg: gauze.config.Dhcp, kind: u8, yiaddr: u32, ciaddr: u32, lease: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MIN_REPLY_LEN + 64)
+    b.push_byte(2)
+    b.push_byte(1)
+    b.push_byte(6)
+    b.push_byte(0)
+    b.push_u32_be(r.xid)
+    b.push_u16_be(0)
+    // A NAK through a relay asks it to broadcast (RFC 2131 §4.3.2); otherwise echo the flag.
+    let flags: u16 = if kind == NAK && r.giaddr != 0 { FLAG_BROADCAST } else { r.flags & FLAG_BROADCAST }
+    b.push_u16_be(flags)
+    b.push_u32_be(ciaddr)
+    b.push_u32_be(yiaddr)
+    b.push_u32_be(0)
+    b.push_u32_be(r.giaddr)
+    b.push_bytes(r.chaddr.view_of())
+    for _ in 0..192 { b.push_byte(0) }
+    b.push_u32_be(MAGIC_COOKIE)
+    b.push_byte(OPT_MSG_TYPE)
+    b.push_byte(1)
+    b.push_byte(kind)
+    push_opt_u32(mut b, OPT_SERVER_ID, n.server)
+    if kind == NAK {
+        let msg: str = "address not valid on this network"
+        b.push_byte(OPT_MESSAGE)
+        b.push_byte(msg.len().to_u8())
+        b.push_str(msg)
+    } else {
+        if lease > 0 {
+            push_opt_u32(mut b, OPT_LEASE_TIME, lease.to_u32())
+            push_opt_u32(mut b, OPT_T1, (lease / 2).to_u32())
+            push_opt_u32(mut b, OPT_T2, (lease * 7 / 8).to_u32())
+        }
+        // Mask, router and DNS always go out: they are what makes the network (and Gauze) work.
+        push_opt_u32(mut b, OPT_SUBNET_MASK, n.mask)
+        if n.router != 0 { push_opt_u32(mut b, OPT_ROUTER, n.router) }
+        push_opt_u32(mut b, OPT_DNS, n.dns)
+        if asked(r, OPT_DOMAIN) && !cfg.domain.is_empty() {
+            let d: str = clean_hostname(cfg.domain)
+            if !d.is_empty() {
+                b.push_byte(OPT_DOMAIN)
+                b.push_byte(d.len().to_u8())
+                b.push_str(d)
+            }
+        }
+        if asked(r, OPT_BROADCAST_ADDR) { push_opt_u32(mut b, OPT_BROADCAST_ADDR, n.bcast) }
+    }
+    b.push_byte(OPT_END)
+    while b.len() < MIN_REPLY_LEN { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// RFC 2131 §4.1: where a reply to `r` goes.
+priv fn dest_for(r: Request, kind: u8, yiaddr: u32) -> Dest {
+    if r.giaddr != 0 { return .Relay(std.sys.Ipv4Addr.from_bits(r.giaddr)) }
+    if kind == NAK { return .Broadcast }
+    if r.ciaddr != 0 { return .Unicast(std.sys.Ipv4Addr.from_bits(r.ciaddr)) }
+    if (r.flags & FLAG_BROADCAST) != 0 || yiaddr == 0 { return .Broadcast }
+    .Hardware { ip: std.sys.Ipv4Addr.from_bits(yiaddr), mac: r.mac.clone() }
+}
+
+priv fn reply(r: Request, n: Net4, cfg: gauze.config.Dhcp, kind: u8, yiaddr: u32, ciaddr: u32, lease: u64) -> Reply {
+    Reply { bytes: build(r, n, cfg, kind, yiaddr, ciaddr, lease), dest: dest_for(r, kind, yiaddr), kind }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server
+
+/// Handles one client packet (BOOTREQUEST) at `now` (unix seconds) and returns the reply and
+/// where to send it (`Reply.none()` when no reply is due). `server_ip` is this machine's address
+/// on the served network and `dns` the DNS server to advertise (normally `server_ip`; `0.0.0.0`
+/// means `server_ip`). Pure: no sockets, no clock. Malformed or hostile packets get no reply and
+/// never trap.
+pub fn handle(mut st: State, cfg: gauze.config.Dhcp, server_ip: std.sys.Ipv4Addr, dns: std.sys.Ipv4Addr, packet: [u8], now: u64) -> Reply {
+    let .Some(n) = network(cfg, server_ip, dns) else { return Reply.none() }
+    let .Some(r) = parse_request(packet) else { return Reply.none() }
+    // Relayed requests only from a relay on our own subnet: Gauze serves one home network.
+    if r.giaddr != 0 && !in_subnet(n, r.giaddr) { return Reply.none() }
+    tidy(mut st, n, now)
+    let lease: u64 = lease_secs(cfg)
+    match r.msg_type {
+        DISCOVER => if st.hold_new { Reply.none() } else { on_discover(mut st, n, cfg, r, now) },
+        REQUEST => if st.hold_new { on_renew_only(mut st, n, cfg, r, now, lease) } else { on_request(mut st, n, cfg, r, now, lease) },
+        DECLINE => { on_decline(mut st, n, r, now); Reply.none() },
+        RELEASE => { on_release(mut st, n, r, now); Reply.none() },
+        INFORM => on_inform(n, cfg, r),
+        _ => Reply.none(),
+    }
+}
+
+priv fn on_discover(mut st: State, n: Net4, cfg: gauze.config.Dhcp, r: Request, now: u64) -> Reply {
+    let .Some(a) = choose(st, n, r.mac, r.requested, now) else { return Reply.none() }
+    // Keep a live lease's expiry (an OFFER must not shorten it); otherwise hold for the offer.
+    let live: bool = match find_mac(st, r.mac) {
+        .Some(i) => st.leases[i].ip == ip_text(a) && !st.leases[i].offered && (st.leases[i].static_lease || st.leases[i].expires > now),
+        .None => false,
+    }
+    if live {
+        let i: u64 = find_mac(st, r.mac) ?? 0
+        if !r.hostname.is_empty() { st.leases[i].hostname = r.hostname.clone() }
+    } else {
+        record(mut st, r.mac, a, now + OFFER_HOLD_SECS, true, r.hostname)
+    }
+    reply(r, n, cfg, OFFER, a, 0, lease_secs(cfg))
+}
+
+priv fn on_request(mut st: State, n: Net4, cfg: gauze.config.Dhcp, r: Request, now: u64, lease: u64) -> Reply {
+    if r.has_server_id && r.server_id != n.server {
+        // SELECTING another server's offer: release ours quietly.
+        if find_mac(st, r.mac) is .Some(i) {
+            if st.leases[i].offered && !st.leases[i].static_lease {
+                let _ = try st.leases.remove(i)
+                st.rev += 1
+            }
+        }
+        return Reply.none()
+    }
+    // SELECTING and INIT-REBOOT name the address in option 50; RENEWING and REBINDING in ciaddr.
+    let target: u32 = if r.requested != 0 { r.requested } else { r.ciaddr }
+    if target == 0 { return Reply.none() }
+    if !may_have(st, n, r.mac, target, now) {
+        return reply(r, n, cfg, NAK, 0, 0, 0)
+    }
+    record(mut st, r.mac, target, now + lease, false, r.hostname)
+    reply(r, n, cfg, ACK, target, r.ciaddr, lease)
+}
+
+/// While another DHCP server answers: renew only a lease Gauze already gave this device for
+/// this address; stay silent otherwise (a NAK would fight the other server).
+priv fn on_renew_only(mut st: State, n: Net4, cfg: gauze.config.Dhcp, r: Request, now: u64, lease: u64) -> Reply {
+    if r.has_server_id && r.server_id != n.server { return Reply.none() }
+    let target: u32 = if r.requested != 0 { r.requested } else { r.ciaddr }
+    if target == 0 { return Reply.none() }
+    let .Some(i) = find_mac(st, r.mac) else { return Reply.none() }
+    let l: view Lease = st.leases[i]
+    let ours: bool = l.ip == ip_text(target) && !l.offered && (l.static_lease || l.expires > now)
+    if !ours || !may_have(st, n, r.mac, target, now) { return Reply.none() }
+    record(mut st, r.mac, target, now + lease, false, r.hostname)
+    reply(r, n, cfg, ACK, target, r.ciaddr, lease)
+}
+
+priv fn on_decline(mut st: State, n: Net4, r: Request, now: u64) {
+    if r.has_server_id && r.server_id != n.server { return }
+    let a: u32 = r.requested
+    if a == 0 || !in_subnet(n, a) { return }
+    // Only the device we gave the address to can decline it.
+    let .Some(i) = find_mac(st, r.mac) else { return }
+    if st.leases[i].ip != ip_text(a) { return }
+    if !st.leases[i].static_lease { let _ = try st.leases.remove(i) }
+    st.holds.retain { h => h.ip != a }
+    st.holds.push(Hold { ip: a, until: now + DECLINE_HOLD_SECS })
+    st.rev += 1
+}
+
+priv fn on_release(mut st: State, n: Net4, r: Request, now: u64) {
+    if r.has_server_id && r.server_id != n.server { return }
+    let .Some(i) = find_mac(st, r.mac) else { return }
+    if st.leases[i].ip != ip_text(r.ciaddr) { return }
+    // Keep the record (so the device gets the same address next time) but end the lease.
+    if !st.leases[i].static_lease {
+        st.leases[i].expires = now
+        st.leases[i].offered = false
+        st.rev += 1
+    }
+}
+
+priv fn on_inform(n: Net4, cfg: gauze.config.Dhcp, r: Request) -> Reply {
+    // RFC 2131 §4.3.5: configuration only, no address and no lease time.
+    reply(r, n, cfg, ACK, 0, r.ciaddr, 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leases file
+
+/// What `leases_to_json` writes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseFile {
+    pub version: u64 = 1
+    pub leases: Vec<Lease> = []
+}
+
+/// The leases as pretty JSON for the app to save (through gauze_store). Offers that were never
+/// taken are left out.
+pub fn leases_to_json(leases: [Lease]) -> str {
+    let f: LeaseFile = LeaseFile {}
+    for l in leases {
+        if !l.offered { f.leases.push(l.clone()) }
+    }
+    std.json.encode_pretty<LeaseFile>(f)
+}
+
+/// Reads a leases file written by `leases_to_json`. Malformed records are dropped later by
+/// `State.new`; a file that isn't JSON fails `std.json.Bad`.
+pub fn leases_from_json(text: str) -> Vec<Lease> fails { std.json.Bad } {
+    let f: LeaseFile = std.json.decode<LeaseFile>(text)?
+    f.leases
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sockets
+
+/// Turns on `SO_BROADCAST` for a UDP socket so it may send to `255.255.255.255`.
+/// `std.sys.Net` (Blood 0.0.19) has no op for it and `std.os.set_option` needs `std.os.Libc`
+/// (FFI), which this package does not hold, so the default layer refuses and the app supplies
+/// a real one (see `dhcp/README.md`, "Wiring").
+pub service Broadcast default Broadcast.Unsupported {
+    fn enable(fd: std.os.Fd) fails { std.sys.IoError };
+}
+
+/// The default: broadcast can't be turned on, so `serve` and `find_servers` fail with a clear
+/// error instead of half-working.
+pub layer Broadcast.Unsupported: Broadcast {
+    fn enable(fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "can't send DHCP broadcasts on this platform yet (needs SO_BROADCAST)")
+    }
+}
+
+/// For simulated networks (`std.sim.SimNet`), which need no socket option.
+pub layer Broadcast.Simulated: Broadcast {
+    fn enable(fd: std.os.Fd) fails { std.sys.IoError } {}
+}
+
+/// How the socket loop addresses replies. The defaults are the real protocol; tests point them
+/// at simulated loopback addresses and stop after a few packets.
+@derive(Copy)
+pub struct ServeOptions {
+    /// Where `Dest.Broadcast` goes.
+    pub broadcast: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xffffffff)
+    pub client_port: u16 = CLIENT_PORT
+    /// The DNS server to advertise; `0.0.0.0` means this machine (`server_ip`).
+    pub dns: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+    /// Stop after this many packets (0 = run until `State.stop`).
+    pub max_packets: u64 = 0
+    /// How long to wait between looks at an idle socket (ms). The socket is non-blocking so
+    /// `State.stop` is seen within this time.
+    pub poll_ms: u64 = 50
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0 { 0 } else { ns.to_u64() / 1000000000 }
+}
+
+/// Runs the server on UDP port 67 (all interfaces) until `State.stop` is set, updating `state`.
+/// Needs root (port 67) and a real `Broadcast` layer. Only the app calls it, and only in
+/// takeover mode after `find_servers` found no other DHCP server.
+pub fn serve(cfg: gauze.config.Dhcp, server_ip: std.sys.Ipv4Addr, state: view Shared<Mutex<State>>) needs { std.sys.Net, std.sys.Clock, Broadcast } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, SERVER_PORT))?
+    let r: Result<(), std.sys.IoError> = try {
+        Broadcast.enable(fd)?
+        serve_on(fd, cfg, server_ip, state, ServeOptions {})?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    if r is .Err(e) { fail e }
+}
+
+/// The receive / handle / send loop on an already bound socket. A send that fails (a client
+/// gone, a network hiccup) is skipped; a receive that fails ends the loop. Waiting packets are
+/// all answered first; the loop returns once the socket is idle and `State.stop` is set (or
+/// after `max_packets`).
+pub fn serve_on(fd: std.os.Fd, cfg: gauze.config.Dhcp, server_ip: std.sys.Ipv4Addr, state: view Shared<Mutex<State>>, opts: ServeOptions) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1500)
+    let count: u64 = 0
+    loop {
+        if opts.max_packets > 0 && count >= opts.max_packets { break }
+        buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut buf, 1500)?)
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => .None,
+            _ => ?,
+        }
+        let .Some(info) = got else {
+            let stop: bool = state.with_mutex { mut st => st.stop }
+            if stop { break }
+            std.time.sleep(std.time.millis(std.num.min<u64>(opts.poll_ms, 1000).to_i64()))
+            continue
+        }
+        count += 1
+        // Only DHCP clients (port 68) or relays (port 67) talk to a server.
+        let from_port: u16 = match info.addr { .V4 { port, .. } => port, .V6 { .. } => 0 }
+        if from_port != opts.client_port && from_port != SERVER_PORT { continue }
+        let now: u64 = unix_now()
+        let out: Reply = handle_shared(state, cfg, server_ip, opts.dns, buf.view_of(), now)
+        if out.bytes.is_empty() { continue }
+        let .Some(to) = out.dest.socket_addr(opts.broadcast, opts.client_port) else { continue }
+        let _ = try std.sys.Net.send_to(fd, to, out.bytes.view_of())
+    }
+}
+
+/// `handle` under the state lock (held only for the pure step, never across I/O).
+priv fn handle_shared(state: view Shared<Mutex<State>>, cfg: gauze.config.Dhcp, server_ip: std.sys.Ipv4Addr, dns: std.sys.Ipv4Addr, packet: [u8], now: u64) -> Reply {
+    state.with_mutex { mut st => handle(mut st, cfg, server_ip, dns, packet, now) }
+}
+
+/// A DHCPDISCOVER probe for `find_servers`: a made-up, locally administered hardware address
+/// and the broadcast flag set, so servers broadcast their offers back.
+pub fn probe_packet(xid: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MIN_REPLY_LEN)
+    b.push_byte(1)
+    b.push_byte(1)
+    b.push_byte(6)
+    b.push_byte(0)
+    b.push_u32_be(xid)
+    b.push_u16_be(0)
+    b.push_u16_be(FLAG_BROADCAST)
+    for _ in 0..16 { b.push_byte(0) }
+    // chaddr: 02:67:61:75:7a:65 ("\x02gauze"), locally administered, never a real card.
+    b.push_bytes([2u8, 0x67, 0x61, 0x75, 0x7a, 0x65])
+    for _ in 0u64..202 { b.push_byte(0) }
+    b.push_u32_be(MAGIC_COOKIE)
+    b.push_bytes([OPT_MSG_TYPE, 1, DISCOVER])
+    b.push_bytes([OPT_PARAMS, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_DNS])
+    b.push_byte(OPT_END)
+    while b.len() < MIN_REPLY_LEN { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The server identifier of a DHCPOFFER answering `xid`; `.None` for anything else.
+pub fn offer_server(p: [u8], xid: u32) -> Option<std.sys.Ipv4Addr> {
+    if p.len() < MIN_PACKET { return .None }
+    if p[0] != 2 || p[1] != 1 || p[2] != 6 { return .None }
+    if std.bytes.load_u32_be(p, 4) != xid { return .None }
+    if std.bytes.load_u32_be(p, FIXED_LEN) != MAGIC_COOKIE { return .None }
+    let r: Request = Request { xid, flags: 0, ciaddr: 0, giaddr: 0, chaddr: [], mac: "" }
+    if !read_options(p, MIN_PACKET, p.len(), mut r, true) { return .None }
+    if r.msg_type != OFFER { return .None }
+    // A server MUST send option 54; fall back to siaddr for very old ones.
+    if r.has_server_id && r.server_id != 0 { return .Some(std.sys.Ipv4Addr.from_bits(r.server_id)) }
+    let si: u32 = std.bytes.load_u32_be(p, 20)
+    if si != 0 { .Some(std.sys.Ipv4Addr.from_bits(si)) } else { .None }
+}
+
+/// Sends a DHCPDISCOVER and collects offers for `wait_ms`: the addresses of any other DHCP
+/// servers answering on the network (the router's, normally). Binds UDP port 68 (needs root, and
+/// nothing else may hold it) and needs a real `Broadcast` layer. Never verified on a real
+/// network by the build: see `dhcp/README.md`.
+pub fn find_servers(wait_ms: u64) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Clock, Broadcast } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, CLIENT_PORT))?
+    let r: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try {
+        Broadcast.enable(fd)?
+        let xid: u32 = (std.sys.Clock.now() & 0xffffffff).to_u32()
+        let to: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xffffffff), SERVER_PORT)
+        let _ = std.sys.Net.send_to(fd, to, probe_packet(xid).view_of())?
+        .Ok(collect_offers(fd, xid, wait_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Reads offers for `xid` from `fd` for `wait_ms` (at most a minute), polling a non-blocking socket every 20 ms.
+/// Each server is listed once.
+pub fn collect_offers(fd: std.os.Fd, xid: u32, wait_ms: u64) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let found: Vec<std.sys.Ipv4Addr> = []
+    let start: u64 = std.sys.Clock.now()
+    let limit: u64 = std.num.min<u64>(wait_ms, 60000) * 1000000
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1500)
+    loop {
+        buf.clear()
+        let got: bool = try {
+            let _ = std.sys.Net.recv_from(fd, mut buf, 1500)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => false,
+            _ => ?,
+        }
+        if got {
+            if offer_server(buf.view_of(), xid) is .Some(s) {
+                if !found.contains(s) { found.push(s) }
+            }
+            continue
+        }
+        if std.sys.Clock.now() - start >= limit { break }
+        std.time.sleep(std.time.millis(20))
+    }
+    found
+}

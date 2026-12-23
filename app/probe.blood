@@ -1,0 +1,153 @@
+/// `gauze status`: asks the local instance over its own sockets whether it is alive (the
+/// dashboard's `/api/health`) and whether it answers DNS (a query for Gauze's own name over TCP,
+/// which is answered locally even when protection is paused).
+namespace gauze
+
+/// A DNS query message (RD set, one question, class IN).
+pub fn dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(id)
+    b.push_u16_be(256)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { continue }
+        b.push_byte(label.len().to_u8())
+        b.push_str(label)
+    }
+    b.push_byte(0)
+    b.push_u16_be(qtype)
+    b.push_u16_be(1)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The header of a DNS response, enough to say "it answered".
+@derive(Copy, std.Eq, std.Show)
+pub struct Reply {
+    pub id: u16
+    pub rcode: u8
+    pub answers: u16
+}
+
+/// Reads a response header; `.None` when `msg` is too short or not a response.
+pub fn dns_reply(msg: [u8]) -> Option<Reply> {
+    if msg.len() < 12 { return .None }
+    if (msg[2] & 128) == 0 { return .None }
+    .Some(Reply {
+        id: msg[0].to_u16() * 256 + msg[1].to_u16()
+        rcode: msg[3] & 15
+        answers: msg[6].to_u16() * 256 + msg[7].to_u16()
+    })
+}
+
+/// The status line's code and the body of an HTTP/1.x response; `.None` when it is not one.
+pub fn http_reply(raw: [u8]) -> Option<(u64, str)> {
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    if !text.starts_with("HTTP/1.") || text.len() < 12 { return .None }
+    let code = std.num.parse_u64(text[9..12]) ?? 0
+    if code < 100 || code > 599 { return .None }
+    let body = ""
+    if (try text.find("\r\n\r\n")) is .Ok(at) {
+        let b: str = text[at + 4..]
+        body = b.clone()
+    }
+    .Some((code, body))
+}
+
+/// `0.0.0.0:p` and `[::]:p` mean "every address": talk to loopback instead.
+pub fn dial_addr(listen: str) -> Option<std.sys.SocketAddr> {
+    let .Some(st) = gauze.config.parse_socket(listen) else { return .None }
+    let all_zero = true
+    for x in st.ip {
+        if x != 0 { all_zero = false }
+    }
+    if st.ip.len() == 4 {
+        let ip = if all_zero { std.sys.Ipv4Addr.LOCALHOST } else { std.sys.Ipv4Addr.from_octets([st.ip[0], st.ip[1], st.ip[2], st.ip[3]]) }
+        .Some(std.sys.SocketAddr.v4(ip, st.port))
+    } else if all_zero {
+        .Some(std.sys.SocketAddr.localhost_v6(st.port))
+    } else {
+        let text = listen.clone()
+        try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+    }
+}
+
+/// Sends `request` over TCP to `addr` and reads until the peer closes, `enough` bytes arrive,
+/// one whole length-prefixed DNS message arrives (`dns_framed`), or `timeout_ms` passes. Fails
+/// with a short reason.
+pub fn tcp_exchange(addr: std.sys.SocketAddr, request: [u8], enough: u64, dns_framed: bool, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { ProbeError } {
+    let wait = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(wait)) catch { std.sys.IoError { kind, .. } => fail ProbeError { what: kind.message() } }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.send(fd, request) catch { std.sys.IoError { kind, .. } => fail ProbeError { what: kind.message() } }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { kind, .. } => fail ProbeError { what: kind.message() } }
+    let buf = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    loop {
+        if buf.len() >= enough { break }
+        if dns_framed && buf.len() >= 2 {
+            let v = buf.view_of()
+            if buf.len() >= 2 + v[0].to_u64() * 256 + v[1].to_u64() { break }
+        }
+        let got = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    if (std.sys.Clock.now() - start) / 1000000 > timeout_ms {
+                        fail ProbeError { what: "no answer within ${timeout_ms} ms" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                }
+                fail ProbeError { what: kind.message() }
+            },
+        }
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub struct ProbeError {
+    pub what: str
+}
+
+/// The Host header for the dashboard at `listen`: the address dialled, as an IP literal
+/// (`0.0.0.0`/`::` become loopback).
+pub fn host_header(listen: str) -> str {
+    let .Some(st) = gauze.config.parse_socket(listen) else { return "127.0.0.1" }
+    let zero = true
+    for x in st.ip {
+        if x != 0 { zero = false }
+    }
+    if st.ip.len() == 4 {
+        if zero { "127.0.0.1:${st.port}" } else { "${gauze.store.addr_text(st.ip)}:${st.port}" }
+    } else {
+        if zero { "[::1]:${st.port}" } else { "[${gauze.store.addr_text(st.ip)}]:${st.port}" }
+    }
+}
+
+/// Asks `/api/health` on the dashboard address; returns its body.
+pub fn probe_web(listen: str) -> str needs { std.sys.Net, std.sys.Clock } fails { ProbeError } {
+    let .Some(addr) = dial_addr(listen) else { fail ProbeError { what: "bad address '$listen'" } }
+    // The address itself as Host: the dashboard refuses other names (DNS rebinding guard).
+    let req = std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: ${host_header(listen)}\r\nConnection: close\r\n\r\n")
+    let raw = tcp_exchange(addr, req.view_of(), 1048576, false, 2000)?
+    let .Some(r) = http_reply(raw.view_of()) else { fail ProbeError { what: "not an HTTP answer" } }
+    if r.0 != 200 { fail ProbeError { what: "HTTP ${r.0}" } }
+    r.1.clone()
+}
+
+/// Asks the DNS server for `name` over TCP; returns the reply header.
+pub fn probe_dns(listen: str, name: str) -> Reply needs { std.sys.Net, std.sys.Clock } fails { ProbeError } {
+    let .Some(addr) = dial_addr(listen) else { fail ProbeError { what: "bad address '$listen'" } }
+    let q = dns_query(0x6761, name, 1)
+    let framed = std.bytes.Bytes.new()
+    framed.push_u16_be(q.len().to_u16())
+    framed.push_bytes(q.view_of())
+    let raw = tcp_exchange(addr, framed.view_of(), 65537, true, 3000)?
+    if raw.len() < 2 { fail ProbeError { what: "no answer" } }
+    let .Some(r) = dns_reply(raw.view_of()[2..]) else { fail ProbeError { what: "not a DNS answer" } }
+    if r.id != 0x6761 { fail ProbeError { what: "answer for a different question" } }
+    r
+}

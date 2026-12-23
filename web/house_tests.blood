@@ -1,0 +1,96 @@
+namespace gauze.web
+
+priv const H_T0: u64 = 1798027200
+
+priv fn house_live() -> gauze.core.Live {
+    let l = gauze.core.Live.new(gauze.config.defaults(), H_T0 - 86400)
+    let cs = gauze.core.ClientStats.new(H_T0 - 86400)
+    cs.queries = 20
+    cs.slots = Vec.filled(144, 0u32)
+    cs.blocked_slots = Vec.filled(144, 0u32)
+    // 04:00 UTC slot gets 10 queries, 2 blocked; one slot at 11:50 gets 10.
+    let night_slot = (H_T0 - 8 * 3600) / 600
+    cs.slots[night_slot % 144] = 10
+    cs.blocked_slots[night_slot % 144] = 2
+    let late_slot = H_T0 / 600 - 1
+    cs.slots[late_slot % 144] = 10
+    cs.slot_at = H_T0 / 600
+    cs.top.insert("api.samsungcloud.com", 12)
+    cs.top.insert("log.samsungcloud.com", 3)
+    cs.top.insert("time.example.org", 5)
+    l.clients.insert("192.168.1.50", cs)
+    for k in 0..10 {
+        l.recent.push(gauze.policy.QueryEvent { unix_ms: (H_T0 - 8 * 3600 + k * 300) * 1000, client: [192, 168, 1, 50], name: "api.samsungcloud.com", qtype: 1, outcome: if k < 2 { .Blocked } else { .Forwarded }, reason: .None, profile: 0, latency_us: 10, rcode: 0 })
+    }
+    l
+}
+
+test "house view groups destinations and finds the cadence" {
+    let l = house_live()
+    let live = Shared.new_mutex(l)
+    let r = get_house(Request { method: "GET", path: "/api/house", query: "hours=24", headers: [], body: [] }, live, H_T0)
+    Shared.release_mutex(move live)
+    assert r.status == 200
+    let t = std.text.from_utf8_lossy(r.body)
+    assert t.contains("\"id\":\"ip:192.168.1.50\"")
+    assert t.contains("\"queries\":20")
+    assert t.contains("{\"domain\":\"samsungcloud.com\",\"queries\":15")
+    assert t.contains("\"cadence_secs\":300")
+    assert t.contains("\"night_queries\":10")
+    assert t.contains("\"night_top\":[{\"domain\":\"samsungcloud.com\",\"queries\":10}]")
+}
+
+test "cadence and slot sums" {
+    assert cadence_secs([0, 60000, 120000, 300000]) == 60
+    assert cadence_secs([0, 1000]) == 0
+    let ring = Vec.filled(144, 1u32)
+    let (all, night) = slot_sums(ring, 1000, 1000 * 600, 24, 0)
+    assert all == 144
+    assert night == 30
+    // Slots after the last write are not counted.
+    let (fresh, _) = slot_sums(ring, 1000 - 6, 1000 * 600, 24, 0)
+    assert fresh == 138
+}
+
+test "weekly report from past days and today" {
+    let s = gauze.config.defaults()
+    s.devices.push(gauze.config.Device { id: "aa:bb:cc:dd:ee:ff", name: "Sam's iPad", ips: ["192.168.1.23"], profile: "kids" })
+    let late = ""
+    for k in 0..144 {
+        late.push(if k == 140 { "1" } else { "0" })
+    }
+    let tags = zeros(64)
+    tags[4] = 30
+    let past: Vec<DaySummary> = [DaySummary { date: "2026-12-22", total: 1000, blocked: 100, by_tag: tags, devices: [DeviceDaySummary { id: "aa:bb:cc:dd:ee:ff", queries: 400, blocked: 50, active: late, bypass: 2 }], bypass_attempts: 2, top_blocked: ["ads.example.com"] }]
+    let today = DaySummary { date: "2026-12-23", total: 1000, blocked: 50, by_tag: [], devices: [], bypass_attempts: 0, top_blocked: [] }
+    let r = week_report(past, move today, s)
+    assert r.from == "2026-12-22"
+    assert r.to == "2026-12-23"
+    assert r.totals.queries == 2000
+    assert r.totals.blocked == 150
+    assert r.categories[0].id == "adult"
+    assert r.devices[0].name == "Sam's iPad"
+    assert r.devices[0].late_nights == 1
+    // Slot 140 (23:20) of Tuesday 22 December.
+    assert r.devices[0].hours_of_week[24 + 23] == 1
+    assert weekday_of("2026-12-21") == .Some(0)
+    assert weekday_of("1970-01-01") == .Some(3)
+    assert weekday_of("2026-13-01") is .None
+    assert r.highlights[0] == "Gauze blocked 150 requests in the last 2 days, 8% of the total."
+    assert r.highlights.contains("Sam's iPad tried to get round the filter 2 times.")
+    assert r.highlights.contains("Sam's iPad was busy late at night on 1 night.")
+    assert thousands(1234567) == "1,234,567"
+    assert thousands(12) == "12"
+}
+
+test "report endpoint answers with only today" {
+    let live = Shared.new_mutex(house_live())
+    let hist = Shared.new_mutex(History { days: [] })
+    let r = get_report_week(live, hist, H_T0)
+    Shared.release_mutex(move hist)
+    Shared.release_mutex(move live)
+    assert r.status == 200
+    let t = std.text.from_utf8_lossy(r.body)
+    assert t.contains("\"from\":\"2026-12-23\"")
+    assert t.contains("\"devices\":[{\"id\":\"ip:192.168.1.50\"")
+}

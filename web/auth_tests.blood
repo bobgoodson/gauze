@@ -1,0 +1,101 @@
+namespace gauze.web
+
+test "a password hash verifies and rejects" {
+    provide { std.sys.Random.Live } {
+        let h = hash_password_with("correct horse", 64, 1)
+        assert h.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
+        assert verify_password("correct horse", h)
+        assert !verify_password("correct horsf", h)
+        assert !verify_password("", h)
+        let h2 = hash_password_with("correct horse", 64, 1)
+        assert h != h2
+    }
+}
+
+test "the production hash cost verifies" {
+    provide { std.sys.Random.Live } {
+        let h = hash_password("a long family password")
+        assert verify_password("a long family password", h)
+    }
+}
+
+test "malformed hashes never match" {
+    assert !verify_password("x", "")
+    assert !verify_password("x", "$$argon2id$$")
+    assert !verify_password("x", "$$argon2i$$v=19$$m=64,t=1,p=1$$c2FsdHNhbHQ$$aGFzaGhhc2hoYXNoaGFzaA")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=99999999,t=1,p=1$$c2FsdHNhbHQ$$aGFzaGhhc2hoYXNoaGFzaA")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=64,t=99,p=1$$c2FsdHNhbHQ$$aGFzaGhhc2hoYXNoaGFzaA")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=64,t=1,p=1$$!!!$$aGFzaGhhc2hoYXNoaGFzaA")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=64,t=1,p=1$$c2FsdHNhbHQ$$aGFz")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=64,t=1,p=4$$c2FsdHNhbHQ$$aGFzaGhhc2hoYXNoaGFzaA")
+}
+
+test "password rules" {
+    assert password_problem("short") != ""
+    assert password_problem("long enough") == ""
+}
+
+test "sessions start, check, expire and end" {
+    provide { std.sys.Random.Live } {
+        let a = Auth.new(60)
+        let t = a.start(1000)
+        assert t.len() == 64
+        assert a.check(t, 2000)
+        assert !a.check(t, 61000)
+        assert !a.check("nope", 2000)
+        let u = a.start(1000)
+        a.end_others(u)
+        assert !a.check(t, 2000)
+        assert a.check(u, 2000)
+        a.end(u)
+        assert !a.check(u, 2000)
+    }
+}
+
+test "sign-in attempts are limited per address" {
+    let a = Auth.new(60)
+    for _ in 0..5 {
+        assert a.attempt("10.0.0.2", 1000) == 0
+    }
+    assert a.attempt("10.0.0.2", 2000) == 59
+    assert a.attempt("10.0.0.3", 2000) == 0
+    assert a.attempt("10.0.0.2", 61001) == 0
+}
+
+test "wrong passwords back off per address and a child can't lock out a parent" {
+    let a = Auth.new(60)
+    let t: u64 = 1000000
+    // The child's tablet guesses five times: then it must wait a minute.
+    for i in 0..5 {
+        assert a.attempt("192.168.1.40", t + i * 1000) == 0
+        a.failed("192.168.1.40", t + i * 1000)
+    }
+    assert a.attempt("192.168.1.40", t + 6000) == 58
+    // The parent's laptop is unaffected.
+    assert a.attempt("192.168.1.10", t + 6000) == 0
+    a.succeeded("192.168.1.10")
+    // After the wait, one more wrong guess doubles it (2 minutes), then 4.
+    let t2 = t + 4000 + 60000
+    assert a.attempt("192.168.1.40", t2) == 0
+    a.failed("192.168.1.40", t2)
+    assert a.attempt("192.168.1.40", t2 + 1000) == 119
+    let t3 = t2 + 120000
+    assert a.attempt("192.168.1.40", t3) == 0
+    a.failed("192.168.1.40", t3)
+    assert a.attempt("192.168.1.40", t3 + 1000) == 239
+    // Many more never wait longer than an hour.
+    for k in 0..20 {
+        a.failed("192.168.1.40", t3 + k)
+    }
+    assert a.attempt("192.168.1.40", t3 + 20) <= 3600
+    // A right password resets the count.
+    a.succeeded("192.168.1.40")
+    assert a.attempt("192.168.1.40", t3 + 30) == 0
+}
+
+test "cookies" {
+    assert cookie_token("a=b; gauze_session=abc; c=d") == "abc"
+    assert cookie_token("gauze_sessionx=1") == ""
+    assert cookie_token("") == ""
+    assert session_cookie("t", 5) == "gauze_session=t; HttpOnly; SameSite=Strict; Path=/; Max-Age=5"
+}

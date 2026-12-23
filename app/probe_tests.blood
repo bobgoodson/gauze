@@ -1,0 +1,47 @@
+namespace gauze
+
+test "dns_query builds a standard query" {
+    let q = dns_query(0x1234, "gauze.home", 1)
+    assert q.len() == 12 + 12 + 4
+    assert q[0] == 0x12 && q[1] == 0x34
+    assert q[2] == 1 && q[3] == 0
+    assert q[5] == 1
+    assert q[12] == 5
+    assert q[18] == 4
+    assert q[23] == 0
+    assert q[25] == 1 && q[27] == 1
+}
+
+test "dns_reply reads a response header and refuses queries and junk" {
+    let r: Vec<u8> = [0x12, 0x34, 0x81, 0x83, 0, 1, 0, 2, 0, 0, 0, 0]
+    assert dns_reply(r) == .Some(Reply { id: 0x1234, rcode: 3, answers: 2 })
+    assert dns_reply([0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]) == .None
+    assert dns_reply([1, 2, 3]) == .None
+}
+
+test "http_reply finds the status and body" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}")
+    let r = http_reply(raw.view_of())
+    assert r is .Some(_)
+    let .Some(v) = r else { return }
+    assert v.0 == 200
+    assert v.1 == "{\"ok\":true}"
+    assert http_reply(std.bytes.of_str("HTTP/1.1 abc").view_of()) == .None
+    assert http_reply(std.bytes.of_str("SSH-2.0").view_of()) == .None
+    assert http_reply([0xff, 0xfe]) == .None
+}
+
+test "dial_addr turns 'every address' into loopback" {
+    assert dial_addr("0.0.0.0:53") == .Some(std.sys.SocketAddr.localhost(53))
+    assert dial_addr("192.168.1.2:80") == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 2]), 80))
+    assert dial_addr("[::]:5353") == .Some(std.sys.SocketAddr.localhost_v6(5353))
+    assert dial_addr("nope") == .None
+}
+
+test "the health probe names the dashboard by address (the rebinding guard refuses other names)" {
+    assert host_header("0.0.0.0:80") == "127.0.0.1:80"
+    assert host_header("192.168.1.2:8053") == "192.168.1.2:8053"
+    assert host_header("[::]:80") == "[::1]:80"
+    assert gauze.web.host_allowed(host_header("[fd00::5]:80"), "gauze.home", "lan")
+    assert gauze.web.host_allowed(host_header("0.0.0.0:80"), "gauze.home", "lan")
+}

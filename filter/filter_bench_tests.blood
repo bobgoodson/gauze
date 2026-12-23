@@ -1,0 +1,94 @@
+/// Benchmarks for the index (`blood bench filter/`): lookups against a million synthetic
+/// domains. Real-list numbers and how they were measured are in `filter/README.md`.
+namespace gauze.filter
+
+/// A synthetic list of `n` names in Adblock syntax, shaped like a real one (two or three labels,
+/// mixed lengths).
+priv fn synthetic_list(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n * 28)
+    for i in 0..n {
+        out.push_str("||")
+        if i % 3 == 0 { out.push_str("ads") ; out.push_u64(i % 97) ; out.push_str(".") }
+        out.push_str("site")
+        out.push_u64(i)
+        if i % 2 == 0 { out.push_str(".com^\n") } else { out.push_str(".example.net^\n") }
+    }
+    out
+}
+
+priv fn million_index() -> Index {
+    let text = synthetic_list(1_000_000)
+    let b = Builder.new()
+    let _ = b.add_text(text, Format.Adblock, TAG_ADS)
+    b.finish()
+}
+
+/// Lookups of names that are blocked through a parent (`www.siteN.com` under `||siteN.com^`).
+pub fn bench_lookup_hit_1m(mut b: std.perf.Bencher) -> u64 {
+    let ix = million_index()
+    let names: Vec<str> = []
+    for i in 0u64..1024 { names.push("www.site${i * 977 * 2}.com") }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while b.step() {
+        acc = acc | ix.lookup(names[i & 1023]).block
+        i += 1
+    }
+    acc
+}
+
+/// Lookups of four-label names that match nothing (the common case in a house).
+pub fn bench_lookup_miss_1m(mut b: std.perf.Bencher) -> u64 {
+    let ix = million_index()
+    let names: Vec<str> = []
+    for i in 0u64..1024 { names.push("img${i}.cdn.notlisted${i * 31}.co.uk") }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while b.step() {
+        acc = acc | ix.lookup(names[i & 1023]).block
+        i += 1
+    }
+    acc
+}
+
+/// Parsing and packing 100 000 rules (scale by 10 for a million).
+pub fn bench_build_100k(mut b: std.perf.Bencher) -> u64 {
+    let text = synthetic_list(100_000)
+    let acc: u64 = 0
+    while b.step() {
+        let bl = Builder.new()
+        let _ = bl.add_text(text, Format.Adblock, TAG_ADS)
+        let ix = bl.finish()
+        acc += ix.entries
+    }
+    acc
+}
+
+priv fn lookup_no_alloc(ix: Index, names: Vec<str>) -> u64 {
+    let acc: u64 = 0
+    for n in names { acc = acc | ix.lookup(n).block }
+    acc
+}
+
+test "lookups allocate nothing" {
+    let b = Builder.new()
+    let _ = b.add_text(synthetic_list(5000), Format.Adblock, TAG_ADS)
+    let ix = b.finish()
+    let names: Vec<str> = ["www.site10.com", "nothing.here.example", "site11.example.net", "a.b.c.d.e.f"]
+    let before = std.perf.heap_allocs()
+    let acc = lookup_no_alloc(ix, names)
+    assert std.perf.heap_allocs() == before
+    assert acc == TAG_ADS
+}
+
+test "a million synthetic names: about 11 bytes each" {
+    let ix = million_index()
+    assert ix.entries == 1_000_000
+    assert ix.bytes <= 12 * 1_000_000
+    assert ix.lookup("www.site999998.com").block == TAG_ADS
+    // 999999 is a multiple of 3, so only `ads${999999u64 % 97}.site999999.example.net` is listed.
+    assert ix.lookup("ads${999999u64 % 97}.site999999.example.net").block == TAG_ADS
+    assert ix.lookup("x.ads${999999u64 % 97}.site999999.example.net").block == TAG_ADS
+    assert ix.lookup("site999999.example.net").block == 0
+    assert ix.lookup("site999997.example.net").block == TAG_ADS
+}

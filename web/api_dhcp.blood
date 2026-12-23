@@ -1,0 +1,107 @@
+/// Takeover mode reservations: "this device always gets this address" (`settings.dhcp.statics`).
+/// The app applies changes to the running DHCP server straight away.
+namespace gauze.web
+
+@derive(std.Json)
+pub struct DhcpStaticJ {
+    pub mac: str
+    pub ip: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct DhcpStaticsJ {
+    pub statics: Vec<DhcpStaticJ>
+}
+
+/// A MAC address as typed (`AA-BB-CC-DD-EE-FF`, `aa:bb:...`, upper or lower case) in the
+/// canonical lower-case colon form, or `.None`.
+pub fn canon_mac(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() != 17 { return .None }
+    let out = ""
+    for i in 0..17 {
+        let c = t.byte(i)
+        if i % 3 == 2 {
+            if c != ':' && c != '-' { return .None }
+            out.push(":")
+        } else if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+            out.push_byte(c & 127)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte((c + 32) & 127)
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn statics_json(s: gauze.config.Settings) -> DhcpStaticsJ {
+    let out: Vec<DhcpStaticJ> = []
+    for r in s.dhcp.statics {
+        out.push(DhcpStaticJ { mac: r.mac.clone(), ip: r.ip.clone(), name: r.name.clone() })
+    }
+    DhcpStaticsJ { statics: out }
+}
+
+/// `GET /api/dhcp/static`
+pub fn get_statics(live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let j = Shared.with_mutex(live) { mut l => statics_json(l.settings) }
+    json_response(200, std.json.encode(j))
+}
+
+/// `POST /api/dhcp/static {mac, ip, name?}`: adds a reservation, or replaces the one for `mac`.
+pub fn post_static(req: Request, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let mac_raw: str = try { c.opt_str("mac")? ?? "" } catch { e => return bad_field(e) }
+    let ip: str = try { c.opt_str("ip")? ?? "" } catch { e => return bad_field(e) }
+    let name_raw: str = try { c.opt_str("name")? ?? "" } catch { e => return bad_field(e) }
+    let .Some(mac) = canon_mac(mac_raw) else {
+        return fault_response(Fault { status: 400, message: "A device's hardware (MAC) address looks like aa:bb:cc:dd:ee:ff.", field: "mac" })
+    }
+    if !is_ipv4(ip) {
+        return fault_response(Fault { status: 400, message: "\"$ip\" isn't an IPv4 address.", field: "ip" })
+    }
+    let name = name_raw.trim()
+    if name.len() > 64 {
+        return fault_response(Fault { status: 400, message: "That name is too long.", field: "name" })
+    }
+    let after = gauze.config.defaults()
+    let f: Option<Fault> = update(live) { mut s =>
+        let kept: Vec<gauze.config.DhcpStatic> = []
+        for r in s.dhcp.statics {
+            if r.mac != mac { kept.push(r.clone()) }
+        }
+        kept.push(gauze.config.DhcpStatic { mac: mac.clone(), ip: ip.clone(), name: name.clone() })
+        s.dhcp.statics = kept
+        after = s.clone()
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => json_response(200, std.json.encode(statics_json(after))),
+    }
+}
+
+/// `DELETE /api/dhcp/static/<mac>`
+pub fn delete_static(raw: str, live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    let .Some(mac) = canon_mac(raw) else { return error_response(404, "No reservation for that device.") }
+    let after = gauze.config.defaults()
+    let f: Option<Fault> = update(live) { mut s =>
+        let kept: Vec<gauze.config.DhcpStatic> = []
+        for r in s.dhcp.statics {
+            if r.mac != mac { kept.push(r.clone()) }
+        }
+        if kept.len() == s.dhcp.statics.len() {
+            return .Some(fault(404, "No reservation for that device."))
+        }
+        s.dhcp.statics = kept
+        after = s.clone()
+        .None
+    }
+    match f {
+        .Some(x) => fault_response(x),
+        .None => json_response(200, std.json.encode(statics_json(after))),
+    }
+}

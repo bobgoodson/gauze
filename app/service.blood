@@ -1,0 +1,318 @@
+/// `gauze install` / `gauze uninstall`: run Gauze as a system service that starts at boot and
+/// is restarted within a second if it ever stops (launchd on macOS, systemd on Linux).
+namespace gauze
+
+pub const PLIST_PATH: str = "/Library/LaunchDaemons/dev.gauze.plist"
+pub const PLIST_LABEL: str = "dev.gauze"
+pub const MAC_DATA_DIR: str = "/Library/Application Support/Gauze"
+pub const MAC_LOG: str = "/Library/Logs/Gauze.log"
+pub const UNIT_PATH: str = "/etc/systemd/system/gauze.service"
+pub const LINUX_DATA_DIR: str = "/var/lib/gauze"
+pub const DEFAULT_BIN: str = "/usr/local/bin/gauze"
+
+/// The launchd job for macOS. `bin` is the absolute path of the gauze binary.
+pub fn launchd_plist(bin: str, data: str) -> str {
+    let b = xml_escape(bin)
+    let d = xml_escape(data)
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.gauze</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$b</string>
+        <string>run</string>
+        <string>--data</string>
+        <string>$d</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GAUZE_DATA</key>
+        <string>$d</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/Gauze.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Gauze.log</string>
+</dict>
+</plist>
+"""
+}
+
+/// The systemd unit for Linux. Runs as a dynamic `gauze` user whose only privilege is binding
+/// ports below 1024 (53, 67, 80); the data folder is `/var/lib/gauze` (StateDirectory).
+pub fn systemd_unit(bin: str) -> str {
+    """
+[Unit]
+Description=Gauze home DNS filter
+Documentation=https://github.com/bobgoodson/gauze
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$bin run --data /var/lib/gauze
+Environment=GAUZE_DATA=/var/lib/gauze
+Restart=always
+RestartSec=1
+DynamicUser=yes
+User=gauze
+StateDirectory=gauze
+StateDirectoryMode=0700
+LogsDirectory=gauze
+LogsDirectoryMode=0700
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+"""
+}
+
+/// One step of an install or uninstall, shown before it runs.
+@derive(std.Eq, std.Show)
+pub enum Step {
+    /// Write `text` to `path`.
+    Write { path: str, text: str }
+    /// Run a command (program, arguments); `may_fail` steps are best-effort.
+    Run { program: str, args: Vec<str>, may_fail: bool }
+    /// Remove a file if it is there.
+    Remove { path: str }
+}
+
+/// The steps that install and start the service on this OS.
+pub fn install_steps(macos: bool, bin: str, data: str) -> Vec<Step> {
+    if macos {
+        let d = if data.is_empty() { MAC_DATA_DIR } else { data.clone() }
+        [
+            Step.Run { program: "launchctl", args: ["bootout", "system/dev.gauze"], may_fail: true },
+            Step.Write { path: PLIST_PATH, text: launchd_plist(bin, d) },
+            Step.Run { program: "chown", args: ["root:wheel", PLIST_PATH], may_fail: false },
+            Step.Run { program: "chmod", args: ["644", PLIST_PATH], may_fail: false },
+            // The log holds the setup code: only root may read it.
+            Step.Run { program: "touch", args: [MAC_LOG], may_fail: false },
+            Step.Run { program: "chown", args: ["root:wheel", MAC_LOG], may_fail: false },
+            Step.Run { program: "chmod", args: ["600", MAC_LOG], may_fail: false },
+            Step.Run { program: "launchctl", args: ["bootstrap", "system", PLIST_PATH], may_fail: false },
+        ]
+    } else {
+        [
+            Step.Write { path: UNIT_PATH, text: systemd_unit(bin) },
+            Step.Run { program: "systemctl", args: ["daemon-reload"], may_fail: false },
+            Step.Run { program: "systemctl", args: ["enable", "--now", "gauze.service"], may_fail: false },
+        ]
+    }
+}
+
+/// The steps that stop and remove the service (settings and history stay in the data folder).
+pub fn uninstall_steps(macos: bool) -> Vec<Step> {
+    if macos {
+        [
+            Step.Run { program: "launchctl", args: ["bootout", "system/dev.gauze"], may_fail: true },
+            Step.Remove { path: PLIST_PATH },
+        ]
+    } else {
+        [
+            Step.Run { program: "systemctl", args: ["disable", "--now", "gauze.service"], may_fail: true },
+            Step.Remove { path: UNIT_PATH },
+            Step.Run { program: "systemctl", args: ["daemon-reload"], may_fail: false },
+        ]
+    }
+}
+
+/// A step as one line for the "here is what I'll do" list.
+pub fn describe_step(s: Step) -> str {
+    match s {
+        .Write { path, .. } => "write $path",
+        .Run { program, args, .. } => {
+            let line = program.clone()
+            for a in args {
+                line.push(" ")
+                line.push(a)
+            }
+            "run   $line"
+        },
+        .Remove { path } => "remove $path",
+    }
+}
+
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Is this process running as root? Asks `id -u`; anything unexpected counts as "no" (the safe
+/// answer: Gauze then refuses to take over port 53 by accident).
+pub fn is_root() -> bool needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(command_of("id", ["-u"]))? } catch {
+        std.sys.IoError { .. } => { return false },
+        std.sys.Nonzero { .. } => { return false },
+    }
+    out.stdout.trim() == "0"
+}
+
+/// The absolute path of the running binary (from argv[0], `$PWD` and `$PATH`), or empty.
+pub fn self_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.os.argv0_bytes() else { return "" }
+    let a = raw.to_str() ?? ""
+    if a.is_empty() { return "" }
+    let candidate = if a.starts_with("/") {
+        a.clone()
+    } else if a.contains("/") {
+        std.path.join(std.sys.Env.var_non_empty("PWD") ?? "", a)
+    } else {
+        let found = ""
+        for d in std.path.split_paths(std.sys.Env.var_non_empty("PATH") ?? "") {
+            let p = std.path.join(d, a)
+            if std.sys.Fs.exists(p) ?? false {
+                found = p
+                break
+            }
+        }
+        found
+    }
+    if candidate.is_empty() { return "" }
+    std.path.resolve(candidate) ?? std.path.normalize(candidate)
+}
+
+/// Runs `steps`, printing each. Returns an exit status (0 = all done).
+pub fn run_steps(steps: Vec<Step>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for s in steps {
+        say("  ${describe_step(s)}")
+        match s {
+            .Write { path, text } => {
+                let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?; true } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("gauze: could not write $path: ${kind.message()}")
+                        false
+                    },
+                }
+                if !ok { return 1 }
+            },
+            .Remove { path } => {
+                if std.sys.Fs.exists(path) ?? false {
+                    let ok = try { std.sys.Fs.remove(path)?; true } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("gauze: could not remove $path: ${kind.message()}")
+                            false
+                        },
+                    }
+                    if !ok { return 1 }
+                }
+            },
+            .Run { program, args, may_fail } => {
+                let cmd = command_of(program, args)
+                let failed = try { let _ = std.sys.Process.run(cmd)?; "" } catch {
+                    std.sys.IoError { kind, .. } => kind.message(),
+                    std.sys.Nonzero { output } => output.stderr.trim(),
+                }
+                if !failed.is_empty() && !may_fail {
+                    std.sys.Stdio.eprintln("gauze: '$program' failed: $failed")
+                    return 1
+                }
+            },
+        }
+    }
+    0
+}
+
+/// Prints a line to standard output (best effort).
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+}
+
+/// `gauze install`.
+pub fn install(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let macos = std.os.target() is .MacOs
+    let bin = if args.bin.is_empty() { self_path() } else { args.bin.clone() }
+    if bin.is_empty() { bin = DEFAULT_BIN }
+    let steps = install_steps(macos, bin, args.data)
+    if args.dry_run {
+        say("Gauze would do this (dry run, nothing changed):")
+        for s in steps {
+            say("  ${describe_step(s)}")
+        }
+        for s in steps {
+            if s is .Write { path, text } {
+                say("")
+                say("---- $path ----")
+                say(text)
+            }
+        }
+        return 0
+    }
+    if !is_root() {
+        std.sys.Stdio.eprintln("gauze: installing a system service needs administrator rights. Try: sudo gauze install")
+        return 2
+    }
+    say("Installing Gauze as a system service:")
+    let status = run_steps(steps)
+    if status == 0 {
+        say("")
+        say("Gauze is running and will start whenever this computer does.")
+        say("Open the dashboard at http://gauze.home or http://<this computer's address>/ to finish setting up.")
+    }
+    status
+}
+
+/// `gauze uninstall`.
+pub fn uninstall(args: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let steps = uninstall_steps(std.os.target() is .MacOs)
+    if args.dry_run {
+        say("Gauze would do this (dry run, nothing changed):")
+        for s in steps {
+            say("  ${describe_step(s)}")
+        }
+        return 0
+    }
+    if !is_root() {
+        std.sys.Stdio.eprintln("gauze: removing the system service needs administrator rights. Try: sudo gauze uninstall")
+        return 2
+    }
+    say("Removing the Gauze service (your settings and history are kept):")
+    let status = run_steps(steps)
+    if status == 0 {
+        say("Done. Remember to point your router's DNS back at your internet provider if you changed it.")
+    }
+    status
+}
+
+/// A command for `program` with `args`, its output captured, killed after 30 seconds.
+pub fn command_of(program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut c, a)
+    }
+    std.sys.timeout(mut c, 30000000000)
+    c
+}

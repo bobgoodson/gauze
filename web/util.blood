@@ -1,0 +1,430 @@
+/// Small shared helpers for the dashboard: category names, addresses as text, name
+/// validation, registrable domains, local time.
+namespace gauze.web
+
+/// A blocking category as the dashboard names it.
+@derive(std.Json)
+pub struct Category {
+    pub id: str
+    pub name: str
+}
+
+/// Category ids by tag bit number (0..13). Index = bit.
+pub const CATEGORY_IDS: [str; 14] = ["ads", "trackers", "malware", "scam", "adult", "gambling", "social", "gaming", "dating", "violence", "drugs", "piracy", "video", "bypass"]
+/// Display names by tag bit number.
+pub const CATEGORY_NAMES: [str; 14] = ["Adverts", "Trackers", "Malware", "Scams and phishing", "Adult content", "Gambling", "Social media", "Games", "Dating", "Violence", "Drugs", "Piracy", "Video streaming", "Filter workarounds"]
+
+/// Every category, in bit order.
+pub fn categories() -> Vec<Category> {
+    let out: Vec<Category> = []
+    for i in 0..CATEGORY_IDS.len() {
+        out.push(Category { id: CATEGORY_IDS[i].clone(), name: CATEGORY_NAMES[i].clone() })
+    }
+    out
+}
+
+/// The tag bit of category `id`, or `.None`.
+pub fn category_bit(id: str) -> Option<u64> {
+    for i in 0..CATEGORY_IDS.len() {
+        if CATEGORY_IDS[i] == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Category ids set in `tags`, in bit order.
+pub fn category_ids(tags: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..CATEGORY_IDS.len() {
+        if (tags >> i) & 1 == 1 {
+            out.push(CATEGORY_IDS[i].clone())
+        }
+    }
+    out
+}
+
+/// The mask of category ids; `.None` if any id is unknown.
+pub fn category_mask(ids: Vec<str>) -> Option<u64> {
+    let m: u64 = 0
+    for id in ids {
+        match category_bit(id) {
+            .Some(b) => { m = m | (1 << b) },
+            .None => return .None,
+        }
+    }
+    .Some(m)
+}
+
+/// The category mask part of a tag set (bits 0..15).
+pub const CATEGORY_MASK: u64 = 65535
+
+/// The service ids blocked by `tags` (bits 16..55), in table order.
+pub fn service_ids(tags: u64, table: Vec<gauze.filter.Service>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..table.len() {
+        if i < 40 && tags & gauze.filter.service_bit(i) != 0 {
+            out.push(table[i].id.clone())
+        }
+    }
+    out
+}
+
+/// The mask of service ids; `.None` if any id is unknown.
+pub fn service_mask(ids: Vec<str>, table: Vec<gauze.filter.Service>) -> Option<u64> {
+    let m: u64 = 0
+    for id in ids {
+        let found = loop (i: u64 = 0) {
+            if i >= table.len() || i >= 40 {
+                break false
+            }
+            if table[i].id == id {
+                m = m | gauze.filter.service_bit(i)
+                break true
+            }
+            continue(i + 1)
+        }
+        if !found {
+            return .None
+        }
+    }
+    .Some(m)
+}
+
+/// A 4- or 16-byte address as text; anything else is "".
+pub fn ip_text(b: [u8]) -> str {
+    if b.len() == 4 {
+        "${b[0]}.${b[1]}.${b[2]}.${b[3]}"
+    } else if b.len() == 16 {
+        let a: [u8; 16] = [0; 16]
+        for i in 0..16 {
+            a[i] = b[i]
+        }
+        std.sys.Ipv6Addr.from_octets(a).text()
+    } else {
+        ""
+    }
+}
+
+/// Reduces what a parent typed or pasted (`https://Example.com:443/path`, `example.com.`) to a
+/// lower-case host name and checks it: letters, digits, `-` and `_`, labels of 1..63 bytes,
+/// at least two labels, at most 253 bytes, no leading or trailing `-` in a label. `.None` if it
+/// isn't a name.
+pub fn normalize_name(input: str) -> Option<str> {
+    let s = input.trim()
+    let scheme = try { s.find("://")? } catch { std.NotFound {} => std.u64.MAX }
+    if scheme != std.u64.MAX {
+        s = s[scheme + 3..].clone()
+    }
+    // Cut at the first path, query, fragment or port character.
+    let cut = loop (i: u64 = 0) {
+        if i >= s.len() {
+            break s.len()
+        }
+        let c = s.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == ':' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let host = std.text.ascii_lower_str(s[0..cut].clone())
+    // Drop user info and the "*." wildcard prefix people paste from lists.
+    let at = try { host.rfind("@")? } catch { std.NotFound {} => std.u64.MAX }
+    if at != std.u64.MAX {
+        host = host[at + 1..].clone()
+    }
+    if host.starts_with("*.") {
+        host = host[2..].clone()
+    }
+    if host.ends_with(".") {
+        host = host[0..host.len() - 1].clone()
+    }
+    if host.is_empty() || host.len() > 253 {
+        return .None
+    }
+    let labels = host.split(".")
+    if labels.len() < 2 {
+        return .None
+    }
+    for l in labels {
+        if l.is_empty() || l.len() > 63 || l.byte(0) == '-' || l.byte(l.len() - 1) == '-' {
+            return .None
+        }
+        for i in 0..l.len() {
+            let c = l.byte(i)
+            if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') {
+                return .None
+            }
+        }
+    }
+    .Some(host)
+}
+
+/// Second-level suffixes under which names are registered (a compact stand-in for the Public
+/// Suffix List covering the countries Gauze's users are most likely to meet).
+pub const SECOND_LEVEL: [str; 64] = [
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk", "nhs.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "co.kr", "or.kr",
+    "co.in", "net.in", "org.in", "gov.in",
+    "co.za", "org.za", "gov.za",
+    "com.br", "net.br", "org.br", "gov.br",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.hk", "com.sg", "com.my", "com.ph", "com.vn", "com.tw", "com.tr", "com.mx", "com.ar",
+    "com.ua", "com.pl", "co.il", "co.id", "co.th", "com.eg", "com.sa", "com.pk", "com.ng",
+    "gc.ca", "edu.sg",
+]
+
+/// The registrable domain of `name` ("api.bbc.co.uk" -> "bbc.co.uk", "a.b.example.com" ->
+/// "example.com"). Names with fewer labels come back unchanged.
+pub fn registrable_domain(name: str) -> str {
+    let labels = name.split(".")
+    let n = labels.len()
+    if n <= 2 {
+        return name.clone()
+    }
+    let last2 = "${labels[n - 2]}.${labels[n - 1]}"
+    for sfx in SECOND_LEVEL {
+        if sfx == last2 {
+            return "${labels[n - 3]}.$last2"
+        }
+    }
+    last2
+}
+
+/// A profile id from a display name: lower-case letters, digits and `-`, at most 32 bytes;
+/// "profile" when nothing usable is left.
+pub fn slugify(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) {
+            if dash && out.len() > 0 {
+                out.push_byte('-')
+            }
+            dash = false
+            if out.len() < 32 {
+                out.push_byte(c)
+            }
+        } else {
+            dash = true
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "profile" } else { s }
+}
+
+/// Whether `id` is a well-formed profile/schedule id.
+pub fn is_slug(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Local time of day in minutes (0..1439) for Unix seconds `unix` and offset `off_min`.
+pub fn local_minute(unix: u64, off_min: i64) -> u64 {
+    let local = unix.to_i64() + off_min * 60
+    let day = 86400i64
+    let r = ((local % day) + day) % day
+    (r / 60).to_u64()
+}
+
+/// Local weekday, Monday = 0 .. Sunday = 6.
+pub fn local_weekday(unix: u64, off_min: i64) -> u64 {
+    let local = unix.to_i64() + off_min * 60
+    let days = if local >= 0 { local / 86400 } else { (local - 86399) / 86400 }
+    // 1970-01-01 was a Thursday (3).
+    (((days + 3) % 7 + 7) % 7).to_u64()
+}
+
+/// Unix seconds of the most recent local midnight at or before `unix`.
+pub fn local_midnight(unix: u64, off_min: i64) -> u64 {
+    let m = local_minute(unix, off_min)
+    let s = unix - (unix % 60)
+    if s >= m * 60 { s - m * 60 } else { 0 }
+}
+
+/// Local calendar date `YYYY-MM-DD` of Unix seconds `unix`.
+pub fn local_date(unix: u64, off_min: i64) -> str {
+    let local = unix.to_i64() + off_min * 60
+    let days = if local >= 0 { local / 86400 } else { (local - 86399) / 86400 }
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let out = ""
+    out.push_i64(year)
+    out.push(if m < 10 { "-0" } else { "-" })
+    out.push_i64(m)
+    out.push(if d < 10 { "-0" } else { "-" })
+    out.push_i64(d)
+    out
+}
+
+/// Whether a schedule from `start` to `end` (minutes; `end < start` runs past midnight) on
+/// `days` (Monday = 1 .. Sunday = 64) is on at local `weekday` (Monday = 0) and `minute`.
+pub fn schedule_on(days: u8, start: u16, end: u16, weekday: u64, minute: u64) -> bool {
+    let s = start.to_u64()
+    let e = end.to_u64()
+    let today = (days.to_u64() >> weekday) & 1 == 1
+    let yesterday = (days.to_u64() >> ((weekday + 6) % 7)) & 1 == 1
+    if s == e {
+        return false
+    }
+    if s < e {
+        today && minute >= s && minute < e
+    } else {
+        (today && minute >= s) || (yesterday && minute < e)
+    }
+}
+
+/// The median of `xs` (sorted in place); 0 when empty.
+pub fn median(move xs: Vec<u64>) -> u64 {
+    if xs.is_empty() {
+        return 0
+    }
+    let v = xs
+    v.sort()
+    v[v.len() / 2]
+}
+
+/// `part / whole` as a fraction, 0 when `whole` is 0.
+pub fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() }
+}
+
+/// DNS type number as its usual name.
+pub fn qtype_name(t: u16) -> str {
+    match t {
+        1 => "A",
+        2 => "NS",
+        5 => "CNAME",
+        6 => "SOA",
+        12 => "PTR",
+        15 => "MX",
+        16 => "TXT",
+        28 => "AAAA",
+        33 => "SRV",
+        64 => "SVCB",
+        65 => "HTTPS",
+        255 => "ANY",
+        _ => "TYPE$t",
+    }
+}
+
+/// Whether `s` is an IPv4 or IPv6 address literal.
+pub fn is_ip_literal(s: str) -> bool {
+    try {
+        let _ = std.sys.IpAddr.parse(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Whether a request's `Host` header names this box (DNS rebinding guard): an IP literal,
+/// `localhost`, `gauze.home`, Gauze's own name or that name under the DHCP domain, with or
+/// without a port. Case and a trailing dot don't matter.
+pub fn host_allowed(host: str, local_name: str, dhcp_domain: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim().clone())
+    if h.is_empty() || h.len() > 255 {
+        return false
+    }
+    // Strip the port: "[v6]:port", "[v6]", "name:port" (a bare v6 literal has several colons).
+    let name: str = if h.byte(0) == '[' {
+        let close = try { h.find("]")? } catch { std.NotFound {} => return false }
+        let rest = h[close + 1..].clone()
+        if !rest.is_empty() && !(rest.byte(0) == ':' && port_ok(rest[1..].clone())) {
+            return false
+        }
+        return is_ip_literal(h[1..close].clone())
+    } else {
+        let colons = h.split(":").len() - 1
+        if colons == 1 {
+            let c = try { h.find(":")? } catch { std.NotFound {} => h.len() }
+            if !port_ok(h[c + 1..].clone()) {
+                return false
+            }
+            h[0..c].clone()
+        } else if colons > 1 {
+            return is_ip_literal(h)
+        } else {
+            h.clone()
+        }
+    }
+    let n = if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name }
+    if n.is_empty() {
+        return false
+    }
+    if is_ip_literal(n) || n == "localhost" || n == "gauze.home" {
+        return true
+    }
+    let own = std.text.ascii_lower_str(local_name.clone())
+    let dom = std.text.ascii_lower_str(dhcp_domain.clone())
+    if !own.is_empty() && (n == own || (!dom.is_empty() && n == "$own.$dom")) {
+        return true
+    }
+    false
+}
+
+priv fn port_ok(p: str) -> bool {
+    if p.is_empty() || p.len() > 5 {
+        return false
+    }
+    for i in 0..p.len() {
+        if !std.text.is_ascii_digit(p.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `e` is the app's own watchdog asking for Gauze's name over loopback (hidden from
+/// Activity and the device lists: it isn't a device in the house).
+pub fn is_self_check(e: gauze.policy.QueryEvent, local_name: str) -> bool {
+    if !is_loopback(ip_text(e.client)) {
+        return false
+    }
+    let n = std.text.ascii_lower_str(e.name.clone())
+    let want = std.text.ascii_lower_str(local_name.clone())
+    n == want || n == "$want."
+}
+
+/// Day of the week of a `YYYY-MM-DD` date, Monday = 0 .. Sunday = 6; `.None` if malformed.
+pub fn weekday_of(date: str) -> Option<u64> {
+    if date.len() != 10 || date.byte(4) != '-' || date.byte(7) != '-' {
+        return .None
+    }
+    let y = try { std.num.parse_u64(date[0..4])? } catch { _e => return .None }
+    let m = try { std.num.parse_u64(date[5..7])? } catch { _e => return .None }
+    let d = try { std.num.parse_u64(date[8..10])? } catch { _e => return .None }
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil), which was a Thursday.
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some((days + 3) % 7)
+}

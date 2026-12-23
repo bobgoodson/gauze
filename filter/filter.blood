@@ -1,0 +1,940 @@
+/// Blocklists: parsing the common list formats and a compact, read-only lookup that holds
+/// a million or more domains in a few bytes each. Pure: no host services (`caps: []`).
+///
+/// Every domain carries a 64-bit mask of *tags* (see the `TAG_*` constants): which categories,
+/// services or user lists it belongs to. The engine only answers "which tags match this name";
+/// the policy decides what a tag means for a device.
+///
+/// How names match (the *reach* of a rule), chosen to agree with what list authors expect:
+///
+/// - Hosts files (`0.0.0.0 ads.example.com`) and plain domain lists (`ads.example.com`) are
+///   **Exact**: they block that name only, as in Pi-hole and AdGuard Home. Their authors list
+///   every host name they mean (StevenBlack lists `example.com` and `www.example.com`
+///   separately), so matching subdomains as well would over-block.
+/// - Adblock rules `||example.com^` and wildcards `*.example.com` are **Subtree**: the name and
+///   every name under it, as in AdGuard Home. Gauze also counts the apex for `*.example.com`
+///   (AdGuard does not); list authors who write `*.x` also mean `x` in practice.
+/// - A bare `example.com` line inside an Adblock list is Exact (AdGuard's rule too).
+/// - Built-in service and bypass domains are Subtree.
+namespace gauze.filter
+
+/// Tag bits. Bits 0..15 are categories, 16..55 are one-click services, 56..63 are user lists.
+pub const TAG_ADS: u64 = 1
+pub const TAG_TRACKERS: u64 = 2
+pub const TAG_MALWARE: u64 = 4
+pub const TAG_SCAM: u64 = 8
+pub const TAG_ADULT: u64 = 16
+pub const TAG_GAMBLING: u64 = 32
+pub const TAG_SOCIAL: u64 = 64
+pub const TAG_GAMING: u64 = 128
+pub const TAG_DATING: u64 = 256
+pub const TAG_VIOLENCE: u64 = 512
+pub const TAG_DRUGS: u64 = 1024
+pub const TAG_PIRACY: u64 = 2048
+pub const TAG_VIDEO: u64 = 4096
+/// Encrypted-DNS / VPN / relay endpoints children use to get round the filter.
+pub const TAG_BYPASS: u64 = 8192
+/// First service bit; `service_bit(i)` for the i-th entry of `gauze.filter.services()`.
+pub const SERVICE_BIT0: u64 = 16
+/// The user's own block list (global).
+pub const TAG_USER_BLOCK: u64 = 72057594037927936
+
+/// The tag bit owned by `services()[index]`. Indexes past the 40 service bits get no bit.
+pub fn service_bit(index: u64) -> u64 {
+    if index >= 40 { return 0 }
+    1 << (SERVICE_BIT0 + index)
+}
+
+/// Which syntax a list uses. `Auto` sniffs the first non-comment lines.
+///
+/// Gauze reads every line by its own shape, so a list labelled with the wrong format still
+/// loads (a hosts line in an Adblock list is a hosts rule). The format is kept for the catalog
+/// and the dashboard; `sniff` reports what a list looks like.
+@derive(Copy, std.Eq, std.Show)
+pub enum Format {
+    Auto
+    /// `0.0.0.0 example.com` / `127.0.0.1 example.com` (other addresses are skipped).
+    Hosts
+    /// One domain per line.
+    Domains
+    /// Adblock-style DNS rules: `||example.com^`, `@@||example.com^`, `example.com`,
+    /// `||*.example.com^`; cosmetic and path rules are skipped and counted.
+    Adblock
+}
+
+/// How an entry matches. `Subtree` matches the name and every name under it
+/// (`||example.com^`, wildcards `*.example.com`); `Exact` matches the name only (hosts files).
+@derive(Copy, std.Eq, std.Show)
+pub enum Reach {
+    Exact
+    Subtree
+}
+
+/// One parsed rule.
+pub struct Rule {
+    pub name: str
+    pub reach: Reach
+    /// `@@` exception rules.
+    pub allow: bool
+}
+
+/// The result of parsing one list.
+pub struct Parsed {
+    pub rules: Vec<Rule>
+    /// Lines that were not rules for DNS (cosmetic filters, paths, unsupported options).
+    pub skipped: u64
+    /// Lines that looked like rules but were invalid names.
+    pub invalid: u64
+}
+
+/// Counts from feeding list text straight into a `Builder` (see `Builder.add_text`).
+@derive(Copy, std.Eq, std.Show)
+pub struct ListStats {
+    /// Rules added (block and allow).
+    pub rules: u64
+    pub allows: u64
+    pub skipped: u64
+    pub invalid: u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line scanning (shared by `parse` and `Builder.add_text`)
+// ---------------------------------------------------------------------------------------------
+
+/// One name found on a line: `text[from..to]` (not yet lower-cased).
+@derive(Copy)
+priv struct Span {
+    from: u64
+    to: u64
+    reach: Reach
+    allow: bool
+}
+
+/// What one line held, beyond the spans pushed to the output.
+@derive(Copy)
+priv struct LineOut {
+    skipped: u64
+    invalid: u64
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == 11 || c == 12
+}
+
+@inline
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// True when `text[from..to]` (case-insensitive) is a host name Gauze can hold: labels of
+/// `a-z 0-9 - _`, 1..63 bytes each, 253 bytes in all, and not an IPv4 address. Single-label
+/// names are accepted only when `single_ok`.
+priv fn valid_name(text: [u8], from: u64, to: u64, single_ok: bool) -> bool {
+    if to <= from || to > text.len() { return false }
+    let n = to - from
+    if n > 253 { return false }
+    let label: u64 = 0
+    let labels: u64 = 1
+    let last_numeric = true
+    let i = from
+    while i < to {
+        let c = lower(text[i])
+        if c == '.' {
+            if label == 0 { return false }
+            label = 0
+            labels += 1
+            last_numeric = true
+        } else {
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+            if !ok { return false }
+            if c < '0' || c > '9' { last_numeric = false }
+            label += 1
+            if label > 63 { return false }
+        }
+        i += 1
+    }
+    if label == 0 { return false }
+    if last_numeric { return false }
+    if labels == 1 && !single_ok { return false }
+    true
+}
+
+/// Names that hosts files carry for the machine itself; never rules.
+priv fn is_local_name(text: [u8], from: u64, to: u64) -> bool {
+    let w: [u8] = text[from..to]
+    eq_lower(w, "localhost") || eq_lower(w, "localhost.localdomain") || eq_lower(w, "local")
+        || eq_lower(w, "broadcasthost") || eq_lower(w, "localdomain") || eq_lower(w, "ip6-localhost")
+        || eq_lower(w, "ip6-loopback") || eq_lower(w, "ip6-localnet") || eq_lower(w, "ip6-mcastprefix")
+        || eq_lower(w, "ip6-allnodes") || eq_lower(w, "ip6-allrouters") || eq_lower(w, "ip6-allhosts")
+        || eq_lower(w, "0.0.0.0")
+}
+
+priv fn eq_lower(w: [u8], s: str) -> bool {
+    let b: [u8] = s
+    if w.len() != b.len() { return false }
+    for i in 0..w.len() {
+        if lower(w[i]) != b[i] { return false }
+    }
+    true
+}
+
+/// The sink addresses a hosts file uses to block. Lines with any other address (real hosts
+/// entries such as `192.168.1.1 router`) are skipped.
+priv fn is_block_addr(w: [u8]) -> bool {
+    eq_lower(w, "0.0.0.0") || eq_lower(w, "127.0.0.1") || eq_lower(w, "::") || eq_lower(w, "::1")
+        || eq_lower(w, "0:0:0:0:0:0:0:0") || eq_lower(w, "0:0:0:0:0:0:0:1") || eq_lower(w, "::0")
+}
+
+/// Looks like an address (the first word of a hosts line): digits, dots, colons, hex.
+priv fn looks_like_addr(w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    let colon = false
+    let digits_dots = true
+    for c in w {
+        if c == ':' { colon = true }
+        else if !((c >= '0' && c <= '9') || c == '.') { digits_dots = false }
+    }
+    if colon { return true }
+    // IPv4: digits and dots, with at least one dot.
+    if digits_dots {
+        for c in w { if c == '.' { return true } }
+    }
+    false
+}
+
+/// Index of the first byte at or after `from` (before `to`) that is `c`, else `to`.
+priv fn find_byte(text: [u8], from: u64, to: u64, c: u8) -> u64 {
+    let i = from
+    while i < to {
+        if text[i] == c { return i }
+        i += 1
+    }
+    to
+}
+
+priv fn contains_seq(text: [u8], from: u64, to: u64, pat: str) -> bool {
+    let p: [u8] = pat
+    if p.len() == 0 || to < from || to - from < p.len() { return false }
+    let last = to - p.len()
+    let i = from
+    while i <= last {
+        let ok = for j in 0..p.len() {
+            if text[i + j] != p[j] { break false }
+        } else { true }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+/// Reads Adblock options `text[from..to]` (after `$`). Returns 1 when the rule is usable for
+/// DNS (`important`, `all` or nothing), 0 when it is not (any other modifier, `badfilter`).
+priv fn options_ok(text: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at <= to {
+        let end = find_byte(text, at, to, ',')
+        let w: [u8] = text[at..end]
+        let ok = w.len() == 0 || eq_lower(w, "important") || eq_lower(w, "all")
+        if !ok { return false }
+        if end >= to { break }
+        at = end + 1
+    }
+    true
+}
+
+/// Scans one line `text[from..to]` (no newline). Pushes the names it holds to `out` and
+/// reports skipped / invalid counts. Never traps, whatever the bytes.
+priv fn scan_line(text: [u8], from: u64, to: u64, mut out: Vec<Span>) -> LineOut {
+    let res = LineOut { skipped: 0, invalid: 0 }
+    let a = from
+    let b = to
+    while a < b && is_space(text[a]) { a += 1 }
+    while b > a && is_space(text[b - 1]) { b -= 1 }
+    if a >= b { return res }
+    let c0 = text[a]
+    if c0 == '#' && b - a >= 2 && text[a + 1] == '#' {
+        // A generic cosmetic filter (`##.banner`).
+        res.skipped = 1
+        return res
+    }
+    if c0 == '#' || c0 == '!' || c0 == '[' { return res }
+    // Cosmetic filters (element hiding, scriptlets): not DNS.
+    if contains_seq(text, a, b, "##") || contains_seq(text, a, b, "#@#") || contains_seq(text, a, b, "#?#")
+        || contains_seq(text, a, b, "#$#") || contains_seq(text, a, b, "#%#") || contains_seq(text, a, b, "$$$$") {
+        res.skipped = 1
+        return res
+    }
+    let allow = false
+    if b - a >= 2 && text[a] == '@' && text[a + 1] == '@' {
+        allow = true
+        a += 2
+        if a >= b { res.invalid = 1; return res }
+    }
+    let c = text[a]
+    if c == '/' {
+        // Regular expressions and URL paths.
+        res.skipped = 1
+        return res
+    }
+    if c == '|' {
+        let subtree = b - a >= 2 && text[a + 1] == '|'
+        let ns = if subtree { a + 2 } else { a + 1 }
+        let reach = if subtree { Reach.Subtree } else { Reach.Exact }
+        // `|http://...` and friends are URL rules.
+        if contains_seq(text, ns, b, "://") { res.skipped = 1; return res }
+        if ns + 2 <= b && text[ns] == '*' && text[ns + 1] == '.' {
+            ns += 2
+            reach = Reach.Subtree
+        }
+        let ne = ns
+        while ne < b {
+            let d = text[ne]
+            if d == '^' || d == '$' || d == '|' || d == '/' || d == '*' || is_space(d) { break }
+            ne += 1
+        }
+        // What may follow the name: `^`, then `|`, then `$options`.
+        let rest = ne
+        if rest < b && text[rest] == '^' { rest += 1 }
+        if rest < b && text[rest] == '|' { rest += 1 }
+        if rest < b {
+            if text[rest] == '$' {
+                if !options_ok(text, rest + 1, b) { res.skipped = 1; return res }
+            } else if text[rest] == '#' || is_space(text[rest]) {
+                // A trailing comment.
+                let r = rest
+                while r < b && is_space(text[r]) { r += 1 }
+                if r < b && text[r] != '#' { res.skipped = 1; return res }
+            } else {
+                // Paths, wildcards inside names, other syntax: not a plain DNS rule.
+                res.skipped = 1
+                return res
+            }
+        }
+        if !valid_name(text, ns, ne, subtree) { res.invalid = 1; return res }
+        out.push(Span { from: ns, to: ne, reach, allow })
+        return res
+    }
+    // A word-based line: hosts (`ADDR name...`) or a domain (`name`, `*.name`, `name^`).
+    let w0e = a
+    while w0e < b && !is_space(text[w0e]) { w0e += 1 }
+    let first: [u8] = text[a..w0e]
+    if !allow && looks_like_addr(first) {
+        if !is_block_addr(first) { res.skipped = 1; return res }
+        let at = w0e
+        while at < b {
+            while at < b && is_space(text[at]) { at += 1 }
+            if at >= b { break }
+            if text[at] == '#' { break }
+            let we = at
+            while we < b && !is_space(text[we]) && text[we] != '#' { we += 1 }
+            if is_local_name(text, at, we) {
+                // The machine's own names: not rules, not errors.
+            } else if valid_name(text, at, we, false) {
+                out.push(Span { from: at, to: we, reach: Reach.Exact, allow: false })
+            } else {
+                res.invalid += 1
+            }
+            at = we
+        }
+        return res
+    }
+    // Anything after the first word must be a comment.
+    let r = w0e
+    while r < b && is_space(text[r]) { r += 1 }
+    if r < b && text[r] != '#' { res.invalid = 1; return res }
+    let ns = a
+    let ne = w0e
+    let reach = Reach.Exact
+    // Options or anchors on a bare rule: `example.com$important`, `example.com^`.
+    let dollar = find_byte(text, ns, ne, '$')
+    if dollar < ne {
+        if !options_ok(text, dollar + 1, ne) { res.skipped = 1; return res }
+        ne = dollar
+    }
+    if ne > ns && text[ne - 1] == '|' { ne -= 1 }
+    if ne > ns && text[ne - 1] == '^' { ne -= 1 }
+    if ne >= ns + 2 && text[ns] == '*' && text[ns + 1] == '.' {
+        ns += 2
+        reach = Reach.Subtree
+    } else if ne > ns && text[ns] == '.' {
+        // `.example.com` (some domain lists): the subtree.
+        ns += 1
+        reach = Reach.Subtree
+    }
+    if find_byte(text, ns, ne, '/') < ne || find_byte(text, ns, ne, '*') < ne {
+        res.skipped = 1
+        return res
+    }
+    if is_local_name(text, ns, ne) { return res }
+    if !valid_name(text, ns, ne, false) { res.invalid = 1; return res }
+    out.push(Span { from: ns, to: ne, reach, allow })
+    res
+}
+
+/// Walks every line of `text`, calling `scan_line`. Lines end at `\n`; a UTF-8 BOM is ignored.
+/// Shared state is passed in and out so both drivers stay allocation-light.
+priv fn first_line_start(text: [u8]) -> u64 {
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+}
+
+/// Guesses a list's syntax from its first 200 rule lines.
+pub fn sniff(text: [u8]) -> Format {
+    let at = first_line_start(text)
+    let n = text.len()
+    let seen: u64 = 0
+    let hosts: u64 = 0
+    let adblock: u64 = 0
+    let domains: u64 = 0
+    while at < n && seen < 200 {
+        let end = find_byte(text, at, n, '\n')
+        let a = at
+        while a < end && is_space(text[a]) { a += 1 }
+        if a < end {
+            let c = text[a]
+            if c == '!' || c == '[' {
+                adblock += 1
+            } else if c != '#' {
+                seen += 1
+                let we = a
+                while we < end && !is_space(text[we]) { we += 1 }
+                let w: [u8] = text[a..we]
+                if c == '|' || c == '@' || find_byte(text, a, we, '^') < we {
+                    adblock += 1
+                } else if looks_like_addr(w) {
+                    hosts += 1
+                } else {
+                    domains += 1
+                }
+            }
+        }
+        at = end + 1
+    }
+    if hosts == 0 && adblock == 0 && domains == 0 { return Format.Domains }
+    if hosts >= adblock && hosts >= domains { return Format.Hosts }
+    if adblock >= domains { return Format.Adblock }
+    Format.Domains
+}
+
+/// Parses list text. Names are lower-cased, validated (`a-z 0-9 - _ .`, labels 1..63 bytes,
+/// total <= 253) and IDNA-encoded names are kept as given (`xn--`). Never fails: bad lines are
+/// counted.
+///
+/// Every format accepts every line shape (see `Format`); comments start with `#`, `!` or `[`,
+/// inline `# comments` are dropped, CRLF line ends, tabs and a UTF-8 BOM are handled, and bytes
+/// that are not valid UTF-8 only make their own line invalid. For a million-line list prefer
+/// `Builder.add_text`, which hashes names as it goes and never holds the strings.
+pub fn parse(text: [u8], format: Format) -> Parsed {
+    let rules: Vec<Rule> = []
+    let skipped: u64 = 0
+    let invalid: u64 = 0
+    let spans: Vec<Span> = []
+    let at = first_line_start(text)
+    let n = text.len()
+    while at < n {
+        let end = find_byte(text, at, n, '\n')
+        spans.clear()
+        let r = scan_line(text, at, end, mut spans)
+        skipped += r.skipped
+        invalid += r.invalid
+        for s in spans {
+            let name: str = ""
+            for i in s.from..s.to {
+                // Valid names are ASCII; the mask only proves it to the checker.
+                name.push_byte(lower(text[i]) & 127)
+            }
+            rules.push(Rule { name, reach: s.reach, allow: s.allow })
+        }
+        at = end + 1
+    }
+    Parsed { rules, skipped, invalid }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------------------------
+
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+
+/// One FNV-1a step over a lower-cased byte.
+@inline
+@overflow(wrap)
+priv fn fnv_step(h: u64, c: u8) -> u64 {
+    (h ^ c.to_u64()) * FNV_PRIME
+}
+
+/// MurmurHash3's 64-bit finaliser (`fmix64`): spreads FNV's weak low bits over the word.
+@inline
+@overflow(wrap)
+priv fn fmix(h: u64) -> u64 {
+    let k = h
+    k = k ^ (k >> 33)
+    k = k * 0xff51_afd7_ed55_8ccd
+    k = k ^ (k >> 33)
+    k = k * 0xc4ce_b9fe_1a85_ec53
+    k ^ (k >> 33)
+}
+
+/// A 64-bit hash of a presentation-form name (lower-case ASCII). Stable across runs and
+/// platforms (it is persisted in the list cache).
+///
+/// The algorithm, fixed forever for version 1 of the cache: start from the FNV-1a 64 offset
+/// basis `0xcbf29ce484222325`; for each byte of the name **from the last to the first**,
+/// ASCII-lower-case it, XOR it in and multiply by the FNV prime `0x100000001b3` (mod 2^64);
+/// finish with MurmurHash3's `fmix64`. One trailing dot is ignored. Hashing backwards lets
+/// `Index.lookup` get the hash of every parent suffix (`b.c`, `c`) in the same single pass.
+pub fn name_hash(name: [u8]) -> u64 {
+    let n = name.len()
+    if n > 0 && name[n - 1] == '.' { n -= 1 }
+    let h = FNV_OFFSET
+    let i = n
+    while i > 0 {
+        i -= 1
+        h = fnv_step(h, lower(name[i]))
+    }
+    fmix(h)
+}
+
+/// The same hash for `text[from..to]`, without slicing.
+priv fn span_hash(text: [u8], from: u64, to: u64) -> u64 {
+    let h = FNV_OFFSET
+    let i = to
+    while i > from {
+        i -= 1
+        h = fnv_step(h, lower(text[i]))
+    }
+    fmix(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------------------------
+
+/// Which of the four masks of a name an entry feeds.
+priv const KIND_BLOCK_EXACT: u32 = 0
+priv const KIND_BLOCK_SUB: u32 = 1
+priv const KIND_ALLOW_EXACT: u32 = 2
+priv const KIND_ALLOW_SUB: u32 = 3
+
+/// Builds an `Index`. Add rules list by list, then `finish`.
+///
+/// Memory: 12 bytes per added rule (a 64-bit hash, and a 32-bit number standing for its tag
+/// mask and kind) until `finish`; strings are never kept. Rules with no tags are dropped.
+pub struct Builder {
+    /// Rules added so far (before duplicates merge).
+    pub entries: u64
+    priv keys: Vec<u64>
+    /// `mask number * 4 + kind`.
+    priv pals: Vec<u32>
+    /// Distinct tag masks seen so far, and a map back to their number.
+    priv masks: Vec<u64>
+    priv mask_ids: Map<u64, u32>
+    priv last_mask: u64
+    priv last_id: u32
+}
+
+pub fn Builder.new() -> Builder {
+    Builder { entries: 0, keys: [], pals: [], masks: [], mask_ids: Map.new(), last_mask: 0, last_id: 0 }
+}
+
+priv fn intern(mut b: Builder, mask: u64) -> u32 {
+    if b.masks.len() > 0 && b.last_mask == mask { return b.last_id }
+    let id: u32 = if b.mask_ids.lookup(mask) is .Some(v) {
+        v
+    } else {
+        let nid = b.masks.len().to_u32()
+        b.masks.push(mask)
+        b.mask_ids.insert(mask, nid)
+        nid
+    }
+    b.last_mask = mask
+    b.last_id = id
+    id
+}
+
+priv fn push_hash(mut b: Builder, key: u64, reach: Reach, allow: bool, tags: u64) {
+    if tags == 0 { return }
+    let id = intern(mut b, tags)
+    let kind: u32 = if allow {
+        if reach == Reach.Exact { KIND_ALLOW_EXACT } else { KIND_ALLOW_SUB }
+    } else {
+        if reach == Reach.Exact { KIND_BLOCK_EXACT } else { KIND_BLOCK_SUB }
+    }
+    b.keys.push(key)
+    b.pals.push(id * 4 + kind)
+    b.entries += 1
+}
+
+/// Adds every rule of `p` with tag mask `tags`. Allow rules go to the allow side.
+pub fn Builder.add(mut b: Builder, p: Parsed, tags: u64) {
+    for r in p.rules {
+        let key = name_hash(r.name)
+        push_hash(mut b, key, r.reach, r.allow, tags)
+    }
+}
+
+/// Adds one name (lower-case presentation form; a trailing dot is ignored). Names are not
+/// validated here: callers pass names they already checked, such as the built-in tables or a
+/// parent's own block list after `valid_domain`.
+pub fn Builder.add_name(mut b: Builder, name: str, reach: Reach, allow: bool, tags: u64) {
+    push_hash(mut b, name_hash(name), reach, allow, tags)
+}
+
+/// Parses `text` and adds its rules with `tags` in one pass, without building strings. This is
+/// what the app uses for downloaded lists (about 10 ms per 100 000 rules on the Mac mini).
+pub fn Builder.add_text(mut b: Builder, text: [u8], format: Format, tags: u64) -> ListStats {
+    let st = ListStats { rules: 0, allows: 0, skipped: 0, invalid: 0 }
+    let spans: Vec<Span> = []
+    let at = first_line_start(text)
+    let n = text.len()
+    while at < n {
+        let end = find_byte(text, at, n, '\n')
+        spans.clear()
+        let r = scan_line(text, at, end, mut spans)
+        st.skipped += r.skipped
+        st.invalid += r.invalid
+        for s in spans {
+            push_hash(mut b, span_hash(text, s.from, s.to), s.reach, s.allow, tags)
+            st.rules += 1
+            if s.allow { st.allows += 1 }
+        }
+        at = end + 1
+    }
+    st
+}
+
+/// Adds the built-in tables: every service's domains (Subtree, its `service_bit`) and the
+/// bypass list (Subtree, `TAG_BYPASS`). The canaries (`canary_names`) are not added: the policy
+/// answers them by name.
+pub fn Builder.add_builtin(mut b: Builder) {
+    let ss = services()
+    for i in 0..ss.len() {
+        let bit = service_bit(i)
+        for d in ss[i].domains {
+            push_hash(mut b, name_hash(d), Reach.Subtree, false, bit)
+        }
+    }
+    for d in bypass_names() {
+        push_hash(mut b, name_hash(d), Reach.Subtree, false, TAG_BYPASS)
+    }
+}
+
+/// True when `name` is a host name a parent may type into a block or allow list (same rules
+/// as list entries; single labels such as `zip` are allowed, meaning the whole TLD).
+pub fn valid_domain(name: [u8]) -> bool {
+    let n = name.len()
+    if n > 0 && name[n - 1] == '.' { n -= 1 }
+    valid_name(name, 0, n, true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sorting and packing
+// ---------------------------------------------------------------------------------------------
+
+/// Sorts `keys` ascending, carrying `pals` along: an LSD radix sort, four 16-bit passes.
+priv fn radix_sort(mut keys: Vec<u64>, mut pals: Vec<u32>) {
+    let n = keys.len()
+    if n < 2 { return }
+    let tk: Vec<u64> = Vec.filled(n, 0u64)
+    let tp: Vec<u32> = Vec.filled(n, 0u32)
+    let counts: Vec<u64> = Vec.filled(65536, 0u64)
+    for pass in 0u64..4 {
+        let shift = pass * 16
+        for i in 0..65536 { counts[i] = 0 }
+        for i in 0..n { counts[((keys[i] >> shift) & 0xFFFF)] += 1 }
+        // Skip a pass whose digit is the same everywhere.
+        let first = (keys[0] >> shift) & 0xFFFF
+        if counts[first] == n { continue }
+        let sum: u64 = 0
+        for i in 0..65536 {
+            let c = counts[i]
+            counts[i] = sum
+            sum += c
+        }
+        for i in 0..n {
+            let d = (keys[i] >> shift) & 0xFFFF
+            let at = counts[d]
+            tk[at] = keys[i]
+            tp[at] = pals[i]
+            counts[d] = at + 1
+        }
+        std.mem.swap(mut keys, mut tk)
+        std.mem.swap(mut pals, mut tp)
+    }
+}
+
+/// The four masks a name carries: block / allow, for itself only / for its whole subtree.
+@derive(Copy, std.Eq, std.Hash)
+priv struct Quad {
+    block_exact: u64
+    block_sub: u64
+    allow_exact: u64
+    allow_sub: u64
+}
+
+priv const PALETTE_MAX: u64 = 65536
+
+/// Freezes the builder: sorts, merges duplicate names (OR-ing tags), and packs.
+pub fn Builder.finish(move b: Builder) -> Index {
+    let keys = b.keys
+    let pals = b.pals
+    let masks = b.masks
+    radix_sort(mut keys, mut pals)
+    let n = keys.len()
+    let out_keys: Vec<u64> = Vec.with_capacity(n)
+    let out_tags: Vec<u16> = Vec.with_capacity(n)
+    let over_keys: Vec<u64> = []
+    let over_quads: Vec<u64> = []
+    let palette: Vec<u64> = []
+    let ids: Map<Quad, u16> = Map.new()
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    let i: u64 = 0
+    while i < n {
+        let k = keys[i]
+        let q = Quad { block_exact: 0, block_sub: 0, allow_exact: 0, allow_sub: 0 }
+        let j = i
+        while j < n && keys[j] == k {
+            let p = pals[j]
+            let id = (p >> 2).to_u64()
+            let m: u64 = if id < masks.len() { masks[id] } else { 0 }
+            let kind = p & 3
+            if kind == KIND_BLOCK_EXACT { q.block_exact = q.block_exact | m }
+            else if kind == KIND_BLOCK_SUB { q.block_sub = q.block_sub | m }
+            else if kind == KIND_ALLOW_EXACT { q.allow_exact = q.allow_exact | m }
+            else { q.allow_sub = q.allow_sub | m }
+            j += 1
+        }
+        if q.block_exact != 0 { counts[0] += 1 }
+        if q.block_sub != 0 { counts[1] += 1 }
+        if q.allow_exact != 0 { counts[2] += 1 }
+        if q.allow_sub != 0 { counts[3] += 1 }
+        let slot: Option<u16> = if ids.lookup(q) is .Some(v) {
+            .Some(v)
+        } else if palette.len() / 4 < PALETTE_MAX {
+            let nid = (palette.len() / 4).to_u16()
+            palette.push(q.block_exact)
+            palette.push(q.block_sub)
+            palette.push(q.allow_exact)
+            palette.push(q.allow_sub)
+            ids.insert(q, nid)
+            .Some(nid)
+        } else {
+            .None
+        }
+        if slot is .Some(id) {
+            out_keys.push(k)
+            out_tags.push(id)
+        } else {
+            over_keys.push(k)
+            over_quads.push(q.block_exact)
+            over_quads.push(q.block_sub)
+            over_quads.push(q.allow_exact)
+            over_quads.push(q.allow_sub)
+        }
+        i = j
+    }
+    // Free the build columns before the directory is made.
+    keys = []
+    pals = []
+    let m = out_keys.len()
+    // About four keys per bucket: bits = floor(log2(m)) - 2, at most 26.
+    let bits: u64 = 0
+    if m >= 16 {
+        let lg: u64 = 63 - m.leading_zeros()
+        bits = std.num.min(lg - 2, 26u64)
+    }
+    let buckets: u64 = 1 << bits
+    let dir: Vec<u32> = Vec.with_capacity(buckets + 1)
+    let at: u64 = 0
+    for jb in 0..buckets {
+        if bits > 0 {
+            while at < m && (out_keys[at] >> (64 - bits)) < jb { at += 1 }
+        }
+        dir.push(at.to_u32())
+    }
+    dir.push(m.to_u32())
+    let entries = m + over_keys.len()
+    let bytes = m * 10 + dir.len() * 4 + over_keys.len() * 40 + palette.len() * 8
+    Index {
+        entries
+        bytes
+        keys: out_keys
+        tags: out_tags
+        dir
+        bits
+        over_keys
+        over_quads
+        palette
+        counts
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Index
+// ---------------------------------------------------------------------------------------------
+
+/// What matched a name.
+@derive(Copy, std.Eq, std.Show)
+pub struct Hit {
+    /// OR of the tags of every block entry that matched (the name itself if `Exact`, the name
+    /// and each parent if `Subtree`).
+    pub block: u64
+    /// OR of the tags of every allow entry that matched.
+    pub allow: u64
+}
+
+/// The frozen, compact index. Read-only and shareable across threads.
+///
+/// Layout: one sorted `Vec<u64>` of distinct name hashes with a parallel `Vec<u16>` palette
+/// number, and a directory over the top hash bits (about one byte per name) so a lookup
+/// searches a bucket of about four keys. The palette holds each distinct combination of the
+/// four masks a name can carry (block / allow, exact / subtree) once. About 11 bytes per name,
+/// and one probe per label of the name looked up.
+///
+/// False positives: names are kept as 64-bit hashes only. A name on no list matches an entry
+/// by accident with probability about `entries / 2^64` per suffix looked up: with 2 million
+/// entries and 4 suffixes per query, about one wrong answer in 2 * 10^12 queries, or once in
+/// 6 000 years for a busy house doing a million queries a day.
+pub struct Index {
+    /// Distinct names held.
+    pub entries: u64
+    /// Approximate heap bytes held.
+    pub bytes: u64
+    priv keys: Vec<u64>
+    priv tags: Vec<u16>
+    /// `dir[j]` is the first position whose key's top `bits` bits are >= `j`; `2^bits + 1` long.
+    priv dir: Vec<u32>
+    priv bits: u64
+    /// Names whose masks could not get a 16-bit palette number (more than 65 536 distinct mask
+    /// combinations: never seen in practice). Sorted, unique, four masks per name.
+    priv over_keys: Vec<u64>
+    priv over_quads: Vec<u64>
+    /// Four masks per palette number.
+    priv palette: Vec<u64>
+    /// Names with a block-exact, block-subtree, allow-exact, allow-subtree mask.
+    priv counts: Vec<u64>
+}
+
+pub fn Index.empty() -> Index {
+    Index {
+        entries: 0
+        bytes: 0
+        keys: []
+        tags: []
+        dir: []
+        bits: 0
+        over_keys: []
+        over_quads: []
+        palette: []
+        counts: [0, 0, 0, 0]
+    }
+}
+
+/// Where `key`'s four masks are: an offset into the palette, `OVER + i` for the overflow
+/// table, or `NONE`.
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const OVER: u64 = 0x8000_0000_0000_0000
+
+@inline
+priv fn probe(ix: Index, key: u64) -> u64 {
+    let m = ix.keys.len()
+    if m > 0 {
+        let jb = if ix.bits == 0 { 0 } else { key >> (64 - ix.bits) }
+        let lo = ix.dir[jb].to_u64()
+        let hi = ix.dir[jb + 1].to_u64()
+        // Buckets hold about four keys; binary search keeps a crafted list from making one slow.
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if ix.keys[mid] < key { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < m && ix.keys[lo] == key { return ix.tags[lo].to_u64() * 4 }
+    }
+    if ix.over_keys.len() > 0 {
+        let lo: u64 = 0
+        let hi = ix.over_keys.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if ix.over_keys[mid] < key { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < ix.over_keys.len() && ix.over_keys[lo] == key { return OVER + lo * 4 }
+    }
+    NONE
+}
+
+/// Mask `which` (0..3, the `KIND_*` order) at a `probe` result.
+@inline
+priv fn mask_at(ix: Index, at: u64, which: u64) -> u64 {
+    if at == NONE { return 0 }
+    if at >= OVER {
+        let i = at - OVER + which
+        return if i < ix.over_quads.len() { ix.over_quads[i] } else { 0 }
+    }
+    let i = at + which
+    if i < ix.palette.len() { ix.palette[i] } else { 0 }
+}
+
+/// Looks `name` (presentation form, lower-case, no trailing dot) up against every entry.
+/// Must not allocate on the hot path.
+///
+/// Upper-case ASCII and one trailing dot are tolerated. One backwards pass hashes the name and
+/// every parent suffix (`a.b.c`, `b.c`, `c`); the full name contributes its exact and subtree
+/// masks, each parent its subtree masks only.
+pub fn Index.lookup(ix: Index, name: [u8]) -> Hit {
+    let n = name.len()
+    if n > 0 && name[n - 1] == '.' { n -= 1 }
+    if n == 0 || ix.entries == 0 { return Hit { block: 0, allow: 0 } }
+    let block: u64 = 0
+    let allow: u64 = 0
+    let any_sub = ix.counts[1] + ix.counts[3] > 0
+    let h = FNV_OFFSET
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = lower(name[i])
+        if c == '.' && any_sub && i + 1 < n {
+            let at = probe(ix, fmix(h))
+            if at != NONE {
+                block = block | mask_at(ix, at, 1)
+                allow = allow | mask_at(ix, at, 3)
+            }
+        }
+        h = fnv_step(h, c)
+    }
+    let at = probe(ix, fmix(h))
+    if at != NONE {
+        block = block | mask_at(ix, at, 0) | mask_at(ix, at, 1)
+        allow = allow | mask_at(ix, at, 2) | mask_at(ix, at, 3)
+    }
+    Hit { block, allow }
+}
+
+/// How many names carry each kind of entry: `(block exact, block subtree, allow exact, allow
+/// subtree)`. A name can count in several.
+pub fn Index.counts(ix: Index) -> (u64, u64, u64, u64) {
+    let c = ix.counts
+    if c.len() < 4 { return (0, 0, 0, 0) }
+    (c[0], c[1], c[2], c[3])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Built-in tables (filled in tables.blood)
+// ---------------------------------------------------------------------------------------------
+
+/// A one-click service (TikTok, YouTube, Roblox...): its id, display name and the domains that
+/// make it work. The table is built into the binary.
+pub struct Service {
+    pub id: str
+    pub name: str
+    pub domains: Vec<str>
+}
+
+/// A known public list Gauze offers, with the tags its entries get.
+pub struct Catalog {
+    pub id: str
+    pub name: str
+    pub url: str
+    pub format: Format
+    pub tags: u64
+    pub default_on: bool
+    pub description: str
+}

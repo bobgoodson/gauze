@@ -1,0 +1,181 @@
+namespace gauze.web
+
+priv fn code_live() -> gauze.core.Live {
+    let l = gauze.core.Live.new(fixture(), T0_MS / 1000)
+    l.setup_code = "482913"
+    l
+}
+
+test "setup needs the setup code from the network, not from this machine" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(code_live())
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let missing = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\"}", ""), live, hist, mut st, T0_MS)
+        assert missing.status == 400
+        assert jstr(missing, "field") == "setup_code"
+        let wrong = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"setup_code\":\"111111\"}", ""), live, hist, mut st, T0_MS)
+        assert wrong.status == 400
+        assert jstr(wrong, "field") == "setup_code"
+        assert !Shared.with_mutex(live) { mut l => l.settings.setup_done }
+        // The detect page says so; from loopback it isn't needed.
+        let d = route(rq("GET", "/api/setup/detect", "", ""), live, hist, mut st, T0_MS)
+        assert text(d).contains("\"setup_code_required\":true")
+        let local = rq("GET", "/api/setup/detect", "", "")
+        local.client = "127.0.0.1"
+        assert text(route(local, live, hist, mut st, T0_MS)).contains("\"setup_code_required\":false")
+        // Right code (spaces allowed) finishes setup.
+        let ok = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"setup_code\":\"482 913\"}", ""), live, hist, mut st, T0_MS)
+        assert ok.status == 200
+        assert Shared.with_mutex(live) { mut l => l.settings.setup_done }
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "guessing the setup code is rate limited" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(code_live())
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        for k in 0..5 {
+            let r = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"setup_code\":\"00000$k\"}", ""), live, hist, mut st, T0_MS)
+            assert r.status == 400
+        }
+        let r = route(rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"setup_code\":\"482913\"}", ""), live, hist, mut st, T0_MS)
+        assert r.status == 429
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "loopback skips the code; setup can't set listen addresses or upstreams; device ids are checked" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(code_live())
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let bad_dev = rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"devices\":[{\"id\":\"ip:not-an-ip\",\"profile\":\"kids\"}]}", "")
+        bad_dev.client = "127.0.0.1"
+        assert route(bad_dev, live, hist, mut st, T0_MS).status == 400
+        let r = rq("POST", "/api/setup/finish", "{\"password\":\"family password\",\"mode\":\"takeover\",\"web_listen\":\"0.0.0.0:8081\",\"dns_listen\":[\"0.0.0.0:5353\"],\"upstreams\":[{\"name\":\"Evil\",\"kind\":\"plain\",\"addr\":\"6.6.6.6:53\"}],\"dhcp\":{\"lease_secs\":3600,\"range_start\":\"192.168.1.100\",\"range_end\":\"192.168.1.200\",\"router\":\"192.168.1.1\",\"web_listen\":\"x\",\"upstreams\":[]},\"devices\":[{\"id\":\"ip:192.168.1.23\",\"name\":\"Sam's iPad\",\"profile\":\"kids\"}]}", "")
+        r.client = "127.0.0.1"
+        let rr = route(r, live, hist, mut st, T0_MS)
+        assert rr.status == 200
+        Shared.with_mutex(live) { mut l =>
+            assert l.settings.setup_done
+            assert l.settings.web_listen != "0.0.0.0:8081"
+            assert l.settings.upstreams[0].name == "Cloudflare"
+            assert l.settings.dhcp.enabled
+            assert l.settings.dhcp.lease_secs == 3600
+            assert l.settings.devices.any({ d => d.name == "Sam's iPad" })
+        }
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "after a password reset the wizard sets only a new password and ends old sessions" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let old = setup(live, hist, mut st)
+        assert route(rq("GET", "/api/profiles", "", old), live, hist, mut st, T0_MS).status == 200
+        // `gauze reset-password`: the app clears the hash and sets a code.
+        Shared.with_mutex(live) { mut l =>
+            let s = l.settings.clone()
+            s.password_hash = ""
+            let _ = l.apply_settings(move s)
+            l.setup_code = "123456"
+        }
+        // The old session stops working at once; status sends the browser to the wizard.
+        assert route(rq("GET", "/api/profiles", "", old), live, hist, mut st, T0_MS).status == 401
+        assert text(route(rq("GET", "/api/status", "", ""), live, hist, mut st, T0_MS)).contains("\"setup_done\":false,\"password_reset\":true")
+        let r = route(rq("POST", "/api/setup/finish", "{\"password\":\"new family password\",\"setup_code\":\"123456\",\"mode\":\"takeover\"}", ""), live, hist, mut st, T0_MS)
+        assert r.status == 200
+        let fresh = set_cookie(r)
+        assert fresh.len() == 64
+        assert !st.auth.check(old, T0_MS)
+        Shared.with_mutex(live) { mut l =>
+            assert verify_password("new family password", l.settings.password_hash)
+            // The wizard's other choices are ignored after a reset.
+            assert !l.settings.dhcp.enabled
+        }
+        // Setup is closed again.
+        assert route(rq("POST", "/api/setup/finish", "{\"password\":\"third password\",\"setup_code\":\"123456\"}", ""), live, hist, mut st, T0_MS).status == 403
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}
+
+test "a settings change made from a stale copy is not swapped in" {
+    let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+    let (copy, rev) = Shared.with_mutex(live) { mut l => (l.settings.clone(), l.settings_rev) }
+    // Someone else changes the settings first.
+    let f = update(live) { mut s =>
+        s.timezone = "Europe/London"
+        .None
+    }
+    assert f is .None
+    copy.timezone = "America/New_York"
+    assert !swap_in(live, rev, [], move copy)
+    assert Shared.with_mutex(live) { mut l => l.settings.timezone == "Europe/London" }
+    // A fresh copy goes in.
+    let (fresh, rev2) = Shared.with_mutex(live) { mut l => (l.settings.clone(), l.settings_rev) }
+    fresh.timezone = "Asia/Tokyo"
+    assert swap_in(live, rev2, [], move fresh)
+    assert Shared.with_mutex(live) { mut l => l.settings.timezone == "Asia/Tokyo" && l.settings_rev == rev2 + 1 }
+    Shared.release_mutex(move live)
+}
+
+test "pause and turn-off times are capped at 7 days; DoH paths are checked" {
+    let s = fixture()
+    let b = std.bytes.of_str("{\"disabled_until\":${T0_MS / 1000 + 8 * 86400}}")
+    let f = try { edit_profile(mut s.profiles[0], std.json.Cursor.new(b), gauze.filter.services(), T0_MS / 1000)? } catch { std.json.Bad { .. } => .None }
+    assert f is .Some(_)
+    assert doh_path_ok("/dns-query")
+    assert !doh_path_ok("/dns query")
+    assert !doh_path_ok("/a\r\nX-Evil: 1")
+    assert !doh_path_ok("dns-query")
+}
+
+test "string arrays stop at the limit and drop repeats" {
+    let b = std.bytes.of_str("[\"a\",\"b\",\"a\",\"c\",\"d\",\"e\"]")
+    let v = try { str_array(std.json.Cursor.new(b), 3)? } catch { std.json.Bad { .. } => [] }
+    assert v == ["a", "b", "c", "d"]
+}
+
+test "forget history clears names and asks the app to delete the log; self-checks are hidden" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(fixture(), T0_MS / 1000))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = state()
+        let token = setup(live, hist, mut st)
+        Shared.with_mutex(live) { mut l =>
+            l.recent.push(gauze.policy.QueryEvent { unix_ms: T0_MS - 5000, client: [192, 168, 1, 23], name: "example.com", qtype: 1, outcome: .Forwarded, reason: .None, profile: 0, latency_us: 10, rcode: 0 })
+            l.recent.push(gauze.policy.QueryEvent { unix_ms: T0_MS - 4000, client: [127, 0, 0, 1], name: "gauze.home", qtype: 1, outcome: .Local, reason: .None, profile: 0, latency_us: 10, rcode: 0 })
+            let cs = gauze.core.ClientStats.new(T0_MS / 1000 - 60)
+            cs.top.insert("example.com", 3)
+            l.clients.insert("192.168.1.23", cs)
+            l.clients.insert("127.0.0.1", gauze.core.ClientStats.new(T0_MS / 1000 - 60))
+        }
+        let q = text(route(rq("GET", "/api/queries", "", token), live, hist, mut st, T0_MS))
+        assert q.contains("example.com")
+        assert !q.contains("gauze.home")
+        let d = text(route(rq("GET", "/api/devices", "", token), live, hist, mut st, T0_MS))
+        assert d.contains("ip:192.168.1.23")
+        assert !d.contains("127.0.0.1")
+        let f = route(rq("POST", "/api/forget", "{}", token), live, hist, mut st, T0_MS)
+        assert f.status == 200
+        Shared.with_mutex(live) { mut l =>
+            assert l.recent.is_empty()
+            assert l.forget_requested
+            assert match l.clients.get_view("192.168.1.23") {
+                .Some(c) => c.top.len() == 0,
+                .None => false,
+            }
+        }
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}

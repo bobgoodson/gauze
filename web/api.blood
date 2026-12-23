@@ -1,0 +1,466 @@
+/// The JSON API router: `route` turns one request into one response, reading and writing
+/// `gauze.core.Live` under its lock. No sockets here, so every endpoint is tested directly.
+/// The contract is `web/API.md`.
+namespace gauze.web
+
+pub const VERSION: str = "0.1.0"
+
+/// One day's counts for the weekly report. The same fields (and JSON shape) as
+/// `gauze.store.Day`, which this package cannot name (the store may touch the disk): the app
+/// converts with `std.json.decode<gauze.web.DaySummary>(std.json.encode(day))`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DaySummary {
+    pub date: str
+    pub total: u64
+    pub blocked: u64
+    pub by_tag: Vec<u64>
+    pub devices: Vec<DeviceDaySummary>
+    pub bypass_attempts: u64
+    pub top_blocked: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeviceDaySummary {
+    pub id: str
+    pub queries: u64
+    pub blocked: u64
+    /// 144 characters, "1" for each 10-minute slot of the day with any query.
+    pub active: str
+    pub bypass: u64
+}
+
+/// Past days the app has loaded from disk (oldest first, up to 7), shared with the dashboard.
+pub struct History {
+    pub days: Vec<DaySummary>
+}
+
+/// The dashboard's own state: sign-ins and when it started.
+pub struct WebState {
+    pub auth: Auth
+    pub started_ms: u64
+    /// Send a test DNS question to our own listener in `/api/setup/detect` (off in tests).
+    pub dns_self_test: bool = true
+    /// Argon2id cost for new password hashes (tests lower it).
+    pub hash_mem_kib: u32 = 19456
+    pub hash_iterations: u32 = 2
+    pub session_secs: u64 = 2592000
+    /// Assets unzipped once for clients that don't take gzip (path -> bytes).
+    pub gunzipped: Map<str, Vec<u8>> = Map.new()
+}
+
+pub fn WebState.new(cfg: WebConfig, now_ms: u64) -> WebState {
+    WebState { auth: Auth.new(cfg.session_secs), started_ms: now_ms, session_secs: cfg.session_secs }
+}
+
+/// A rejected request: status, plain-English message and (optionally) the offending field.
+pub struct Fault {
+    pub status: u16
+    pub message: str
+    pub field: str = ""
+}
+
+pub fn fault(status: u16, message: str) -> Fault {
+    Fault { status, message: message.clone() }
+}
+
+pub fn field_fault(field: str, message: str) -> Fault {
+    Fault { status: 400, message: message.clone(), field: field.clone() }
+}
+
+pub fn fault_response(f: Fault) -> Response {
+    json_response(f.status, error_json(f.message, f.field))
+}
+
+/// What the router knows about the caller.
+priv struct Caller {
+    signed_in: bool
+    token: str
+    setup_done: bool
+}
+
+/// The request body as a JSON object cursor source: empty bodies count as `{}`. `.None` when
+/// it is not a JSON object.
+pub fn body_json(req: Request) -> Option<Vec<u8>> {
+    let b: Vec<u8> = if req.body.is_empty() { std.bytes.of_str("{}") } else { req.body.clone() }
+    let ok = try {
+        let _ = std.json.Doc.parse_bytes(b)?
+        std.json.Cursor.new(b).kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if ok { .Some(b) } else { .None }
+}
+
+/// The 400 for a body that isn't JSON.
+pub fn bad_body() -> Response {
+    error_response(400, "The request body must be a JSON object.")
+}
+
+/// The 400 for a field of the wrong type.
+pub fn bad_field(e: std.json.Bad) -> Response {
+    let path = e.path() ?? ""
+    if path.is_empty() {
+        error_response(400, "A field in the request has the wrong type.")
+    } else {
+        json_response(400, error_json("The field \"$path\" has the wrong type.", path))
+    }
+}
+
+/// `{"ok": true}`.
+pub fn ok_response() -> Response {
+    json_response(200, "{\"ok\":true}")
+}
+
+/// The asset for `path` with caching headers; `.None` when there is none.
+pub fn static_response(req: Request, mut st: WebState) -> Response {
+    let path = if req.path == "/" { "/index.html" } else { req.path.clone() }
+    let found = asset(path)
+    let a = match found {
+        .Some(x) => x,
+        .None => {
+            // Client-side routes fall back to the app itself.
+            match asset("/index.html") {
+                .Some(x) => x,
+                .None => return error_response(404, "Not found."),
+            }
+        },
+    }
+    let hashed = is_hashed_name(path)
+    let cache = if hashed { "public, max-age=31536000, immutable" } else { "no-cache" }
+    let accepts_gzip = (req.header("accept-encoding") ?? "").contains("gzip")
+    let resp = Response { status: 200, content_type: a.content_type.clone(), headers: [Header { name: "cache-control", value: cache }] }
+    if a.gzip {
+        resp.headers.push(Header { name: "vary", value: "Accept-Encoding" })
+        if accepts_gzip {
+            resp.headers.push(Header { name: "content-encoding", value: "gzip" })
+            resp.body = a.body
+        } else {
+            resp.body = cached_gunzip(mut st, path, a.body)
+        }
+    } else {
+        resp.body = a.body
+    }
+    resp
+}
+
+/// `body` unzipped, done once per path and kept (assets are compiled in, so they never change).
+pub fn cached_gunzip(mut st: WebState, path: str, body: [u8]) -> Vec<u8> {
+    if st.gunzipped.get_view(path) is .None {
+        st.gunzipped.insert(path.clone(), gunzip(body))
+    }
+    st.gunzipped.lookup(path) ?? []
+}
+
+/// Decompresses a gzip body (for the rare client that doesn't accept gzip); empty on error.
+pub fn gunzip(b: [u8]) -> Vec<u8> {
+    let d = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    let ok = try {
+        let at: u64 = 0
+        while at < b.len() {
+            let (used, _) = d.push_bounded(b[at..], 67108864, mut out)?
+            if used == 0 {
+                break
+            }
+            at += used
+        }
+        let _ = d.finish(mut out)?
+        true
+    } catch {
+        _e => false,
+    }
+    if ok { out } else { [] }
+}
+
+/// `app.3f9a1c.js`: a name with a hex part of 6+ characters between dots.
+pub fn is_hashed_name(path: str) -> bool {
+    let parts = path.split(".")
+    if parts.len() < 3 {
+        return false
+    }
+    for i in 1..parts.len() - 1 {
+        let p = parts[i]
+        if p.len() >= 6 && p.len() <= 64 {
+            let hex = loop (k: u64 = 0) {
+                if k >= p.len() {
+                    break true
+                }
+                if !std.text.is_ascii_hexdigit(p.byte(k)) {
+                    break false
+                }
+                continue(k + 1)
+            }
+            if hex {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The 405 for a known path with the wrong method.
+priv fn wrong_method(allow: str) -> Response {
+    error_response(405, "That method isn't allowed here.").with_header("allow", allow)
+}
+
+/// Splits `/api/a/b` into `["a", "b"]` (percent-decoded segments after `/api/`).
+pub fn api_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = path[5..].clone()
+    for s in rest.split("/") {
+        if !s.is_empty() {
+            out.push(percent_decode(s, false))
+        }
+    }
+    out
+}
+
+/// Answers one request. `now_ms` is Unix milliseconds. `live` is the shared server state;
+/// `hist` the past days for the weekly report.
+pub fn route(req: Request, live: view Shared<Mutex<gauze.core.Live>>, hist: view Shared<Mutex<History>>, mut st: WebState, now_ms: u64) -> Response needs { std.sys.Random, std.sys.Net, std.sys.Clock } {
+    // DNS rebinding: a page on evil.com that re-points its name at this box must not reach it.
+    let host = req.header("host")
+    match host {
+        .None => if !req.http10 { return error_response(400, "Exactly one Host header is needed.") },
+        .Some(h) => {
+            let (own, dom) = Shared.with_mutex(live) { mut l => (l.settings.local_name.clone(), l.settings.dhcp.domain.clone()) }
+            if !host_allowed(h, own, dom) {
+                return error_response(421, "Please open the dashboard by its address or by gauze.home.")
+            }
+        },
+    }
+    let is_head = req.method == "HEAD"
+    let method = if is_head { "GET" } else { req.method.clone() }
+    if !req.path.starts_with("/api/") && req.path != "/api" {
+        if method != "GET" {
+            return wrong_method("GET, HEAD")
+        }
+        return static_response(req, mut st)
+    }
+    let writes = method == "POST" || method == "PUT" || method == "DELETE"
+    if writes && (req.header("x-gauze") ?? "") != "1" {
+        return error_response(403, "Missing X-Gauze header.")
+    }
+    let seg = if req.path.len() > 5 { api_segments(req.path) } else { [] }
+    if seg.is_empty() {
+        return error_response(404, "Not found.")
+    }
+    let token = cookie_token(req.header("cookie") ?? "")
+    let (setup_done, has_password) = Shared.with_mutex(live) { mut l => (l.settings.setup_done, !l.settings.password_hash.is_empty()) }
+    let caller = Caller { signed_in: setup_done && has_password && st.auth.check(token, now_ms), token, setup_done }
+    let first = seg[0].clone()
+    let n = seg.len()
+
+    // Open endpoints.
+    if first == "health" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return json_response(200, "{\"ok\":true,\"version\":\"$VERSION\"}")
+    }
+    if first == "status" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        if !caller.signed_in {
+            // After `gauze reset-password` the wizard runs again (only its password is used).
+            let reset = caller.setup_done && !has_password
+            return json_response(200, "{\"setup_done\":${caller.setup_done && has_password},\"password_reset\":$reset,\"signed_in\":false,\"version\":\"$VERSION\"}")
+        }
+        return get_status(live, st, now_ms)
+    }
+    if first == "login" && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        return post_login(req, live, mut st, now_ms)
+    }
+    if first == "logout" && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        st.auth.end(caller.token)
+        return ok_response().with_header("set-cookie", clear_cookie())
+    }
+    if first == "setup" {
+        // Open until setup is done, and again after `gauze reset-password` (no password).
+        if caller.setup_done && has_password {
+            return error_response(403, "Setup is already finished.")
+        }
+        if n == 2 && seg[1] == "detect" {
+            if method != "GET" { return wrong_method("GET, HEAD") }
+            return get_setup_detect(req, live, st, now_ms / 1000)
+        }
+        if n == 2 && seg[1] == "finish" {
+            if method != "POST" { return wrong_method("POST") }
+            return post_setup_finish(req, live, mut st, now_ms)
+        }
+        return error_response(404, "Not found.")
+    }
+
+    // Everything else needs a session.
+    if !caller.signed_in {
+        return error_response(401, "Please sign in.")
+    }
+    let now = now_ms / 1000
+    if first == "stats" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_stats(req, live, now)
+    }
+    if first == "queries" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_queries(req, live)
+    }
+    if first == "dhcp" && n >= 2 && seg[1] == "static" {
+        if n == 2 {
+            if method == "GET" { return get_statics(live) }
+            if method == "POST" { return post_static(req, live) }
+            return wrong_method("GET, HEAD, POST")
+        }
+        if n == 3 {
+            if method == "DELETE" { return delete_static(seg[2], live) }
+            return wrong_method("DELETE")
+        }
+    }
+    if first == "devices" {
+        if n == 1 {
+            if method != "GET" { return wrong_method("GET, HEAD") }
+            return get_devices(live, now)
+        }
+        if n == 2 {
+            if method == "PUT" { return put_device(req, seg[1], live, now) }
+            if method == "DELETE" { return delete_device(seg[1], live) }
+            return wrong_method("PUT, DELETE")
+        }
+    }
+    if first == "profiles" {
+        if n == 1 {
+            if method == "GET" { return get_profiles(live, now) }
+            if method == "POST" { return post_profile(req, live, now) }
+            return wrong_method("GET, HEAD, POST")
+        }
+        if n == 2 {
+            if method == "PUT" { return put_profile(req, seg[1], live, now) }
+            if method == "DELETE" { return delete_profile(seg[1], live) }
+            return wrong_method("PUT, DELETE")
+        }
+        if n == 3 && seg[2] == "pause" {
+            if method != "POST" { return wrong_method("POST") }
+            return post_pause(req, seg[1], live, now)
+        }
+        if n == 3 && seg[2] == "resume" {
+            if method != "POST" { return wrong_method("POST") }
+            return post_resume(seg[1], live, now)
+        }
+    }
+    if first == "protection" && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        return post_protection(req, live, now)
+    }
+    if (first == "allow" || first == "block" || first == "unallow" || first == "unblock") && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        return post_name_rule(req, first, live)
+    }
+    if first == "services" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_services(live)
+    }
+    if first == "lists" {
+        if n == 1 {
+            if method == "GET" { return get_lists(live) }
+            if method == "PUT" { return put_lists(req, live) }
+            return wrong_method("GET, HEAD, PUT")
+        }
+        if n == 2 && seg[1] == "refresh" {
+            if method != "POST" { return wrong_method("POST") }
+            Shared.with_mutex(live) { mut l => l.lists_dirty = true }
+            return json_response(202, "{\"ok\":true}")
+        }
+    }
+    if first == "forget" && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        return post_forget(live)
+    }
+    if first == "settings" && n == 1 {
+        if method == "GET" { return get_settings(live) }
+        if method == "PUT" { return put_settings(req, live) }
+        return wrong_method("GET, HEAD, PUT")
+    }
+    if first == "password" && n == 1 {
+        if method != "POST" { return wrong_method("POST") }
+        return post_password(req, caller.token, live, mut st)
+    }
+    if first == "house" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_house(req, live, now)
+    }
+    if first == "report" && n == 2 && seg[1] == "week" {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_report_week(live, hist, now)
+    }
+    if first == "check" && n == 1 {
+        if method != "GET" { return wrong_method("GET, HEAD") }
+        return get_check(req, live, now)
+    }
+    error_response(404, "Not found.")
+}
+
+/// `POST /api/login {password}`.
+priv fn post_login(req: Request, live: view Shared<Mutex<gauze.core.Live>>, mut st: WebState, now_ms: u64) -> Response needs { std.sys.Random } {
+    let wait = st.auth.attempt(req.client, now_ms)
+    if wait > 0 {
+        return error_response(429, "Too many tries. Please wait a minute and try again.").with_header("retry-after", "$wait")
+    }
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let pw: str = try { std.json.Cursor.new(b).opt_str("password")? ?? "" } catch { e => return bad_field(e) }
+    let hash = Shared.with_mutex(live) { mut l => l.settings.password_hash.clone() }
+    if hash.is_empty() || pw.len() > PASSWORD_MAX || !verify_password(pw, hash) {
+        st.auth.failed(req.client, now_ms)
+        return error_response(401, "That password isn't right.")
+    }
+    st.auth.succeeded(req.client)
+    let token = st.auth.start(now_ms)
+    if token.is_empty() {
+        return error_response(500, "Gauze couldn't start a session (no randomness). This is a bug.")
+    }
+    ok_response().with_header("set-cookie", session_cookie(token, st.session_secs))
+}
+
+/// `POST /api/password {current, new}`.
+priv fn post_password(req: Request, token: str, live: view Shared<Mutex<gauze.core.Live>>, mut st: WebState) -> Response needs { std.sys.Random } {
+    let .Some(b) = body_json(req) else { return bad_body() }
+    let c = std.json.Cursor.new(b)
+    let current: str = try { c.opt_str("current")? ?? "" } catch { e => return bad_field(e) }
+    let new_pw: str = try { c.opt_str("new")? ?? "" } catch { e => return bad_field(e) }
+    let problem = password_problem(new_pw)
+    if !problem.is_empty() {
+        return json_response(400, error_json(problem, "new"))
+    }
+    let hash = Shared.with_mutex(live) { mut l => l.settings.password_hash.clone() }
+    if current.len() > PASSWORD_MAX || !verify_password(current, hash) {
+        return json_response(403, error_json("The current password isn't right.", "current"))
+    }
+    let fresh = hash_password_with(new_pw, st.hash_mem_kib, st.hash_iterations)
+    if fresh.is_empty() {
+        return error_response(500, "Gauze couldn't hash the password. This is a bug.")
+    }
+    let refused = update(live) { mut s =>
+        // Refuse if the password changed meanwhile (another tab, a reset).
+        if s.password_hash != hash {
+            return .Some(fault(409, "The password changed meanwhile. Please sign in again."))
+        }
+        s.password_hash = fresh.clone()
+        .None
+    }
+    if refused is .Some(f) {
+        return fault_response(f)
+    }
+    st.auth.end_others(token)
+    ok_response()
+}
+
+/// `POST /api/forget`: forgets which names were asked (recent queries, waiting log lines, each
+/// device's and the house's most-asked and most-blocked names) and asks the app to delete the
+/// query log on disk. Counts and settings stay.
+pub fn post_forget(live: view Shared<Mutex<gauze.core.Live>>) -> Response {
+    Shared.with_mutex(live) { mut l =>
+        l.recent = []
+        l.pending_log = []
+        l.stats.top_blocked = Map.new()
+        l.clients.for_each_mut { _, mut c => c.top = Map.new() }
+        l.forget_requested = true
+    }
+    ok_response()
+}

@@ -1,0 +1,33 @@
+namespace gauze.benchdns
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gauze.peer.PeerSys } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: gauze-coredns LISTEN UPSTREAM [WORKERS] [tls-host [doh]]")
+            return 2
+        }
+        let s = gauze.config.defaults()
+        s.dns_listen = [args[0].clone()]
+        let kind = if args.len() > 4 { gauze.config.UpstreamKind.Https } else if args.len() > 3 { gauze.config.UpstreamKind.Tls } else { gauze.config.UpstreamKind.Plain }
+        let host = if args.len() > 3 { args[3].clone() } else { "" }
+        s.upstreams = [gauze.config.Upstream { name: "up", kind, addr: args[1].clone(), host }]
+        s.block = ["blocked.bench"]
+        s.lists = []
+        if std.sys.Env.var("GAUZE_LOG_OFF").is_some() { s.log_mode = gauze.config.LogMode.Off }
+        let workers: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 4 } else { 4 }
+        let live = Shared.new_mutex(gauze.core.Live.new(move s, 0))
+        defer Shared.release_mutex(move live)
+        let trust: gauze.tls.TrustStore = try { gauze.tls.TrustStore.from_source(std.sys.TlsRoots.system_roots()?)? } catch { _ => gauze.tls.TrustStore.new() }
+        std.sys.Stdio.eprintln("gauze-coredns: ${trust.len()} roots")
+        try {
+            gauze.core.serve(gauze.core.ServerConfig { workers }, live, trust)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("gauze-coredns: ${std.text.show(e)}")
+                1
+            }
+        }
+    }
+}

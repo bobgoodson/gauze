@@ -1,0 +1,24 @@
+namespace gauze.web_assets_tests
+
+test "the dashboard page is embedded at /" {
+    let .Some(a) = gauze.web.asset("/") else {
+        assert false
+        return
+    }
+    assert std.text.starts_with(a.content_type, "text/html")
+    assert a.body.len() > 0
+}
+
+test "query strings are ignored and unknown paths are absent" {
+    assert gauze.web.asset("/?x=1") is .Some(_)
+    assert gauze.web.asset("/index.html") is .Some(_)
+    assert gauze.web.asset("/nope.txt") is .None
+    assert gauze.web.asset("") is .None
+    assert gauze.web.asset("?") is .None
+}
+
+test "every listed path resolves" {
+    for p in gauze.web.asset_paths() {
+        assert gauze.web.asset(p) is .Some(_)
+    }
+}

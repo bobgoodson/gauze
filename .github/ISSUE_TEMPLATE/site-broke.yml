@@ -1,0 +1,44 @@
+name: A site broke
+description: A website, app or device stopped working behind Gauze. Thirty seconds to fill in.
+labels: ["site-broke"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Quick fix first: in the dashboard's **Activity** page, find the blocked name and press
+        **"This broke? Allow it"**. Tell us here so we can fix it for everyone.
+  - type: input
+    id: site
+    attributes:
+      label: Website, app or device
+      placeholder: Disney+ on a Samsung TV / www.bbc.co.uk/iplayer / Nintendo Switch eShop
+    validations:
+      required: true
+  - type: input
+    id: names
+    attributes:
+      label: Blocked name(s) shown in Activity, if you know them
+      placeholder: prod-ripcut-delivery.disney-plus.net
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Which profile the device is in
+      options:
+        - Kids
+        - Teen
+        - Adults
+        - Smart devices
+        - A profile I made
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Gauze version (`gauze version`)
+      placeholder: gauze 0.1.0
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Which category or service block you think caused it, if you know. No personal details, please.

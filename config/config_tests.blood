@@ -1,0 +1,515 @@
+namespace gauze.config
+
+test "defaults validate clean" {
+    let p = validate(defaults())
+    assert p.len() == 0
+}
+
+test "defaults have the four starter profiles and the adults default" {
+    let s = defaults()
+    assert s.profiles.len() == 4
+    assert s.profile_index("kids") == .Some(0)
+    assert s.profile_index("teen") == .Some(1)
+    assert s.profile_index("adults") == .Some(2)
+    assert s.profile_index("devices") == .Some(3)
+    assert s.profile_index("nope") == .None
+    assert s.default_profile == "adults"
+    assert s.log_mode == LogMode.Memory
+}
+
+test "defaults: kids blocks adult content and bypasses, adults do not" {
+    let s = defaults()
+    let kids = s.profiles[0].block_tags
+    assert (kids & gauze.filter.TAG_ADULT) != 0
+    assert (kids & gauze.filter.TAG_BYPASS) != 0
+    assert (kids & gauze.filter.TAG_VIOLENCE) != 0
+    assert (kids & gauze.filter.TAG_SOCIAL) == 0
+    let teen = s.profiles[1].block_tags
+    assert (teen & gauze.filter.TAG_ADULT) != 0 && (teen & gauze.filter.TAG_VIOLENCE) == 0
+    let adults = s.profiles[2].block_tags
+    assert (adults & gauze.filter.TAG_ADULT) == 0
+    assert (adults & gauze.filter.TAG_MALWARE) != 0
+    assert s.profiles[0].youtube == YouTubeMode.Strict && s.profiles[1].youtube == YouTubeMode.Moderate
+    assert s.profiles[0].safe_search && !s.profiles[2].safe_search
+    assert s.profiles[0].block_bypass && !s.profiles[3].block_bypass
+}
+
+test "defaults: schedules are present but switched off" {
+    let s = defaults()
+    let bed = s.profiles[0].schedules[0]
+    assert bed.name == "Bedtime" && !bed.enabled
+    assert bed.start_min == 1230 && bed.end_min == 420 && bed.days == EVERY_DAY
+    assert bed.action == ScheduleAction.InternetOff
+    let school = s.profiles[1].schedules[0]
+    assert school.days == (SUNDAY | MONDAY | TUESDAY | WEDNESDAY | THURSDAY)
+    assert school.start_min == 1350 && school.end_min == 390 && !school.enabled
+}
+
+test "defaults: Cloudflare and Quad9 over TLS" {
+    let s = defaults()
+    assert s.upstreams.len() == 2
+    assert s.upstreams[0].addr == "1.1.1.1:853" && s.upstreams[0].host == "cloudflare-dns.com"
+    assert s.upstreams[0].kind == UpstreamKind.Tls
+    assert s.upstreams[1].addr == "9.9.9.9:853" && s.upstreams[1].host == "dns.quad9.net"
+}
+
+test "defaults: the catalog's default lists (or the fallback set) are on" {
+    let s = defaults()
+    let on: u64 = 0
+    for c in gauze.filter.catalog() {
+        if c.default_on { on += 1 }
+    }
+    if on == 0 {
+        assert s.lists.len() == 5
+        assert s.lists[0].id == "default-ads"
+        assert s.lists[4].id == "social"
+    } else {
+        assert s.lists.len() == on
+    }
+    let tags: u64 = 0
+    for l in s.lists { tags = tags | l.tags }
+    let want = gauze.filter.TAG_ADS | gauze.filter.TAG_TRACKERS | gauze.filter.TAG_MALWARE | gauze.filter.TAG_SCAM | gauze.filter.TAG_ADULT | gauze.filter.TAG_GAMBLING | gauze.filter.TAG_SOCIAL
+    assert (tags & want) == want
+    for l in s.lists {
+        assert l.enabled && l.tags != 0 && l.url.starts_with("https://")
+    }
+}
+
+test "json round trip of the defaults" {
+    let s = defaults()
+    let back = decode(encode(s))?
+    assert back == s
+}
+
+test "json round trip of every field and enum" {
+    let s = defaults()
+    s.setup_done = true
+    s.protection = false
+    s.protection_paused_until = 1800000000
+    s.log_mode = LogMode.Full
+    s.utc_offset_min = -300
+    s.upstreams.push(Upstream { name: "Mine", kind: UpstreamKind.Https, addr: "[2606:4700::1111]:443", host: "one.one.one.one", path: "/dns-query" })
+    s.profiles[0].schedules.push(Schedule { id: "homework", name: "Homework", days: 31, start_min: 960, end_min: 1080, action: ScheduleAction.BlockTags, tags: gauze.filter.TAG_GAMING | gauze.filter.TAG_USER_BLOCK })
+    s.profiles[0].allow.push("bbc.co.uk")
+    s.profiles[0].paused_until = 1800000123
+    s.profiles[3].kind = ProfileKind.Custom
+    s.profiles[2].youtube = YouTubeMode.Off
+    s.devices.push(Device { id: "aa:bb:cc:dd:ee:ff", name: "Sam's iPad", mac: "aa:bb:cc:dd:ee:ff", ips: ["192.168.1.20", "fd00::20"], profile: "kids", first_seen: 1700000000, icon: "tablet" })
+    s.dhcp = Dhcp { enabled: true, range_start: "192.168.1.100", range_end: "192.168.1.200", router: "192.168.1.1" }
+    let back = decode(encode(s))?
+    assert back == s
+    assert back.profiles[0].schedules[1].tags == gauze.filter.TAG_GAMING | gauze.filter.TAG_USER_BLOCK
+}
+
+test "decode tolerates missing fields with defaults" {
+    let s = decode("{}")?
+    assert s.protection && s.default_profile == "adults" && s.web_listen == "0.0.0.0:80"
+    assert s.dhcp.netmask == "255.255.255.0"
+    let p = decode("{\"profiles\":[{\"id\":\"kids\"}],\"devices\":[{\"id\":\"x\"}],\"lists\":[{\"id\":\"l\",\"url\":\"https://e.com/l\"}]}")?
+    assert p.profiles[0].kind == ProfileKind.Custom && p.profiles[0].block_tags == 0
+    assert p.profiles[0].schedules.len() == 0
+    assert p.devices[0].profile == ""
+    assert p.lists[0].enabled
+}
+
+test "decode ignores unknown fields from newer versions" {
+    let s = decode("{\"future\":{\"deep\":[1,2,{\"x\":null}]},\"log_mode\":\"Anonymous\",\"profiles\":[{\"id\":\"a\",\"name\":\"A\",\"colour\":\"teal\"}]}")?
+    assert s.log_mode == LogMode.Anonymous
+    assert s.profiles[0].name == "A"
+}
+
+test "decode refuses garbage and wrong types without trapping" {
+    assert bad("")
+    assert bad("{")
+    assert bad("[]")
+    assert bad("{\"log_mode\":[\"Loud\"]}")
+    assert bad("{\"log_days\":-1}")
+    assert bad("{\"profiles\":[{\"id\":\"k\",\"schedules\":[{\"id\":\"s\",\"start_min\":70000}]}]}")
+}
+
+priv fn bad(text: str) -> bool {
+    let r = try decode(text)
+    r.is_err()
+}
+
+test "big tag masks survive json exactly" {
+    let s = Settings { profiles: [Profile { id: "p", block_tags: 18446744073709551615 }] }
+    let back = decode(encode(s))?
+    assert back.profiles[0].block_tags == 18446744073709551615
+}
+
+priv fn has_problem(s: Settings, text: str) -> bool {
+    for p in validate(s) {
+        if p.contains(text) { return true }
+    }
+    false
+}
+
+test "validate: unknown profile on a device" {
+    let s = defaults()
+    s.devices.push(Device { id: "d1", name: "Tablet", profile: "grandma" })
+    assert has_problem(s, "Tablet uses a profile that doesn't exist")
+    s.devices[0].profile = ""
+    assert validate(s).len() == 0
+}
+
+test "validate: duplicate ids" {
+    let s = defaults()
+    s.profiles.push(Profile { id: "kids", name: "Kids again" })
+    s.devices.push(Device { id: "d", profile: "kids" })
+    s.devices.push(Device { id: "d", profile: "kids" })
+    let first = s.lists[0].id.clone()
+    s.lists.push(ListSub { id: first.clone(), url: "https://x.example/l" })
+    assert has_problem(s, "Two profiles share the id \"kids\"")
+    assert has_problem(s, "Two devices share the id \"d\"")
+    assert has_problem(s, "Two lists share the id \"$first\"")
+}
+
+test "validate: default profile missing and no profiles" {
+    let s = defaults()
+    s.default_profile = "gone"
+    assert has_problem(s, "default profile \"gone\" doesn't exist")
+    s.profiles = []
+    assert has_problem(s, "There are no profiles")
+}
+
+test "validate: bad listen and upstream addresses" {
+    let s = defaults()
+    s.dns_listen = ["0.0.0.0", "[::]:53", "::1:53", "1.2.3.4:0", "1.2.3.4:65536", "300.1.1.1:53"]
+    s.web_listen = "localhost:80"
+    s.upstreams.push(Upstream { name: "Bad", kind: UpstreamKind.Tls, addr: "1.1.1.1:853", host: "" })
+    s.upstreams.push(Upstream { name: "Doh", kind: UpstreamKind.Https, addr: "1.1.1.1", host: "x.example", path: "dns" })
+    assert has_problem(s, "\"0.0.0.0\" should look like")
+    assert !has_problem(s, "\"[::]:53\"")
+    assert has_problem(s, "\"::1:53\"")
+    assert has_problem(s, "\"1.2.3.4:0\"")
+    assert has_problem(s, "\"1.2.3.4:65536\"")
+    assert has_problem(s, "\"300.1.1.1:53\"")
+    assert has_problem(s, "Dashboard address")
+    assert has_problem(s, "Upstream Bad: encrypted DNS needs")
+    assert has_problem(s, "Upstream Doh: address")
+    assert has_problem(s, "Upstream Doh: the DoH path")
+    s.upstreams = []
+    assert has_problem(s, "no upstream resolvers")
+}
+
+test "validate: schedules" {
+    let s = defaults()
+    s.profiles[0].schedules.push(Schedule { id: "x", name: "Late", start_min: 1440, end_min: 10 })
+    s.profiles[0].schedules.push(Schedule { id: "y", name: "Never", days: 0, start_min: 0, end_min: 10 })
+    s.profiles[0].schedules.push(Schedule { id: "y", name: "Empty", action: ScheduleAction.BlockTags, tags: 0 })
+    s.profiles[0].schedules.push(Schedule { id: "Bad Id", name: "Weird", days: 200 })
+    assert has_problem(s, "Kids: the Late schedule has a time outside the day")
+    assert has_problem(s, "Kids: the Never schedule has no days chosen")
+    assert has_problem(s, "Kids: two schedules share the id \"y\"")
+    assert has_problem(s, "Kids: the Empty schedule blocks nothing")
+    assert has_problem(s, "unknown day bit")
+    assert has_problem(s, "schedule id \"Bad Id\"")
+}
+
+test "validate: log days with Full logging" {
+    let s = defaults()
+    s.log_mode = LogMode.Full
+    s.log_days = 0
+    assert has_problem(s, "keeps 0 days")
+    s.log_mode = LogMode.Memory
+    assert validate(s).len() == 0
+}
+
+test "validate: allow and block names" {
+    let s = defaults()
+    s.allow = ["bbc.co.uk", "bad name.com", "-x.com"]
+    s.profiles[1].block = ["tiktok.com", "a..b"]
+    assert has_problem(s, "In the allow list: \"bad name.com\" isn't a valid site name.")
+    assert has_problem(s, "In the allow list: \"-x.com\"")
+    assert !has_problem(s, "bbc.co.uk")
+    assert has_problem(s, "In the block list for Teen: \"a..b\"")
+}
+
+test "validate: allow lists refuse top-level domains and shared suffixes, block lists don't" {
+    let s = defaults()
+    s.allow = ["com", "co.uk", "GitHub.io"]
+    s.profiles[0].allow = ["org.uk", "school.org.uk"]
+    s.profiles[0].block = ["zip", "co.uk"]
+    assert has_problem(s, "\"com\" would allow a whole top-level domain")
+    assert has_problem(s, "\"co.uk\" is shared by many unrelated sites")
+    assert has_problem(s, "\"github.io\" is shared")
+    assert has_problem(s, "In the allow list for Kids: \"org.uk\" is shared")
+    assert !has_problem(s, "school.org.uk")
+    assert !has_problem(s, "block list for Kids")
+    assert allow_entry_ok("bbc.co.uk") == .None
+    assert allow_entry_ok("x y").is_some()
+    assert allow_entry_ok("uk").is_some()
+}
+
+test "validate: many bad names are summarised" {
+    let s = defaults()
+    for i in 0..12 { s.allow.push("bad name $i") }
+    let n: u64 = 0
+    for p in validate(s) {
+        if p.starts_with("In the allow list") { n += 1 }
+    }
+    assert n == 6
+    assert has_problem(s, "7 more names have problems")
+}
+
+test "validate: caps on counts and lengths" {
+    let s = defaults()
+    for i in 0..65 { s.profiles.push(Profile { id: "p$i", name: "P" }) }
+    for i in 0..1001 { s.devices.push(Device { id: "d$i" }) }
+    for i in 0..33 { s.profiles[0].schedules.push(Schedule { id: "s$i", name: "S", start_min: 1, end_min: 2 }) }
+    for i in 0..10001 { s.profiles[1].block.push("x$i.example") }
+    for i in 0..17 { s.devices[0].ips.push("10.0.0.$i") }
+    let long: str = ""
+    for i in 0..200 { long.push("x") }
+    s.profiles[2].name = long.clone()
+    s.devices[1].name = long.clone()
+    assert has_problem(s, "Gauze allows at most 64")
+    assert has_problem(s, "Gauze remembers at most 1000")
+    assert has_problem(s, "at most 32 are allowed")
+    assert has_problem(s, "In the block list for Teen: there are 10001 names")
+    assert has_problem(s, "at most 16 are kept")
+    assert has_problem(s, "the name is too long")
+    assert has_problem(s, "the name, hardware address or icon is too long")
+    for p in validate(s) { assert p.len() < 400 }
+}
+
+test "validate: a large legal document is quick (linear checks)" {
+    let s = defaults()
+    for i in 0..60 { s.profiles.push(Profile { id: "p$i", name: "P$i" }) }
+    for i in 0..1000 { s.devices.push(Device { id: "d$i", ips: ["10.0.${i / 250}.${i % 250 + 1}"], profile: "p${i % 60}" }) }
+    for i in 0..10000 { s.allow.push("site$i.example") }
+    assert validate(s).len() == 0
+    assert warnings(s).len() == 0
+}
+
+test "validate: DHCP only when enabled" {
+    let s = defaults()
+    s.dhcp.range_start = "nonsense"
+    assert validate(s).len() == 0
+    s.dhcp = Dhcp { enabled: true, range_start: "192.168.1.100", range_end: "192.168.1.200", router: "192.168.1.1" }
+    assert validate(s).len() == 0
+    s.dhcp.range_end = "192.168.1.50"
+    assert has_problem(s, "starts after it ends")
+    s.dhcp.range_end = "192.168.2.20"
+    assert has_problem(s, "doesn't fit inside one network")
+    s.dhcp.range_end = "192.168.1.255"
+    assert has_problem(s, "network or broadcast")
+    s.dhcp.range_end = "192.168.1.200"
+    s.dhcp.router = "192.168.1.150"
+    assert has_problem(s, "inside the range")
+    s.dhcp.router = "10.0.0.1"
+    assert has_problem(s, "isn't on the same network")
+    s.dhcp.router = "192.168.1.1"
+    s.dhcp.netmask = "255.0.255.0"
+    assert has_problem(s, "isn't a usable netmask")
+    s.dhcp.netmask = "255.255.255.0"
+    s.dhcp.range_start = "fd00::1"
+    assert has_problem(s, "isn't an IPv4 address")
+    s.dhcp.range_start = "192.168.1.100"
+    s.dhcp.lease_secs = 5
+    assert has_problem(s, "leases shorter")
+}
+
+test "validate: misc limits" {
+    let s = defaults()
+    s.block_style = "loud"
+    s.utc_offset_min = 900
+    s.local_name = "not valid!"
+    s.lists.push(ListSub { id: "ftp", url: "ftp://x" })
+    assert has_problem(s, "Unknown block style")
+    assert has_problem(s, "time zone offset")
+    assert has_problem(s, "Gauze's own name")
+    assert has_problem(s, "should start with https://")
+}
+
+test "device addresses: duplicates and bad text" {
+    let s = defaults()
+    s.devices.push(Device { id: "a", name: "A", ips: ["192.168.1.5", "fd00::5"] })
+    s.devices.push(Device { id: "b", name: "B", ips: ["fd00:0:0::5", "banana"] })
+    assert warnings(s) == ["The address fd00:0:0::5 belongs to more than one device."]
+    assert !has_problem(s, "more than one device")
+    assert has_problem(s, "B has an address that isn't an IP address")
+    assert s.device_by_ip("fd00::5") == .Some(0)
+    assert s.device_by_ip("192.168.1.5") == .Some(0)
+    assert s.device_by_ip("192.168.1.6") == .None
+    assert s.device_by_ip("junk") == .None
+    assert s.device_index("b") == .Some(1)
+    assert s.profile_of_device(s.devices[0]) == 2
+    s.devices[1].profile = "kids"
+    assert s.profile_of_device(s.devices[1]) == 0
+}
+
+test "parse_ip and parse_socket" {
+    assert parse_ip("192.168.1.2") == .Some([192u8, 168, 1, 2])
+    assert parse_ip("::1").map({ move v => v.len() }) == .Some(16)
+    assert parse_ip("1.2.3") == .None
+    assert parse_ip("") == .None
+    assert parse_ip(" 1.2.3.4") == .None
+    assert parse_socket("127.0.0.1:53530") == .Some(SocketText { ip: [127u8, 0, 0, 1], port: 53530 })
+    assert parse_socket("[::1]:53").map({ move v => v.port }) == .Some(53)
+    assert parse_socket("[1.2.3.4]:53") == .None
+    assert parse_socket("[::1]") == .None
+    assert parse_socket("1.2.3.4:") == .None
+    assert parse_socket(":53") == .None
+    assert parse_socket("1.2.3.4:5x") == .None
+    assert parse_socket("1.2.3.4:999999") == .None
+}
+
+test "clean_name: pasted forms and readable problems" {
+    assert clean_name("https://user:pw@Example.com:8080/x") == .Ok("example.com")
+    assert clean_name("@@||allowed.example^$$important") == .Ok("allowed.example")
+    assert clean_name("0.0.0.0 ads.example") == .Ok("ads.example")
+    assert clean_name("127.0.0.1\tads.example") == .Ok("ads.example")
+    assert clean_name("::1 ads.example") == .Ok("ads.example")
+    assert clean_name("a.example b.example") == .Err("Add one name at a time.")
+    assert clean_name("b\u{fc}cher.example") == .Err("Use the punycode form of international names (it starts with xn--).")
+    assert clean_name("xn--bcher-kva.example") == .Ok("xn--bcher-kva.example")
+    assert clean_name("192.168.1.1").is_err()
+    assert clean_name("   ") == .Err("Type a site name, like example.com.")
+    assert clean_name("http://") == .Err("There's no site name in \"http://\".")
+    assert clean_name("bad_name!.com") == .Err("\"bad_name!.com\" isn't a valid site name.")
+    assert clean_name("mailto:me@example.com") == .Ok("example.com")
+}
+
+test "set_new_devices_profile" {
+    let s = defaults()
+    assert s.new_devices_index() == 2
+    assert s.set_new_devices_profile("kids")
+    assert s.default_profile == "kids" && s.new_devices_index() == 0
+    assert !s.set_new_devices_profile("nobody")
+    assert s.default_profile == "kids"
+}
+
+test "valid_name and normalize_name" {
+    assert valid_name("example.com") && valid_name("a") && valid_name("_dns.resolver.arpa")
+    assert valid_name("xn--bcher-kva.example")
+    assert !valid_name("") && !valid_name("a..b") && !valid_name(".a") && !valid_name("a.")
+    assert !valid_name("a-.b") && !valid_name("-a.b") && !valid_name("a b")
+    assert normalize_name("  https://WWW.Example.com/path?q=1 ") == .Some("www.example.com")
+    assert normalize_name("*.ads.example.com") == .Some("ads.example.com")
+    assert normalize_name("||tracker.example^") == .Some("tracker.example")
+    assert normalize_name("example.com.") == .Some("example.com")
+    assert normalize_name("example.com:8080") == .Some("example.com")
+    assert normalize_name("http://") == .None
+    assert normalize_name("not a name") == .None
+    assert normalize_name("") == .None
+}
+
+test "slug and new_id" {
+    assert slug("Sam's iPad") == "sams-ipad"
+    assert slug("  Big  TV!! ") == "big-tv"
+    assert slug("!!!") == "item"
+    assert new_id("Kids", ["teen"]) == "kids"
+    assert new_id("Kids", ["kids", "kids-2"]) == "kids-3"
+}
+
+test "format_minutes and days_text" {
+    assert format_minutes(1230) == "8:30pm"
+    assert format_minutes(420) == "7am"
+    assert format_minutes(0) == "12am"
+    assert format_minutes(720) == "12pm"
+    assert format_minutes(65) == "1:05am"
+    assert days_text(EVERY_DAY) == "every day"
+    assert days_text(31) == "weekdays"
+    assert days_text(96) == "weekends"
+    assert days_text(SCHOOL_NIGHTS) == "Sun\u{2013}Thu"
+    assert days_text(MONDAY | WEDNESDAY | FRIDAY) == "Mon, Wed, Fri"
+    assert days_text(FRIDAY | SATURDAY | SUNDAY | MONDAY) == "Fri\u{2013}Mon"
+    assert days_text(0) == "no days"
+}
+
+test "warnings: newer version is a warning, not a problem" {
+    let s = defaults()
+    s.version = 9
+    assert validate(s).len() == 0
+    assert warnings(s).len() == 1
+    assert warnings(defaults()).len() == 0
+}
+
+test "enums: unknown values from a newer Gauze fall back safely, names fold case" {
+    let s = decode("{\"log_mode\":\"Shredded\",\"upstreams\":[{\"kind\":\"Quic\",\"addr\":\"1.1.1.1:853\"}],\"profiles\":[{\"id\":\"k\",\"kind\":\"Grandparents\",\"youtube\":\"Relaxed\",\"schedules\":[{\"id\":\"s\",\"action\":\"Limit\"}]}]}")?
+    assert s.log_mode == LogMode.Memory
+    assert s.upstreams[0].kind == UpstreamKind.Tls
+    assert s.profiles[0].kind == ProfileKind.Custom
+    assert s.profiles[0].youtube == YouTubeMode.Strict
+    assert s.profiles[0].schedules[0].action == ScheduleAction.InternetOff
+    let t = decode("{\"log_mode\":\"full\",\"profiles\":[{\"id\":\"k\",\"youtube\":\"moderate\"}]}")?
+    assert t.log_mode == LogMode.Full && t.profiles[0].youtube == YouTubeMode.Moderate
+}
+
+test "enums: a missing value takes the field's default, a wrong type is refused" {
+    let s = decode("{\"profiles\":[{\"id\":\"k\"}],\"upstreams\":[{\"addr\":\"1.1.1.1:53\"}]}")?
+    assert s.profiles[0].youtube == YouTubeMode.Off
+    assert s.profiles[0].kind == ProfileKind.Custom
+    assert s.upstreams[0].kind == UpstreamKind.Plain
+    assert bad("{\"log_mode\":3}")
+    assert bad("{\"log_mode\":null}")
+    assert bad("{\"log_mode\":\"Full")
+}
+
+test "enums: every variant round-trips" {
+    for m in [LogMode.Off, LogMode.Memory, LogMode.Anonymous, LogMode.Full] {
+        assert decode(encode(Settings { log_mode: m }))?.log_mode == m
+    }
+    for k in [ProfileKind.Kids, ProfileKind.Teen, ProfileKind.Adults, ProfileKind.Devices, ProfileKind.Custom] {
+        assert std.json.decode<ProfileKind>(std.json.encode<ProfileKind>(k))? == k
+    }
+    for y in [YouTubeMode.Off, YouTubeMode.Moderate, YouTubeMode.Strict] {
+        assert std.json.decode<YouTubeMode>(std.json.encode<YouTubeMode>(y))? == y
+    }
+    for u in [UpstreamKind.Plain, UpstreamKind.Tls, UpstreamKind.Https] {
+        assert std.json.decode<UpstreamKind>(std.json.encode<UpstreamKind>(u))? == u
+    }
+    assert std.json.encode<ScheduleAction>(ScheduleAction.BlockTags) == "\"BlockTags\""
+    assert std.json.decode<ScheduleAction>("\"BlockTags\"")? == ScheduleAction.BlockTags
+}
+
+test "devices: assigned flag defaults to false, round-trips, and old files load" {
+    let old = decode("{\"devices\":[{\"id\":\"aa:bb\",\"name\":\"Tablet\",\"profile\":\"kids\"}]}")?
+    assert !old.devices[0].assigned
+    let s = defaults()
+    s.devices.push(Device { id: "a" })
+    s.devices.push(Device { id: "b", profile: "kids", assigned: true })
+    let back = decode(encode(s))?
+    assert back == s
+    assert back.devices[1].assigned && !back.devices[0].assigned
+    assert encode(s).contains("\"assigned\": true")
+}
+
+test "assign_device and unassigned_devices" {
+    let s = defaults()
+    s.devices.push(Device { id: "a" })
+    s.devices.push(Device { id: "b" })
+    assert s.unassigned_devices() == [0u64, 1]
+    assert s.assign_device(1, "teen")
+    assert s.devices[1].profile == "teen" && s.devices[1].assigned
+    assert s.unassigned_devices() == [0u64]
+    assert !s.assign_device(0, "nobody")
+    assert !s.assign_device(9, "kids")
+    assert !s.devices[0].assigned && s.devices[0].profile == ""
+}
+
+test "block_canaries defaults on, round-trips and old files get the default" {
+    assert defaults().block_canaries
+    assert decode("{}")?.block_canaries
+    let s = defaults()
+    s.block_canaries = false
+    assert !decode(encode(s))?.block_canaries
+}
+
+test "rebind_allow defaults empty, round-trips and old files get the default" {
+    assert defaults().rebind_allow.is_empty()
+    assert decode("{}")?.rebind_allow.is_empty()
+    let s = defaults()
+    s.rebind_allow = ["nas.example.net"]
+    assert decode(encode(s))?.rebind_allow == ["nas.example.net"]
+}
+
+test "allow_public_clients defaults off, round-trips and old files get the default" {
+    assert !defaults().allow_public_clients
+    assert !decode("{}")?.allow_public_clients
+    let s = defaults()
+    s.allow_public_clients = true
+    assert decode(encode(s))?.allow_public_clients
+}

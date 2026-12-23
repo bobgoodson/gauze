@@ -1,0 +1,61 @@
+namespace gauze.web
+
+priv fn sconn(client: str, last: u64) -> Conn {
+    new_conn(client, last, WebConfig {})
+}
+
+test "admission: per-address cap and evicting the longest-idle connection" {
+    let cfg = WebConfig { max_conns: 4, max_conns_per_addr: 2 }
+    let conns: Map<i32, Conn> = Map.new()
+    conns.insert(10, sconn("192.168.1.9", 500))
+    conns.insert(11, sconn("192.168.1.9", 600))
+    // A third from the same address is refused; other addresses still get in.
+    assert admit(conns, "192.168.1.9", cfg) is .Refuse
+    assert admit(conns, "192.168.1.5", cfg) is .Accept
+    conns.insert(12, sconn("192.168.1.5", 100))
+    conns.insert(13, sconn("192.168.1.6", 900))
+    // Full: the longest-idle connection makes room instead of the new one being refused.
+    match admit(conns, "192.168.1.7", cfg) {
+        .Evict { fd } => assert fd == 12,
+        _ => assert false,
+    }
+}
+
+test "large bodies need a session before they are read" {
+    let a = Auth.new(3600)
+    let small = Request { method: "POST", path: "/api/login", query: "", headers: [], body: [] }
+    assert body_gate(small, 4096, a, 1000) is .None
+    match body_gate(small, 5000, a, 1000) {
+        .Some(r) => assert r.status == 401,
+        .None => assert false,
+    }
+}
+
+test "pipelined requests are answered 16 at a time and output is bounded" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let live = Shared.new_mutex(gauze.core.Live.new(gauze.config.defaults(), 1798027200))
+        let hist = Shared.new_mutex(History { days: [] })
+        let st = WebState.new(WebConfig {}, 1798027200000)
+        let c = sconn("127.0.0.1", 0)
+        for _ in 0..40 {
+            c.inbox.push_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        }
+        let n = take_requests(WebConfig {}, mut c, live, hist, mut st, 0)
+        assert n == PIPELINE_MAX
+        let left = c.inbox.len()
+        assert left > 0
+        // Nothing more is parsed while the output is above the high-water mark.
+        let big = ""
+        for _ in 0..OUTBOX_HIGH + 1 {
+            big.push("x")
+        }
+        c.outbox.push_str(big)
+        assert take_requests(WebConfig {}, mut c, live, hist, mut st, 0) == 0
+        assert c.inbox.len() == left
+        // After a flush it carries on.
+        c.outbox.clear()
+        assert take_requests(WebConfig {}, mut c, live, hist, mut st, 0) == PIPELINE_MAX
+        Shared.release_mutex(move hist)
+        Shared.release_mutex(move live)
+    }
+}

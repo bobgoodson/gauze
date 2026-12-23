@@ -1,0 +1,15 @@
+/// A bare DNS server for benchmarking `gauze_core` (no dashboard, no disk):
+///   gauze-coredns LISTEN UPSTREAM [WORKERS]
+/// e.g. `gauze-coredns 127.0.0.1:53531 1.1.1.1:53 4`. Blocks `blocked.bench`.
+Package {
+    name: "gauze_bench_coredns"
+    version: "0.1.0"
+    entry: "gauze.benchdns.main"
+    deps: [
+        Dep { name: "gauze_config", caps: [] }
+        Dep { name: "gauze_policy", caps: [] }
+        Dep { name: "gauze_tls", caps: [] }
+        Dep { name: "gauze_core", caps: [.Net, .Clock, .Random, .Scheduler] }
+        Dep { name: "gauze_peer", caps: [], allow_ffi: true }
+    ]
+}

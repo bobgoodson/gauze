@@ -1,0 +1,209 @@
+/// Device discovery: which hardware (MAC) address sits behind each client IP, read from the
+/// system's neighbour table, and a friendly first name for a new device.
+namespace gauze
+
+/// One neighbour-table entry.
+@derive(std.Eq, std.Show)
+pub struct Neighbour {
+    pub ip: str
+    /// Lower-case, two digits per byte: `a4:2b:b0:0c:01:5e`.
+    pub mac: str
+}
+
+/// Parses `arp -an` output (macOS and Linux net-tools), `/proc/net/arp`, `ip neigh` (IPv4 and
+/// IPv6) and macOS `ndp -an` (IPv6) output.
+/// Incomplete, broadcast, multicast and all-zero entries are skipped. Never fails.
+///
+///   macOS:  `? (192.168.1.1) at a4:2b:b0:c:1:5e on en0 ifscope [ethernet]`
+///   Linux:  `? (192.168.1.1) at a4:2b:b0:0c:01:5e [ether] on eth0`
+///   /proc:  `192.168.1.1  0x1  0x2  a4:2b:b0:0c:01:5e  *  eth0`
+///   ip:     `192.168.1.1 dev eth0 lladdr a4:2b:b0:0c:01:5e REACHABLE`
+///   ndp:    `fd4c:6ea::54  a:65:be:cd:8a:ad  en0 20h12m4s  S`
+pub fn parse_neighbours(text: str) -> Vec<Neighbour> {
+    let out: Vec<Neighbour> = []
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split(" ") {
+            let t = w.trim()
+            if !t.is_empty() { words.push(t) }
+        }
+        if words.len() < 2 { continue }
+        let ip = ""
+        let mac = ""
+        if words[0] == "?" || (words.len() > 2 && words[1].starts_with("(")) {
+            // arp -an: "<host> (<ip>) at <mac> ..."
+            if words.len() < 4 || words[2] != "at" { continue }
+            let w = words[1].clone()
+            if w.len() < 3 || !w.starts_with("(") || !w.ends_with(")") { continue }
+            let inner: view str = w[1..w.len() - 1]
+            ip = inner.to_owned()
+            mac = words[3].clone()
+        } else if words.len() >= 4 && words[1].starts_with("0x") && words[2].starts_with("0x") {
+            // /proc/net/arp: flags 0x0 means incomplete.
+            if words[2] == "0x0" { continue }
+            ip = words[0].clone()
+            mac = words[3].clone()
+        } else if words.len() >= 3 && words[0].contains(":") && words[1] != "dev" && words[1].contains(":") {
+            // ndp -an: "<ip>[%if] <mac> <netif> <expire> <state> ..."
+            let w = words[0].clone()
+            ip = if (try w.find("%")) is .Ok(p) { let h: str = w[0..p]; h.clone() } else { w }
+            mac = words[1].clone()
+        } else {
+            // ip neigh: "<ip> dev <if> lladdr <mac> <state>"
+            for k in 1..words.len() {
+                if words[k] == "lladdr" && k + 1 < words.len() {
+                    ip = words[0].clone()
+                    mac = words[k + 1].clone()
+                }
+            }
+            if words[words.len() - 1] == "FAILED" || words[words.len() - 1] == "INCOMPLETE" { continue }
+        }
+        let .Some(m) = normalize_mac(mac) else { continue }
+        let .Some(ipb) = gauze.config.parse_ip(ip) else { continue }
+
+        if !usable_mac(m) { continue }
+        let n = Neighbour { ip: ip.clone(), mac: m }
+        if !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+/// `a4:2b:b0:c:1:5e` (macOS drops leading zeros) or `A4-2B-...` -> `a4:2b:b0:0c:01:5e`.
+pub fn normalize_mac(raw: str) -> Option<str> {
+    let parts = raw.split(":")
+    if parts.len() != 6 {
+        parts = raw.split("-")
+    }
+    if parts.len() != 6 { return .None }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..6 {
+        let p = parts[i].clone()
+        if p.is_empty() || p.len() > 2 { return .None }
+        let v: u64 = 0
+        for k in 0..p.len() {
+            let c = p.byte(k)
+            let d: u64 = if c >= '0' && c <= '9' {
+                (c - '0').to_u64()
+            } else if c >= 'a' && c <= 'f' {
+                (c - 'a').to_u64() + 10
+            } else if c >= 'A' && c <= 'F' {
+                (c - 'A').to_u64() + 10
+            } else {
+                return .None
+            }
+            v = v * 16 + d
+        }
+        if i > 0 { out.push(":") }
+        let hi: view str = hex[(v >> 4)..(v >> 4) + 1]
+        let lo: view str = hex[(v & 15)..(v & 15) + 1]
+        out.push(hi)
+        out.push(lo)
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= '0' && c <= '9' { (c - '0').to_u64() } else { 0 }
+}
+
+priv fn octet0(mac: str) -> u64 {
+    if mac.len() < 2 { return 0 }
+    hex_digit(mac.byte(0)) * 16 + hex_digit(mac.byte(1))
+}
+
+/// Not broadcast, multicast or all zeros.
+pub fn usable_mac(mac: str) -> bool {
+    if mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" { return false }
+    (octet0(mac) & 1) == 0
+}
+
+/// A "private" (randomised, locally administered) address, as phones use per Wi-Fi network.
+pub fn private_mac(mac: str) -> bool {
+    (octet0(mac) & 2) != 0
+}
+
+/// The maker of a device from the first three bytes of its MAC: a small built-in table of
+/// the makers most common in homes. Empty when unknown.
+pub fn vendor_of(mac: str) -> str {
+    if mac.len() < 8 { return "" }
+    let prefix: view str = mac[0..8]
+    for e in OUI {
+        if e.0 == prefix { return e.1.clone() }
+    }
+    ""
+}
+
+/// A first name for a device Gauze has just met: the DHCP hostname if there is one, else the
+/// maker ("New device (Apple)"), else "New device (private Wi-Fi address)" for randomised
+/// addresses, else "New device". Parents rename devices in the dashboard.
+pub fn device_name(mac: str, hostname: str) -> str {
+    let h = clean_hostname(hostname)
+    if !h.is_empty() { return h }
+    if mac.is_empty() { return "New device" }
+    if private_mac(mac) { return "New device (private Wi-Fi address)" }
+    let v = vendor_of(mac)
+    if v.is_empty() { "New device" } else { "New device ($v)" }
+}
+
+/// A DHCP hostname made presentable: printable ASCII only, dashes to spaces, at most 40 bytes.
+pub fn clean_hostname(h: str) -> str {
+    let out = ""
+    for i in 0..h.len() {
+        if out.len() >= 40 { break }
+        let c = h.byte(i)
+        if c == '-' || c == '_' {
+            out.push(" ")
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '\'' || c == ' ' || c == '.' {
+            let s: view str = h[i..i + 1]
+            out.push(s)
+        }
+    }
+    out.trim()
+}
+
+/// `name`, or `name 2`, `name 3`... so no two devices share a name.
+pub fn unique_name(name: str, taken: Vec<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    loop (n: u64 = 2) {
+        let candidate = "$name $n"
+        if !taken.contains(candidate) || n > 10000 { break candidate }
+        continue(n + 1)
+    }
+}
+
+/// OUI prefixes of the makers most often found in homes (IEEE registry, a small selection).
+priv const OUI: [(str, str); 112] = [
+    ("00:03:93", "Apple"), ("00:1c:b3", "Apple"), ("00:1e:c2", "Apple"), ("00:25:00", "Apple"),
+    ("28:cf:e9", "Apple"), ("3c:07:54", "Apple"), ("ac:bc:32", "Apple"), ("f0:18:98", "Apple"),
+    ("a4:5e:60", "Apple"), ("98:01:a7", "Apple"), ("70:56:81", "Apple"), ("8c:85:90", "Apple"),
+    ("b8:e8:56", "Apple"), ("60:f8:1d", "Apple"), ("f4:5c:89", "Apple"), ("dc:a9:04", "Apple"),
+    ("88:66:a5", "Apple"), ("a8:60:b6", "Apple"), ("14:7d:da", "Apple"), ("f0:99:b6", "Apple"),
+    ("b8:27:eb", "Raspberry Pi"), ("dc:a6:32", "Raspberry Pi"), ("e4:5f:01", "Raspberry Pi"),
+    ("d8:3a:dd", "Raspberry Pi"), ("28:cd:c1", "Raspberry Pi"), ("2c:cf:67", "Raspberry Pi"),
+    ("00:16:32", "Samsung"), ("00:12:fb", "Samsung"), ("5c:0a:5b", "Samsung"), ("8c:77:12", "Samsung"),
+    ("f0:25:b7", "Samsung"), ("a0:0b:ba", "Samsung"), ("34:23:ba", "Samsung"), ("00:1d:25", "Samsung"),
+    ("f4:f5:d8", "Google"), ("54:60:09", "Google"), ("3c:5a:b4", "Google"), ("f8:8f:ca", "Google"),
+    ("1c:f2:9a", "Google"), ("20:df:b9", "Google"), ("d8:6c:63", "Google"), ("48:d6:d5", "Google"),
+    ("74:c2:46", "Amazon"), ("f0:27:2d", "Amazon"), ("44:65:0d", "Amazon"), ("68:37:e9", "Amazon"),
+    ("fc:65:de", "Amazon"), ("84:d6:d0", "Amazon"), ("0c:47:c9", "Amazon"), ("40:b4:cd", "Amazon"),
+    ("50:f5:da", "Amazon"), ("b4:7c:9c", "Amazon"),
+    ("00:04:1f", "Sony"), ("00:13:15", "Sony"), ("00:19:c5", "Sony"), ("00:1d:0d", "Sony"),
+    ("28:0d:fc", "Sony"), ("70:9e:29", "Sony"), ("fc:0f:e6", "Sony"), ("bc:60:a7", "Sony"),
+    ("00:50:f2", "Microsoft"), ("28:18:78", "Microsoft"), ("7c:1e:52", "Microsoft"),
+    ("00:12:5a", "Microsoft"), ("98:5f:d3", "Microsoft"), ("60:45:bd", "Microsoft"),
+    ("00:09:bf", "Nintendo"), ("00:17:ab", "Nintendo"), ("00:19:1d", "Nintendo"), ("00:1f:32", "Nintendo"),
+    ("00:24:1e", "Nintendo"), ("40:f4:07", "Nintendo"), ("98:b6:e9", "Nintendo"), ("7c:bb:8a", "Nintendo"),
+    ("04:03:d6", "Nintendo"), ("58:2f:40", "Nintendo"), ("e8:4e:ce", "Nintendo"), ("dc:68:eb", "Nintendo"),
+    ("50:c7:bf", "TP-Link"), ("14:cc:20", "TP-Link"), ("ec:08:6b", "TP-Link"), ("60:e3:27", "TP-Link"),
+    ("f4:f2:6d", "TP-Link"), ("98:da:c4", "TP-Link"), ("b0:4e:26", "TP-Link"), ("c0:06:c3", "TP-Link"),
+    ("00:1e:75", "LG"), ("a8:23:fe", "LG"), ("cc:2d:8c", "LG"), ("58:a2:b5", "LG"),
+    ("10:68:3f", "LG"), ("64:99:5d", "LG"), ("c4:36:6c", "LG"),
+    ("b0:a7:37", "Roku"), ("dc:3a:5e", "Roku"), ("cc:6d:a0", "Roku"), ("08:05:81", "Roku"),
+    ("84:ea:ed", "Roku"), ("d8:31:34", "Roku"), ("ac:3a:7a", "Roku"),
+    ("00:0e:58", "Sonos"), ("5c:aa:fd", "Sonos"), ("78:28:ca", "Sonos"), ("b8:e9:37", "Sonos"),
+    ("94:9f:3e", "Sonos"), ("48:a6:b8", "Sonos"),
+    ("00:17:88", "Philips Hue"), ("ec:b5:fa", "Philips Hue"),
+    ("18:b4:30", "Nest"), ("64:16:66", "Nest"),
+    ("00:1a:11", "Google"), ("00:0d:4b", "Roku"),
+]

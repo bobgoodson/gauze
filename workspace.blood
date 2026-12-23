@@ -1,0 +1,3 @@
+Workspace {
+    members: ["dns", "filter", "config", "policy", "core", "dhcp", "web", "peer", "store", "app", "vendor/tls", "vendor/tls/io", "bench/coredns"]
+}

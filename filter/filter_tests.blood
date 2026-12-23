@@ -1,0 +1,337 @@
+namespace gauze.filter
+
+priv fn names_of(p: Parsed) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.rules { out.push(r.name.clone()) }
+    out
+}
+
+priv fn build_text(text: str, tags: u64) -> Index {
+    let b = Builder.new()
+    let _ = b.add_text(text, Format.Auto, tags)
+    b.finish()
+}
+
+// --- hashing -------------------------------------------------------------------------------
+
+test "name_hash golden values stay fixed (they are persisted)" {
+    assert name_hash("") == fmix(FNV_OFFSET)
+    // Independently computed (Python) from the algorithm in `name_hash`'s doc comment.
+    assert name_hash("example.com") == 0x9f8d_0bdd_8bb0_915e
+    assert name_hash("ads.example.com") == 0xc210_981a_641b_e38e
+    assert name_hash("a") == 0x82a2_a958_a9be_ce5b
+}
+
+test "name_hash ignores case and one trailing dot" {
+    assert name_hash("Example.COM") == name_hash("example.com")
+    assert name_hash("example.com.") == name_hash("example.com")
+    assert name_hash("example.com..") != name_hash("example.com")
+    assert name_hash("example.com") != name_hash("example.co")
+    assert name_hash("ab.c") != name_hash("a.bc")
+}
+
+// --- hosts -------------------------------------------------------------------------------
+
+test "hosts lines with sink addresses become exact rules" {
+    let p = parse("# header\n0.0.0.0 ads.example.com\n127.0.0.1\ttrack.example.org # inline\n:: v6.example.net\n", Format.Hosts)
+    assert names_of(p) == ["ads.example.com", "track.example.org", "v6.example.net"]
+    assert p.rules[0].reach == Reach.Exact
+    assert !p.rules[0].allow
+    assert p.skipped == 0
+    assert p.invalid == 0
+}
+
+test "hosts localhost lines are neither rules nor errors" {
+    let text = "127.0.0.1 localhost\n127.0.0.1 localhost.localdomain\n255.255.255.255 broadcasthost\n::1 localhost ip6-localhost ip6-loopback\nfe80::1%lo0 localhost\nff02::1 ip6-allnodes\n0.0.0.0 0.0.0.0\n"
+    let p = parse(text, Format.Hosts)
+    assert p.rules.len() == 0
+    assert p.invalid == 0
+    // Lines with real (non-sink) addresses are skipped, not rules.
+    assert p.skipped == 3
+}
+
+test "hosts lines with several names and a real address" {
+    let p = parse("0.0.0.0 a.example.com b.example.com\n192.168.1.1 router.lan\n", Format.Hosts)
+    assert names_of(p) == ["a.example.com", "b.example.com"]
+    assert p.skipped == 1
+}
+
+test "CRLF, BOM, tabs and upper case" {
+    let text: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    text.push_str("0.0.0.0\tADS.Example.COM\r\n\r\n  \t \r\nExample.org\r\n")
+    let p = parse(text, Format.Auto)
+    assert names_of(p) == ["ads.example.com", "example.org"]
+    assert p.invalid == 0
+}
+
+// --- plain domains ------------------------------------------------------------------------------
+
+test "domain lists are exact; wildcards and leading dots are subtrees" {
+    let p = parse("example.com\n*.wild.example\n.dot.example\nexample.net # why\n", Format.Domains)
+    assert names_of(p) == ["example.com", "wild.example", "dot.example", "example.net"]
+    assert p.rules[0].reach == Reach.Exact
+    assert p.rules[1].reach == Reach.Subtree
+    assert p.rules[2].reach == Reach.Subtree
+    assert p.rules[3].reach == Reach.Exact
+}
+
+test "invalid names are counted, never rules" {
+    let text = "exa mple.com\nbad..dots.com\n-ok-.com\n1.2.3.4\ncom\nunder_score.example\ntoolong" 
+    let p = parse(text, Format.Domains)
+    // `-ok-.com` and `under_score.example` are accepted (real lists carry them).
+    assert names_of(p) == ["-ok-.com", "under_score.example"]
+    assert p.invalid == 4
+    // `1.2.3.4` reads as a hosts line with a real address: skipped.
+    assert p.skipped == 1
+}
+
+test "labels over 63 bytes and names over 253 bytes are invalid" {
+    let long_label: str = ""
+    for _ in 0u64..64 { long_label.push("a") }
+    let p = parse("$long_label.com\n", Format.Domains)
+    assert p.rules.len() == 0
+    assert p.invalid == 1
+    let label63: str = ""
+    for _ in 0u64..63 { label63.push("b") }
+    let name: str = "$label63.$label63.$label63.$label63"
+    // 4 * 63 + 3 = 255 bytes: too long.
+    let q = parse(name, Format.Domains)
+    assert q.invalid == 1
+    let ok: str = "$label63.$label63.$label63.com"
+    let r = parse(ok, Format.Domains)
+    assert r.rules.len() == 1
+}
+
+test "xn-- names are kept as given; raw UTF-8 names are invalid" {
+    let text: Vec<u8> = []
+    text.push_str("xn--mnchen-3ya.de\n")
+    text.push_str("m\u{fc}nchen.de\n")
+    text.push_byte(0xFF)
+    text.push_byte(0xFE)
+    text.push_str(".example\n")
+    text.push_str("ok.example\n")
+    let p = parse(text, Format.Domains)
+    assert names_of(p) == ["xn--mnchen-3ya.de", "ok.example"]
+    assert p.invalid == 2
+}
+
+// --- adblock -----------------------------------------------------------------------------------
+
+test "adblock block and allow rules" {
+    let text = "[Adblock Plus 2.0]\n! Title: test\n||ads.example.com^\n@@||good.example.com^\n||imp.example^$$important\n||*.wild.example^\n|exact.example^\nbare.example\n@@bare-allow.example\n"
+    let p = parse(text, Format.Adblock)
+    assert names_of(p) == ["ads.example.com", "good.example.com", "imp.example", "wild.example", "exact.example", "bare.example", "bare-allow.example"]
+    assert p.rules[0].reach == Reach.Subtree && !p.rules[0].allow
+    assert p.rules[1].reach == Reach.Subtree && p.rules[1].allow
+    assert p.rules[2].reach == Reach.Subtree
+    assert p.rules[3].reach == Reach.Subtree
+    assert p.rules[4].reach == Reach.Exact
+    assert p.rules[5].reach == Reach.Exact && !p.rules[5].allow
+    assert p.rules[6].reach == Reach.Exact && p.rules[6].allow
+    assert p.skipped == 0
+    assert p.invalid == 0
+}
+
+test "adblock browser-only rules are skipped and counted" {
+    let text = "example.com##.ad-banner\n##.sidebar\nexample.org#@#.x\n||example.com/path/ads.js\n/banner[0-9]+/\n||third.example^$$third-party\n||bf.example^$$badfilter\n||ad*.example.com^\n|https://example.com/x\n||x.example^$$dnstype=AAAA\nexample.com#$#abort-on-property-read x\n"
+    let p = parse(text, Format.Adblock)
+    assert p.rules.len() == 0
+    assert p.skipped == 11
+    assert p.invalid == 0
+}
+
+test "adblock odd but usable forms" {
+    let p = parse("||noanchor.example\n||pipe.example^|\n||tld^\n||comment.example^ # note\nadblock-bare.example^\n", Format.Adblock)
+    assert names_of(p) == ["noanchor.example", "pipe.example", "tld", "comment.example", "adblock-bare.example"]
+    assert p.rules[2].reach == Reach.Subtree
+}
+
+test "adblock garbage after the anchor is skipped" {
+    let p = parse("||x.example^junk\n@@\n||\n||^\n", Format.Adblock)
+    assert p.rules.len() == 0
+    assert p.skipped == 1
+    assert p.invalid == 3
+}
+
+// --- sniffing ------------------------------------------------------------------------------------
+
+test "sniff tells formats apart" {
+    assert sniff("# c\n0.0.0.0 a.example\n0.0.0.0 b.example\n") == Format.Hosts
+    assert sniff("! c\n||a.example^\n||b.example^\n") == Format.Adblock
+    assert sniff("a.example\nb.example\n") == Format.Domains
+    assert sniff("") == Format.Domains
+}
+
+// --- index -----------------------------------------------------------------------------------
+
+test "exact entries match the name only" {
+    let ix = build_text("0.0.0.0 ads.example.com\n", TAG_ADS)
+    assert ix.lookup("ads.example.com") == Hit { block: TAG_ADS, allow: 0 }
+    assert ix.lookup("ADS.example.com.") == Hit { block: TAG_ADS, allow: 0 }
+    assert ix.lookup("x.ads.example.com").block == 0
+    assert ix.lookup("example.com").block == 0
+    assert ix.lookup("").block == 0
+}
+
+test "subtree entries match the name and everything under it" {
+    let ix = build_text("||example.com^\n", TAG_TRACKERS)
+    assert ix.lookup("example.com").block == TAG_TRACKERS
+    assert ix.lookup("a.example.com").block == TAG_TRACKERS
+    assert ix.lookup("a.b.c.example.com").block == TAG_TRACKERS
+    assert ix.lookup("notexample.com").block == 0
+    assert ix.lookup("example.com.evil").block == 0
+    assert ix.lookup("com").block == 0
+}
+
+test "masks from several lists OR together, duplicates merge" {
+    let b = Builder.new()
+    let _ = b.add_text("0.0.0.0 both.example\n0.0.0.0 both.example\n", Format.Hosts, TAG_ADS)
+    let _ = b.add_text("both.example\nonly.example\n", Format.Domains, TAG_MALWARE)
+    let _ = b.add_text("||parent.example^\n", Format.Adblock, TAG_ADULT)
+    let _ = b.add_text("@@||ok.parent.example^\n", Format.Adblock, TAG_ADULT)
+    assert b.entries == 6
+    let ix = b.finish()
+    assert ix.entries == 4
+    assert ix.counts() == (2u64, 1u64, 0u64, 1u64)
+    assert ix.lookup("both.example") == Hit { block: TAG_ADS | TAG_MALWARE, allow: 0 }
+    assert ix.lookup("only.example").block == TAG_MALWARE
+    // The index reports both sides; the policy decides that allow wins.
+    assert ix.lookup("ok.parent.example") == Hit { block: TAG_ADULT, allow: TAG_ADULT }
+    assert ix.lookup("x.ok.parent.example") == Hit { block: TAG_ADULT, allow: TAG_ADULT }
+    assert ix.lookup("parent.example") == Hit { block: TAG_ADULT, allow: 0 }
+}
+
+test "exact and subtree entries for one name both count" {
+    let b = Builder.new()
+    b.add_name("x.example", Reach.Exact, false, TAG_ADS)
+    b.add_name("x.example", Reach.Subtree, false, TAG_SCAM)
+    let ix = b.finish()
+    assert ix.lookup("x.example").block == TAG_ADS | TAG_SCAM
+    assert ix.lookup("a.x.example").block == TAG_SCAM
+}
+
+test "parsed rules and add_text build the same index" {
+    let text = "0.0.0.0 a.example\n||b.example^\n@@||c.b.example^\nd.example\n"
+    let b1 = Builder.new()
+    b1.add(parse(text, Format.Auto), TAG_ADS)
+    let i1 = b1.finish()
+    let i2 = build_text(text, TAG_ADS)
+    for n in ["a.example", "b.example", "x.b.example", "c.b.example", "d.example", "e.example"] {
+        assert i1.lookup(n) == i2.lookup(n)
+    }
+    assert i1.entries == i2.entries
+}
+
+test "empty index and zero tags" {
+    let ix = Index.empty()
+    assert ix.lookup("example.com") == Hit { block: 0, allow: 0 }
+    let b = Builder.new()
+    b.add_name("zero.example", Reach.Exact, false, 0)
+    let iz = b.finish()
+    assert iz.entries == 0
+}
+
+test "a big index finds every name and no others" {
+    let b = Builder.new()
+    for i in 0u64..20000 {
+        b.add_name("host$i.example", Reach.Exact, false, 1 << (i % 13))
+    }
+    for i in 0u64..3000 {
+        b.add_name("zone$i.test", Reach.Subtree, false, TAG_GAMBLING)
+    }
+    let ix = b.finish()
+    assert ix.entries == 23000
+    assert ix.bytes < 23000 * 12
+    for i in 0u64..20000 {
+        assert ix.lookup("host$i.example").block == 1 << (i % 13)
+    }
+    for i in 0u64..3000 {
+        assert ix.lookup("www.zone$i.test").block == TAG_GAMBLING
+    }
+    let misses: u64 = 0
+    for i in 20000u64..30000 {
+        if ix.lookup("host$i.example").block != 0 { misses += 1 }
+    }
+    assert misses == 0
+}
+
+test "radix sort orders keys and carries payloads" {
+    let keys: Vec<u64> = [5, 0xFFFF_0000_0000_0001, 3, 0x0001_0000_0000_0000, 5, 0]
+    let pals: Vec<u32> = [1, 2, 3, 4, 5, 6]
+    radix_sort(mut keys, mut pals)
+    assert keys == [0, 3, 5, 5, 0x0001_0000_0000_0000, 0xFFFF_0000_0000_0001]
+    assert pals == [6, 3, 1, 5, 4, 2]
+}
+
+// --- built-in tables ---------------------------------------------------------------------------
+
+test "services: at most 40, unique ids, valid unique domains" {
+    let ss = services()
+    assert ss.len() > 20
+    assert ss.len() <= 40
+    let ids: Set<str> = []
+    let doms: Set<str> = []
+    for s in ss {
+        assert ids.insert(s.id.clone())
+        assert s.name.len() > 0
+        assert s.domains.len() > 0
+        for d in s.domains {
+            assert valid_domain(d)
+            assert doms.insert(d.clone())
+        }
+    }
+    assert service_bit(0) == 65536
+    assert service_bit(39) == 1 << 55
+    assert service_bit(40) == 0
+    assert service_bit(ss.len() - 1) < TAG_USER_BLOCK
+    assert service_index("youtube") == .Some(1)
+    assert service_index("nope") == .None
+}
+
+test "builtin tables land in the index" {
+    let b = Builder.new()
+    b.add_builtin()
+    let ix = b.finish()
+    let tiktok = service_index("tiktok") ?? 99
+    assert ix.lookup("www.tiktok.com").block == service_bit(tiktok)
+    assert ix.lookup("dns.google").block == TAG_BYPASS
+    assert ix.lookup("mozilla.cloudflare-dns.com").block == TAG_BYPASS
+    assert ix.lookup("chrome.cloudflare-dns.com").block == TAG_BYPASS
+    assert ix.lookup("example.com").block == 0
+    // Apple's own DoH name stays reachable.
+    assert ix.lookup("doh.dns.apple.com").block == 0
+    assert ix.lookup("mask.icloud.com").block == 0
+}
+
+test "bypass names are valid and unique; canaries are recognised" {
+    let seen: Set<str> = []
+    for d in bypass_names() {
+        assert valid_domain(d)
+        assert seen.insert(d.clone())
+    }
+    for c in canary_names() {
+        assert is_canary(c)
+        assert !seen.contains(c)
+    }
+    assert is_canary("Use-Application-DNS.net.")
+    assert !is_canary("icloud.com")
+    assert !is_canary("")
+}
+
+test "catalog: unique ids, https URLs, tags set, one default per job" {
+    let cs = catalog()
+    assert cs.len() >= 10
+    let ids: Set<str> = []
+    let default_ads: u64 = 0
+    for c in cs {
+        assert ids.insert(c.id.clone())
+        assert c.url.starts_with("https://")
+        assert c.tags != 0
+        assert c.name.len() > 0 && c.description.len() > 0
+        assert c.format != Format.Auto
+        if c.default_on && (c.tags & TAG_ADS) != 0 { default_ads += 1 }
+    }
+    assert default_ads == 1
+    assert catalog_entry("hagezi-multi") is .Some(_)
+    assert catalog_entry("nope") is .None
+}

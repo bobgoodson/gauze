@@ -1,0 +1,257 @@
+/// Turning the addresses that ask Gauze questions into named devices a parent can recognise.
+namespace gauze
+
+/// Devices Gauze will remember at most (a hostile network can't grow the settings forever).
+pub const DEVICES_MAX: u64 = 512
+
+/// How many addresses one device keeps (its IPv4 address plus the IPv6 addresses it is using;
+/// phones rotate temporary IPv6 addresses, so the oldest are dropped first).
+pub const DEVICE_IPS_MAX: u64 = 12
+
+/// The canonical text of an address (`192.168.1.20`, `fd4c:6ea:0:0:0:0:0:1`), so the same
+/// address always compares equal; empty when `text` is not an address.
+pub fn canon_ip(text: str) -> str {
+    match gauze.config.parse_ip(text) {
+        .Some(b) => gauze.store.addr_text(b),
+        .None => "",
+    }
+}
+
+priv fn skip_addr(b: [u8]) -> bool {
+    if b.len() == 4 { return b[0] == 127 || b[0] == 0 }
+    // IPv6 loopback and unspecified.
+    let zero = true
+    for i in 0..15 {
+        if b[i] != 0 { zero = false }
+    }
+    zero
+}
+
+/// Matches client addresses to hardware addresses and adds or updates `Device` entries.
+/// `clients` are the printable client addresses Gauze has seen (`Live.clients` keys), `neigh`
+/// the IPv4 (ARP) and IPv6 (NDP) neighbour tables, `self_ips` this machine's own addresses.
+/// Returns the new settings when anything changed.
+///
+/// - Every device with a known MAC gets all the addresses the neighbour tables list for that
+///   MAC, newest first, capped at `DEVICE_IPS_MAX` (so a child's phone asking over a fresh
+///   temporary IPv6 address keeps its profile). An address that moved to another MAC leaves
+///   its old device.
+/// - A client whose MAC is known but who has no device yet becomes one (an `ip:` device for
+///   the same IPv4 address is upgraded in place, keeping its name and profile).
+/// - An IPv4 client with no known MAC (another subnet, this machine) becomes `ip:<address>`;
+///   IPv6 clients without a MAC are left alone (their addresses rotate).
+/// - New devices are left unassigned (empty profile: the default profile applies and the
+///   dashboard highlights them) and named from the DHCP lease, the maker, or
+///   "New device". Existing profile assignments are never changed here.
+pub fn discover(s: gauze.config.Settings, clients: Vec<str>, neigh: Vec<Neighbour>, leases: Vec<gauze.store.Lease>, self_ips: Vec<str>, now: u64) -> Option<gauze.config.Settings> {
+    let out = s.clone()
+    let changed = false
+    // The neighbour tables in canonical form.
+    let table: Vec<Neighbour> = []
+    for n in neigh {
+        let c = canon_ip(n.ip)
+        if !c.is_empty() { table.push(Neighbour { ip: c, mac: n.mac.clone() }) }
+    }
+    // 1. New devices for clients.
+    for raw in clients {
+        let ip = canon_ip(raw)
+        if ip.is_empty() { continue }
+        let .Some(b) = gauze.config.parse_ip(ip) else { continue }
+        if skip_addr(b.view_of()) { continue }
+        let mac = ""
+        for n in table {
+            if n.ip == ip { mac = n.mac.clone() }
+        }
+        if mac.is_empty() {
+            if b.len() != 4 { continue }
+            let ip_id = "ip:$ip"
+            if find_device(out, ip_id).is_some() || device_with_ip(out, ip).is_some() { continue }
+            if out.devices.len() >= DEVICES_MAX { continue }
+            let base = if self_ips.contains(ip) { "This computer (Gauze)" } else { device_name("", lease_name(leases, ip, "")) }
+            let name = unique_name(base, names_of(out))
+            out.devices.push(gauze.config.Device { id: ip_id, name, ips: [ip.clone()], profile: "", first_seen: now })
+            changed = true
+            continue
+        }
+        if find_device(out, mac).is_some() { continue }
+        if b.len() == 4 && find_device(out, "ip:$ip") is .Some(i) {
+            out.devices[i].id = mac.clone()
+            out.devices[i].mac = mac.clone()
+            changed = true
+            continue
+        }
+        if out.devices.len() >= DEVICES_MAX { continue }
+        let name = unique_name(device_name(mac, lease_name(leases, ip, mac)), names_of(out))
+        out.devices.push(gauze.config.Device { id: mac.clone(), name, mac: mac.clone(), ips: [], profile: "", first_seen: now })
+        changed = true
+    }
+    // 2. Addresses: each MAC device takes every address the tables list for it.
+    for n in table {
+        let .Some(i) = find_device(out, n.mac) else { continue }
+        if out.devices[i].ips.get_view(0) is .Some(first) && first == n.ip { continue }
+        if out.devices[i].ips.contains(n.ip) && n.ip.contains(":") { continue }
+        if out.devices[i].ips.contains(n.ip) && n.ip.contains(".") {
+            // Already held; keep the IPv4 address first.
+            continue
+        }
+        drop_ip(mut out, n.ip)
+        let ips: Vec<str> = [n.ip.clone()]
+        for x in out.devices[i].ips {
+            if ips.len() >= DEVICE_IPS_MAX { break }
+            if x != n.ip { ips.push(x.clone()) }
+        }
+        // IPv4 first: the address parents recognise.
+        let v4: Vec<str> = []
+        let v6: Vec<str> = []
+        for x in ips {
+            if x.contains(":") { v6.push(x.clone()) } else { v4.push(x.clone()) }
+        }
+        for x in v6 { v4.push(x.clone()) }
+        out.devices[i].ips = v4
+        changed = true
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+/// The DHCP hostname for an address or MAC, empty when there is none.
+priv fn lease_name(leases: Vec<gauze.store.Lease>, ip: str, mac: str) -> str {
+    let name = ""
+    for l in leases {
+        if l.ip == ip || (!mac.is_empty() && l.mac == mac) { name = l.hostname.clone() }
+    }
+    name
+}
+
+/// The index of the device whose id or MAC is `key`.
+pub fn find_device(s: gauze.config.Settings, key: str) -> Option<u64> {
+    for i in 0..s.devices.len() {
+        if s.devices[i].id == key || (!s.devices[i].mac.is_empty() && s.devices[i].mac == key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The index of the device that currently holds address `ip`.
+pub fn device_with_ip(s: gauze.config.Settings, ip: str) -> Option<u64> {
+    for i in 0..s.devices.len() {
+        if s.devices[i].ips.contains(ip) { return .Some(i) }
+    }
+    .None
+}
+
+/// Removes `ip` from every device (it moved to another one: DHCP handed it out again).
+priv fn drop_ip(mut s: gauze.config.Settings, ip: str) {
+    for i in 0..s.devices.len() {
+        let keep: Vec<str> = []
+        for x in s.devices[i].ips {
+            if x != ip { keep.push(x.clone()) }
+        }
+        s.devices[i].ips = keep
+    }
+}
+
+priv fn names_of(s: gauze.config.Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in s.devices {
+        out.push(d.name.clone())
+    }
+    out
+}
+
+/// The device id to count a client address under in the daily summary: the device holding the
+/// address, else `ip:<address>`.
+pub fn device_id_for(s: gauze.config.Settings, ip: str) -> str {
+    match device_with_ip(s, ip) {
+        .Some(i) => s.devices[i].id.clone(),
+        .None => "ip:$ip",
+    }
+}
+
+/// The default gateway from `route -n get default` (macOS), `ip route show default` or
+/// `/proc/net/route` (Linux). Empty when none is found.
+pub fn parse_gateway(text: str) -> str {
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split(" ") {
+            for x in w.split("\t") {
+                let t = x.trim()
+                if !t.is_empty() { words.push(t) }
+            }
+        }
+        if words.len() >= 2 && words[0] == "gateway:" {
+            if gauze.config.parse_ip(words[1]) is .Some(b) && b.len() == 4 { return words[1].clone() }
+        }
+        if words.len() >= 3 && words[0] == "default" && words[1] == "via" {
+            if gauze.config.parse_ip(words[2]) is .Some(b) && b.len() == 4 { return words[2].clone() }
+        }
+        // /proc/net/route: Iface Destination Gateway Flags ...; destination 00000000 = default.
+        if words.len() >= 4 && words[1] == "00000000" && words[2].len() == 8 && words[2] != "00000000" {
+            let .Some(v) = hex32(words[2]) else { continue }
+            // Little-endian on the hosts Gauze runs on.
+            let a = v & 255
+            let b = (v >> 8) & 255
+            let c = (v >> 16) & 255
+            let d = (v >> 24) & 255
+            return "$a.$b.$c.$d"
+        }
+    }
+    ""
+}
+
+priv fn hex32(s: str) -> Option<u64> {
+    if s.len() != 8 { return .None }
+    let v: u64 = 0
+    for i in 0..8 {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Reads the IPv4 and IPv6 neighbour tables: `ip neigh` (both families) or `/proc/net/arp` on
+/// Linux; `arp -an` and `ndp -an` on macOS.
+pub fn read_neighbours() -> Vec<Neighbour> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let ip = run_text("ip", ["neigh", "show"])
+        if !ip.is_empty() { return parse_neighbours(ip) }
+        return parse_neighbours(std.sys.Fs.read_text("/proc/net/arp") ?? "")
+    }
+    let all = parse_neighbours(run_text("arp", ["-an"]))
+    for n in parse_neighbours(run_text("ndp", ["-an"])) {
+        all.push(n.clone())
+    }
+    all
+}
+
+/// A command's output, empty when it can't run.
+priv fn run_text(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(command_of(program, args))? } catch {
+        std.sys.IoError { .. } => { return "" },
+        std.sys.Nonzero { output } => output,
+    }
+    out.stdout
+}
+
+/// Finds the default gateway (the router).
+pub fn read_gateway() -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let t = std.sys.Fs.read_text("/proc/net/route") ?? ""
+        let g = parse_gateway(t)
+        if !g.is_empty() { return g }
+    }
+    let out = try { std.sys.Process.run(command_of("route", ["-n", "get", "default"]))? } catch {
+        std.sys.IoError { .. } => { return "" },
+        std.sys.Nonzero { .. } => { return "" },
+    }
+    parse_gateway(out.stdout)
+}
