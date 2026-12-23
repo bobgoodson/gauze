@@ -98,7 +98,6 @@ const ICONS = {
   list: ["M8.5 6.5h11.5", "M8.5 12h11.5", "M8.5 17.5h11.5", "M4 6.5h.01", "M4 12h.01", "M4 17.5h.01"],
   copy: ["r8.5 8.5 11.5 11.5 2", "M15.5 8.5V5.5a1.5 1.5 0 0 0-1.5-1.5H5.5A1.5 1.5 0 0 0 4 5.5V14a1.5 1.5 0 0 0 1.5 1.5h3"],
   logout: ["M14.5 4.5h4v15h-4", "M9.5 8l-4 4 4 4", "M5.5 12H16"],
-  bandage: ["M7.2 20.3l-3.5-3.5a2.5 2.5 0 0 1 0-3.5L13.3 3.7a2.5 2.5 0 0 1 3.5 0l3.5 3.5a2.5 2.5 0 0 1 0 3.5l-9.6 9.6a2.5 2.5 0 0 1-3.5 0z", "M10 10.5h.01", "M12 12.5h.01", "M13.5 9h.01", "M10.5 14h.01"],
   sparkle: ["M12 3.5l2 5.5 5.5 2-5.5 2-2 5.5-2-5.5-5.5-2 5.5-2z"],
   wifi: ["M12 19.5h.01", "M8.6 16a4.8 4.8 0 0 1 6.8 0", "M5.4 12.8a9.3 9.3 0 0 1 13.2 0", "M2.2 9.6a13.8 13.8 0 0 1 19.6 0"],
   move: ["M5 12h14", "M15 8l4 4-4 4"],
@@ -566,7 +565,7 @@ function switchEl(checked, label, onchange, cls) {
 }
 
 function settingRow(ic, title, sub, control, on) {
-  return h("div", { class: "setting" + (on ? " on" : "") }, h("span", { class: "ico" }, icon(ic)), h("div", { class: "txt" }, h("b", { text: title }), sub ? h("span", { text: sub }) : null), control);
+  return h("div", { class: "setting" + (on ? " on" : "") }, h("span", { class: "ico" }, typeof ic === "string" ? icon(ic) : ic), h("div", { class: "txt" }, h("b", { text: title }), sub ? h("span", { text: sub }) : null), control);
 }
 
 function card(title, sub, body, opts) {
@@ -1803,7 +1802,7 @@ pages.settings = async function (root, _args, token) {
   /* About */
   view.appendChild(card("About Gauze", null, [
     h("div", { class: "rows" },
-      settingRow("bandage", "Gauze " + (st.version || ""), "Running for " + uptime(st.uptime_secs) + " · using about " + Math.max(1, Math.round((st.memory_bytes || 0) / 1048576)) + " MB of memory · " + (st.cache_hit_rate != null ? pct(st.cache_hit_rate) + " answered from memory" : ""), null, true),
+      settingRow(mark("weave"), "Gauze " + (st.version || ""), "Running for " + uptime(st.uptime_secs) + " · using about " + Math.max(1, Math.round((st.memory_bytes || 0) / 1048576)) + " MB of memory · " + (st.cache_hit_rate != null ? pct(st.cache_hit_rate) + " answered from memory" : ""), null, true),
       settingRow("globe", "Dashboard address", "http://" + (set.local_name || "gauze.home") + "/ works on any device in the house", null, false)),
     h("div", { class: "note mt" }, icon("shieldcheck"), h("span", { text: "The part of Gauze that sees every website your family visits is checked by the Blood compiler: it can't write to disk." })),
     h("details", { class: "more mt-s" }, h("summary", null, icon("chev"), "How do we know?"), h("div", { class: "body" },
@@ -2071,7 +2070,7 @@ pages.setup = function (stepName) {
     ];
     const cards = h("div", { class: "choice-cards", role: "radiogroup", "aria-label": "How to connect" });
     const drawCards = () => { clear(cards); append(cards, choices.map(([id, ic, t, d, tag]) => h("button", { class: "choice", role: "radio", "aria-pressed": setup.mode === id ? "true" : "false", "aria-checked": setup.mode === id ? "true" : "false", onclick: () => { setup.mode = id; drawCards(); drawDetail(); } },
-      h("span", { class: "ico" }, icon(ic)), h("b", { text: t }), h("span", { text: d }), tag ? h("span", { class: "pill tag " + (tag === "Recommended" ? "teal" : "amber"), text: tag }) : null))); };
+      h("span", { class: "ico" }, typeof ic === "string" ? icon(ic) : ic), h("b", { text: t }), h("span", { text: d }), tag ? h("span", { class: "pill tag " + (tag === "Recommended" ? "teal" : "amber"), text: tag }) : null))); };
     const drawDetail = () => {
       clear(det);
       const d = setup.detect || {};

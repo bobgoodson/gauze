@@ -109,6 +109,19 @@ loc=$(dq +short gauze.home A | head -1)
 h=$(curl -s -m 3 "http://127.0.0.1:$WEB_PORT/api/health")
 echo "$h" | grep -q '"ok"' && ok "/api/health $h" || bad "/api/health said '$h'"
 
+# The dashboard carries the brand mark (the 3x3 weave), not the old plaster tile.
+page=$(curl -s -m 3 --compressed "http://127.0.0.1:$WEB_PORT/")
+js=$(curl -s -m 3 --compressed "http://127.0.0.1:$WEB_PORT/app.js")
+fav=$(curl -s -m 3 --compressed "http://127.0.0.1:$WEB_PORT/favicon.svg")
+if echo "$page" | grep -q 'href="favicon.svg"' && echo "$js" | grep -q 'const WEAVE = \[\[0, 0, 10, 8\]' \
+    && echo "$js" | grep -q 'class: "login" }, h("div", { class: "card" }, brand(' \
+    && ! echo "$js" | grep -qiE 'bandage|plaster' \
+    && echo "$fav" | grep -q '<rect x="10" y="12" width="12" height="8"'; then
+    ok "sign-in page and favicon use the weave mark"
+else
+    bad "sign-in page or favicon is missing the weave mark (or still has the old one)"
+fi
+
 "$BIN" status --data "$DATA" --dns "127.0.0.1:$DNS_PORT" --web "127.0.0.1:$WEB_PORT" >"$TMP/status.txt" 2>&1 \
     && ok "gauze status" || { bad "gauze status"; cat "$TMP/status.txt"; }
 
