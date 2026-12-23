@@ -14,7 +14,8 @@
 #   sudo gauze install
 #
 # Options (environment variables):
-#   GAUZE_VERSION=0.1.0      a specific release (default: the latest)
+#   GAUZE_VERSION=0.1.0      a specific release (default: the latest; the newest pre-release
+#                            while there are only pre-releases)
 #   GAUZE_INSTALL_DIR=DIR    where to put the binary (default: /usr/local/bin)
 #   GAUZE_REPO=owner/name    GitHub repository (default: bobgoodson/gauze)
 #   GAUZE_BASE_URL=URL       download from here instead of GitHub (testing, mirrors); must hold
@@ -72,6 +73,15 @@ fi
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t gauze)
 trap 'rm -rf "$tmp"' EXIT INT TERM
+
+if [ -z "${GAUZE_BASE_URL:-}" ] && [ "$version" = latest ] && ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
+    # GitHub's "latest" skips pre-releases; while there are only pre-releases, take the newest one.
+    fetch "https://api.github.com/repos/$repo/releases?per_page=1" "$tmp/releases.json" ||
+        die "couldn't find a Gauze release on GitHub ($repo)."
+    version=$(sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' "$tmp/releases.json" | head -n 1)
+    [ -n "$version" ] || die "couldn't find a Gauze release on GitHub ($repo)."
+    base=https://github.com/$repo/releases/download/$version
+fi
 
 say "Downloading Gauze ($asset, $version)..."
 fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
